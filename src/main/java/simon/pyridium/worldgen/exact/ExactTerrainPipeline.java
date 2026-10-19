@@ -157,14 +157,15 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
         coords = pipe(spv, "wg_exact_coords", 10, 64);
         taskPipe = pipe(spv, "wg_exact_task", 11, 128);
         taskPt = pipe(spv, "wg_exact_task_pt", 11, 128);
-        aqPipe = pipe(spv, "wg_exact_aquifer", 19, 64);
+        aqPipe = pipe(spv, "wg_exact_aquifer", 20, 64);
         sfPipe = pipe(spv, "wg_exact_surface", 16, 64);
         long[][] base = {bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bBeard};
         coords.bind(java.util.Arrays.copyOf(base, 10));
         taskPipe.bind(base);
         taskPt.bind(base);
         aqPipe.bind(bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bAq, bAqState, bSubst,
-                bSurfIdx, bSurfVal, bSurfPos, carver != null ? carver.maskBuffer() : bAq, bState, carver != null ? carver.flagsBuffer() : bAq);
+                bSurfIdx, bSurfVal, bSurfPos, carver != null ? carver.maskBuffer() : bAq, bState, carver != null ? carver.flagsBuffer() : bAq,
+                carver != null ? carver.remapBuffer() : bAq);
         sfPipe.bind(bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bSf, bSubst, bWin, bState,
                 bStateTmp, bCol);
         groupPipes = codegen ? vk.groupKernels(plan, false, 11)
@@ -264,7 +265,6 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
         ints(bSurfIdx[1], n * 35).put(0, st.idx(), 0, n * 35);
         ints(bSurfPos[1], st.count() * 2).put(0, st.pos(), 0, st.count() * 2);
         List<GpuCompute.Dispatch> list = new ArrayList<>();
-        if (carver != null) list.addAll(carver.prepare(n, chunkXZ));
         int[] push = {0, n, plan.scratchFloats, plan.coordEntries, plan.coordSegs.size(), 0, 0, 0};
         if (plan.coordEntries > 0) list.add(new GpuCompute.Dispatch(coords, push.clone(), (plan.coordEntries + 63) / 64, n));
         GpuCompute.addGroups(list, plan, groupPipes, taskPipe, taskPt, push, n);

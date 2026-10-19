@@ -552,7 +552,7 @@ public final class FullChunkService {
         if (g.fast) terrain = new FastTerrainPipeline(gvk, g.fastModel, g.minY, g.height, g.maxY, g.sea, g.seed, cap, ExactTerrainPipeline.JAR, true);
         else {
             simon.pyridium.worldgen.gen.CarverGpu carver = null;
-            if (EXACT_CARVERS) carver = new simon.pyridium.worldgen.gen.CarverGpu(gvk, g.rs, g.biomeSource, g.ctx, g.seed, g.minY, g.height, cap, g.tables.flags, ExactTerrainPipeline.JAR);
+            if (EXACT_CARVERS) carver = new simon.pyridium.worldgen.gen.CarverGpu(gvk, g.rs, g.biomeSource, g.settings, g.ctx, g.seed, g.minY, g.height, Math.min(1024, cap * 4 + 64), g.tables.flags, ExactTerrainPipeline.JAR);
             g.carver = carver;
             terrain = new ExactTerrainPipeline(gvk, g.exactModel, g.minY, g.height, g.maxY, g.seed, cap, ExactTerrainPipeline.JAR, true, carver);
         }
@@ -570,6 +570,7 @@ public final class FullChunkService {
                 ExactTerrainPipeline.JAR, !Boolean.getBoolean("pyridium.fullNoLight"));
         pipe.profile = PROFILE;
         pipe.exactCarvers = g.carver != null;
+        pipe.setCarver(g.carver);
         if (EXACT_FEATURES && !g.fast && g.carver != null) {
             simon.pyridium.worldgen.gen.MiscEncoder.bindServer(server);
             var fcomp = new simon.pyridium.worldgen.gen.FeatureCompiler(g.chunkGen, biome.biomes.biomes, g.ctx);

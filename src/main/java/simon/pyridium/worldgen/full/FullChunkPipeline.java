@@ -47,6 +47,11 @@ public final class FullChunkPipeline implements AutoCloseable {
     public static final String[] STAGES = {"biomes", "window", "terrain", "carve", "ore", "stages", "height+light", "pack"};
     public boolean profile;
     private simon.pyridium.worldgen.gen.TileFeatures tile;
+    private simon.pyridium.worldgen.gen.CarverGpu carver;
+
+    public void setCarver(simon.pyridium.worldgen.gen.CarverGpu c) {
+        this.carver = c;
+    }
     /** The terrain pipeline already applies the exact Vanilla carvers (CarverGpu): the approximate carve stage is skipped. */
     public boolean exactCarvers;
     /** bit 0 carvers, bit 1 ores, bit 2 extra stages, bit 3 decoration (-Dpyridium.fullStages, tests). */
@@ -348,6 +353,7 @@ public final class FullChunkPipeline implements AutoCloseable {
         int n = l.n;
         tile.configure(l);
         double ms = 0;
+        if (carver != null) ms += vk.run(carver.prepareTile(l.x0, l.z0, l.w, l.d));
         for (int off = 0; off < l.nRt; ) {
             int k = Math.min(capacity, l.nRt - off);
             int[] xz = java.util.Arrays.copyOfRange(l.rtXZ, off * 2, (off + k) * 2);
@@ -362,6 +368,7 @@ public final class FullChunkPipeline implements AutoCloseable {
             }
             int[] subTile = new int[sb.n];
             System.arraycopy(l.rt, off, subTile, 0, sb.n);
+            if (carver != null) carver.setBatch(subTile, sb.n);
             list.add(tile.put(l, subTile, sb.own, sb.n, terrain.stateBuffer(), biome.outBuffer()));
             ms += vk.run(list);
             if (profile && sb.n >= 32 && profLogged < 2) {

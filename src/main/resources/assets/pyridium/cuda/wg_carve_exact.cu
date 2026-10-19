@@ -3,15 +3,20 @@
 // bits into the mask, so the simulation is run once per (source chunk, carver) and scatters the ellipsoids into the
 // masks of all batch chunks it touches (same result, ~100x less work). The mask is applied later by the aquifer
 // kernel (pass 4, wg_exact_aquifer.cu).
-// Bindings: 0 carver table, 1 source pairs (sx, sz, carver id, index in biome), 2 mask, 3 chunk map, 4 sine table, 5 config
-// Config ints: 0 seedLo 1 seedHi 2 minY 3 height 4 hash size (power of 2) 5 maskMinY 6 maskMaxY 7..10 batch AABB x0 z0 x1 z1 (blocks)
+// Tile mode, driven entirely on the GPU: source chunks are the dense grid around the tile (tile + 8 chunks on every side), the
+// carver list of a source chunk comes from the biome at (4cx, 0, 4cz) computed by the biome point pipeline (no CPU lookup),
+// one thread per (source chunk, carver slot).
+// Bindings: 0 carver table, 1 source biomes (int per source chunk), 2 mask (per tile chunk), 3 biome -> carver ids
+// ([count, id * mpb] per biome), 4 sine table, 5 config
+// Config ints: 0 seedLo 1 seedHi 2 minY 3 height 4 tile x0 (chunk) 5 maskMinY 6 maskMaxY 7..10 batch AABB x0 z0 x1 z1 (blocks)
+// 11 type mask 12 tile z0 13 tile width 14 tile depth 15 source grid width 16 source x0 (chunk) 17 source z0 18 carver slots per biome
 #include "wg_prelude.cuh"
 #include "wgv_provider.cuh"
 
 #define gCT ((const int*)vf_b[0])
-#define gPairs ((const int*)vf_b[1])
 #define gMask ((unsigned int*)vf_b[2])
-#define gMap ((const int*)vf_b[3])
+#define gBTab ((const int*)vf_b[3])
+#define gSrcBiome ((const int*)vf_b[1])
 #define gSin ((const float*)vf_b[4])
 #define gCfg ((const int*)vf_b[5])
 
@@ -24,15 +29,9 @@ __device__ __forceinline__ float mthCos(double i) { return gSin[(int)((jlong)(i 
 
 __device__ __forceinline__ int chunkIndex(int cx, int cz)
 {
-    int size = gCfg[4];
-    unsigned int h = ((unsigned int)cx * 73856093u) ^ ((unsigned int)cz * 19349663u);
-    for (int i = 0; i < size; i++) {
-        const int* e = gMap + ((h + i) & (size - 1)) * 3;
-        int idx = e[2];
-        if (idx < 0) return -1;
-        if (e[0] == cx && e[1] == cz) return idx;
-    }
-    return -1;
+    int tx = cx - gCfg[4], tz = cz - gCfg[12];
+    if (tx < 0 || tz < 0 || tx >= gCfg[13] || tz >= gCfg[14]) return -1;
+    return tz * gCfg[13] + tx;
 }
 
 // shape of the carve test: 0 cave (floor level), 1 canyon (width factors)
@@ -277,12 +276,17 @@ extern "C" __global__ void __launch_bounds__(64) wg_carve_exact(ExactPush p)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= p.chunkCount) return;
-    const int* pr = gPairs + i * 4;
-    int sx = pr[0], sz = pr[1], cid = pr[2], index = pr[3];
+    int mpb = gCfg[18];
+    int src = i / mpb, k = i % mpb;
+    int sx = gCfg[16] + src % gCfg[15], sz = gCfg[17] + src / gCfg[15];
+    const int* tab = gBTab + gSrcBiome[src] * (1 + mpb);
+    if (k >= tab[0]) return;
+    int cid = tab[1 + k];
+    if (cid < 0) return;
     const int* rec = gCT + gCT[1] + cid * 16;
     jlong seed = (jlong)((julong)(uint)gCfg[0] | ((julong)(uint)gCfg[1] << 32));
     LRand r;
-    lLargeFeatureSeed(r, seed + index, sx, sz);
+    lLargeFeatureSeed(r, seed + k, sx, sz);
     float f = rNextFloat(r);
     if (!(f <= pvF(rec[1]))) return;
     int minGenY = gCfg[2], depth = gCfg[3];

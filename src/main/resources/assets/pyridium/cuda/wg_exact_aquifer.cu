@@ -26,6 +26,7 @@
 #define gCarveMask ((const uint*)vf_b[16])
 #define gCarveStates ((int*)vf_b[17])
 #define gCarveFlags ((const int*)vf_b[18])
+#define gCarveRemap ((const int*)vf_b[19])      // batch chunk -> tile chunk (carving masks are tile indexed)
 #define F_UNCARVABLE_BIT 2097152
 
 
@@ -391,7 +392,7 @@ __device__ void main_()
         int lx = t >> 4, lz = t & 15;
         int height = gAq[6], minY = gAq[5];
         int maskMaxY = minY + height - 1 - 7;
-        const uint* col = gCarveMask + ((size_t)chunk * 256 + t) * 12;
+        const uint* col = gCarveMask + ((size_t)gCarveRemap[chunk] * 256 + t) * 12;
         int air = gAq[16], water = gAq[17], lava = gAq[18];
         for (int y = maskMaxY; y > minY; y--)
         {
