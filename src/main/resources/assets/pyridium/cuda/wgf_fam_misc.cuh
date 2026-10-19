@@ -6,6 +6,8 @@
 #include "wgf_misc_ground.cuh"
 #include "wgf_misc_cave.cuh"
 #include "wgf_misc_geode.cuh"
+#include "wgf_misc_plants.cuh"
+#include "wgf_misc_nether.cuh"
 
 __device__ bool placeFamMisc(FCtx& c, const int* f, int x, int y, int z)
 {
@@ -22,6 +24,15 @@ __device__ bool placeFamMisc(FCtx& c, const int* f, int x, int y, int z)
     case FT_SPELEOCLUSTER: return placeSpeleoCluster(c, f, x, y, z);
     case FT_LARGEDRIP: return placeLargeDripstone(c, f, x, y, z);
     case FT_GEODE: return placeGeode(c, f, x, y, z);
+    case FT_CORALTREE: return placeCoralTree(c, f, x, y, z);
+    case FT_CORALCLAW: return placeCoralClaw(c, f, x, y, z);
+    case FT_HUGEBROWN: return hmPlaceCommon(c, f, x, y, z, false);
+    case FT_HUGERED: return hmPlaceCommon(c, f, x, y, z, true);
+    case FT_SCATTERED_ORE: return placeScatteredOre(c, f, x, y, z);
+    case FT_REPLACE_BLOBS: return placeReplaceBlobs(c, f, x, y, z);
+    case FT_DELTA: return placeDelta(c, f, x, y, z);
+    case FT_STEPPED_COLUMN: return placeSteppedColumn(c, f, x, y, z);
+    case FT_FILL_LAYER: return placeFillLayer(c, f, x, y, z);
     case FT_MONSTERROOM: return placeMonsterRoom(c, f, x, y, z);
     }
     return false;

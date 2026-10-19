@@ -30,7 +30,7 @@ __device__ bool placeDisk(FCtx& c, const int* f, int ox, int oy, int oz)
                 bool placedHere = false;
                 for (int y = top; y > bottom; y--) {
                     if (evalBlockPredicate(c, f[2], x, y, z)) {
-                        int state = evalStateProvider(c, f[1], x, y, z);
+                        int state = evalStateProviderOpt(c, f[1], x, y, z);
                         if (hasState(state)) {
                             setBlock(c, x, y, z, state);
                             placedHere = true;

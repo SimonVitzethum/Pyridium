@@ -40,7 +40,8 @@ import simon.pyridium.worldgen.exact.ExactPlan;
  */
 final class MiscEncoder {
     static final int FT_DISK = 0x300, FT_SPRING = 0x301, FT_LAKE = 0x302, FT_BLOCKBLOB = 0x303, FT_SPIKE = 0x304, FT_ICEBERG = 0x305, FT_BLUEICE = 0x306,
-            FT_MAGMA = 0x307, FT_GEODE = 0x308, FT_SPELEOTHEM = 0x309, FT_SPELEOCLUSTER = 0x30a, FT_LARGEDRIP = 0x30b, FT_MONSTERROOM = 0x30e;
+            FT_MAGMA = 0x307, FT_GEODE = 0x308, FT_SPELEOTHEM = 0x309, FT_SPELEOCLUSTER = 0x30a, FT_LARGEDRIP = 0x30b, FT_MONSTERROOM = 0x30e, FT_CORALTREE = 0x30f, FT_CORALCLAW = 0x310, FT_HUGEBROWN = 0x311, FT_HUGERED = 0x312,
+            FT_SCATTERED_ORE = 0x315, FT_REPLACE_BLOBS = 0x316, FT_DELTA = 0x317, FT_STEPPED_COLUMN = 0x318, FT_FILL_LAYER = 0x319;
 
     private final FeatureCompiler c;
     private int biomeTable = -1;
@@ -68,6 +69,18 @@ final class MiscEncoder {
         if (f instanceof SpeleothemClusterFeature sc) return speleoCluster(sc);
         if (f instanceof LargeDripstoneFeature ld) return largeDripstone(ld);
         if (f instanceof GeodeFeature g) return geode(g);
+        if (f instanceof net.minecraft.world.level.levelgen.feature.ScatteredOreFeature o) return scatteredOre(o);
+        if (f instanceof net.minecraft.world.level.levelgen.feature.ReplaceBlobsFeature r)
+            return new int[]{FT_REPLACE_BLOBS, blockSet(r.targetState().getBlock()), id(r.replaceState()), c.pt.intProvider(r.radius())};
+        if (f instanceof net.minecraft.world.level.levelgen.feature.DeltaFeature d) return delta(d);
+        if (f instanceof net.minecraft.world.level.levelgen.feature.SteppedColumnClusterFeature s) return steppedColumn(s);
+        if (f instanceof net.minecraft.world.level.levelgen.feature.FillLayerFeature fl) return new int[]{FT_FILL_LAYER, fl.height(), id(fl.state())};
+        if (f instanceof net.minecraft.world.level.levelgen.feature.CoralTreeFeature t) return new int[]{FT_CORALTREE, c.placedRef(t.feature())};
+        if (f instanceof net.minecraft.world.level.levelgen.feature.CoralClawFeature t) return new int[]{FT_CORALCLAW, c.placedRef(t.feature())};
+        if (f instanceof net.minecraft.world.level.levelgen.feature.HugeBrownMushroomFeature m)
+            return hugeMushroom(false, m.capProvider(), m.stemProvider(), m.foliageRadius(), m.canPlaceOn());
+        if (f instanceof net.minecraft.world.level.levelgen.feature.HugeRedMushroomFeature m)
+            return hugeMushroom(true, m.capProvider(), m.stemProvider(), m.foliageRadius(), m.canPlaceOn());
         return null;
     }
 
@@ -145,6 +158,72 @@ final class MiscEncoder {
         for (int k = 0; k < 4; k++) w[11 + k] = id(chest.setValue(HorizontalDirectionalBlock.FACING, horiz[k]));
         Direction def = chest.getValue(HorizontalDirectionalBlock.FACING);
         for (int k = 0; k < 4; k++) if (horiz[k] == def) w[15] = k;
+        return w;
+    }
+
+    // ------------------------------------------------------------------ nether style features
+    private int[] scatteredOre(net.minecraft.world.level.levelgen.feature.ScatteredOreFeature of) {
+        var targets = of.targetStates();
+        int[] w = new int[4 + targets.size() * 2];
+        w[0] = FT_SCATTERED_ORE;
+        w[1] = of.size();
+        w[2] = Float.floatToRawIntBits(of.discardChanceOnAirExposure());
+        w[3] = targets.size();
+        for (int i = 0; i < targets.size(); i++) {
+            w[4 + i * 2] = c.ruleTest(targets.get(i).target());
+            w[5 + i * 2] = id(targets.get(i).state());
+        }
+        return w;
+    }
+
+    private int[] delta(net.minecraft.world.level.levelgen.feature.DeltaFeature d) {
+        try {
+            @SuppressWarnings("unchecked")
+            List<Block> cannot = (List<Block>) staticField(net.minecraft.world.level.levelgen.feature.DeltaFeature.class, "CANNOT_REPLACE");
+            Block contents = d.contents().getBlock();
+            return new int[]{FT_DELTA, blockSet(contents), id(d.contents()), id(d.rim()), c.pt.intProvider(d.size()), c.pt.intProvider(d.rimSize()),
+                    c.setOf(s -> cannot.contains(s.getBlock()))};
+        } catch (ReflectiveOperationException e) {
+            throw new ProviderTable.Unsupported("delta feature: " + e);
+        }
+    }
+
+    private int[] steppedColumn(net.minecraft.world.level.levelgen.feature.SteppedColumnClusterFeature s) {
+        HolderSet<Block> cannot = s.cannotPlaceOn();
+        return new int[]{FT_STEPPED_COLUMN, c.stateProvider(s.block().value()), c.blockPredicate(s.continueThrough()), c.blockPredicate(s.canReplace()),
+                c.setOf(st -> st.is(cannot)), c.pt.intProvider(s.clusterReach()), c.pt.intProvider(s.columnCount()), c.pt.intProvider(s.columnReach()),
+                c.pt.intProvider(s.height())};
+    }
+
+    // ------------------------------------------------------------------ corals, huge mushrooms
+    private int[] hugeMushroom(boolean red, net.minecraft.core.Holder<net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider> cap,
+                               net.minecraft.core.Holder<net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider> stem, int radius,
+                               net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate canPlaceOn) {
+        if (!(cap.value() instanceof net.minecraft.world.level.levelgen.feature.stateproviders.SimpleStateProvider sp))
+            throw new ProviderTable.Unsupported("huge mushroom cap provider " + cap.value().getClass().getSimpleName());
+        BlockState s = sp.state();
+        var W = net.minecraft.world.level.block.HugeMushroomBlock.WEST;
+        var E = net.minecraft.world.level.block.HugeMushroomBlock.EAST;
+        var N = net.minecraft.world.level.block.HugeMushroomBlock.NORTH;
+        var S = net.minecraft.world.level.block.HugeMushroomBlock.SOUTH;
+        var U = net.minecraft.world.level.block.HugeMushroomBlock.UP;
+        int n = red ? 32 : 16;
+        int[] w = new int[6 + n];
+        w[0] = red ? FT_HUGERED : FT_HUGEBROWN;
+        w[1] = c.stateProvider(stem.value());
+        w[2] = radius;
+        w[3] = c.blockPredicate(canPlaceOn);
+        w[4] = c.setOf(st -> st.is(BlockTags.REPLACEABLE_BY_MUSHROOMS));
+        w[5] = c.setOf(st -> st.is(BlockTags.LEAVES));
+        for (int i = 0; i < n; i++) {
+            BlockState v = s;
+            boolean has = s.hasProperty(W) && s.hasProperty(E) && s.hasProperty(N) && s.hasProperty(S) && (!red || s.hasProperty(U));
+            if (has) {
+                if (red) v = s.setValue(U, (i & 1) != 0).setValue(W, (i & 2) != 0).setValue(E, (i & 4) != 0).setValue(N, (i & 8) != 0).setValue(S, (i & 16) != 0);
+                else v = s.setValue(W, (i & 1) != 0).setValue(E, (i & 2) != 0).setValue(N, (i & 4) != 0).setValue(S, (i & 8) != 0);
+            }
+            w[6 + i] = id(v);
+        }
         return w;
     }
 

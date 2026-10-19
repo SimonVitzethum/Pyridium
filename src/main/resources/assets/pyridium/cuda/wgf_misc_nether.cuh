@@ -1,0 +1,233 @@
+// wgf_misc_nether.cuh - nether style features of the Misc family: ScatteredOreFeature, ReplaceBlobsFeature, DeltaFeature, SteppedColumnClusterFeature,
+// FillLayerFeature. Records written by MiscEncoder.
+#pragma once
+#include "wgf_misc_util.cuh"
+
+#define FT_SCATTERED_ORE 0x315
+#define FT_REPLACE_BLOBS 0x316
+#define FT_DELTA 0x317
+#define FT_STEPPED_COLUMN 0x318
+#define FT_FILL_LAYER 0x319
+
+// Math.round(float): closest int, ties towards +infinity (exact: floor(a + 0.5))
+__device__ __forceinline__ int mjRoundF(float a)
+{
+    float fl = floorf(a);
+    float diff = a - fl;          // exact in float
+    return (int)fl + (diff >= 0.5f ? 1 : 0);
+}
+
+// ---------------------------------------------------------------- ScatteredOreFeature  [type, size, discardBits, nTargets, (ruleOff, state)*]
+__device__ bool placeScatteredOre(FCtx& c, const int* f, int ox, int oy, int oz)
+{
+    const int size = f[1];
+    const float discard = fbits(f[2]);
+    const int nt = f[3];
+    int tries = rNextInt(c.r, size + 1);
+    for (int i = 0; i < tries; i++) {
+        int maxd = i < 7 ? i : 7;
+        int xd, yd, zd;
+        { float a = rNextFloat(c.r); float b = rNextFloat(c.r); xd = mjRoundF((a - b) * (float)maxd); }
+        { float a = rNextFloat(c.r); float b = rNextFloat(c.r); yd = mjRoundF((a - b) * (float)maxd); }
+        { float a = rNextFloat(c.r); float b = rNextFloat(c.r); zd = mjRoundF((a - b) * (float)maxd); }
+        int x = ox + xd, y = oy + yd, z = oz + zd;
+        int bs = getBlock(x, y, z);
+        for (int t = 0; t < nt; t++) {
+            const int* tg = f + 4 + t * 2;
+            if (!ruleEval(c, tg[0], bs, x, y, z)) continue;
+            bool ok;
+            if (discard <= 0.0f) ok = true;
+            else if (discard >= 1.0f) ok = false;
+            else { float nf = rNextFloat(c.r); ok = nf >= discard; }
+            if (!ok) {
+                ok = true;
+                for (int d = 0; d < 6 && ok; d++)
+                    if (mAir(getBlockRel(x, y, z, d))) ok = false;
+            }
+            if (ok) { setBlock(c, x, y, z, tg[1]); break; }
+        }
+    }
+    return true;
+}
+
+// BlockPos.withinBoxByManhattanDistance order (see the loops below): for depth: for x: for y: z = depth-|x|-|y| (then mirrored -z if != 0)
+
+// ---------------------------------------------------------------- ReplaceBlobsFeature  [type, targetSet, replaceState, radiusNode]
+__device__ bool placeReplaceBlobs(FCtx& c, const int* f, int ox, int oy, int oz)
+{
+    int minY = gFC[FC_MINY], maxY = gFC[FC_MINY] + gFC[FC_H] - 1;
+    int cy = oy < minY + 1 ? minY + 1 : (oy > maxY ? maxY : oy);
+    bool found = false;
+    while (cy > minY + 1) {
+        if (inSet(f[1], getBlock(ox, cy, oz))) { found = true; break; }
+        cy--;
+    }
+    if (!found) return false;
+    int rx = pvInt(gFT, f[3], c.r);
+    int ry = pvInt(gFT, f[3], c.r);
+    int rz = pvInt(gFT, f[3], c.r);
+    int maxR = rx > (ry > rz ? ry : rz) ? rx : (ry > rz ? ry : rz);
+    bool replaced = false;
+    bool stop = false;
+    for (int md = 0; md <= rx + ry + rz && !stop; md++) {
+        if (md > maxR) break;
+        int mmx = rx < md ? rx : md;
+        for (int mx = -mmx; mx <= mmx; mx++) {
+            int ax = mx < 0 ? -mx : mx;
+            int mmy = ry < md - ax ? ry : md - ax;
+            for (int my = -mmy; my <= mmy; my++) {
+                int ay = my < 0 ? -my : my;
+                int mz = md - ax - ay;
+                if (mz <= rz) {
+                    for (int s = 0; s < (mz != 0 ? 2 : 1); s++) {
+                        int px = ox + mx, py = cy + my, pz = oz + (s == 0 ? mz : -mz);
+                        if (inSet(f[1], getBlock(px, py, pz))) { setBlock(c, px, py, pz, f[2]); replaced = true; }
+                    }
+                }
+            }
+        }
+    }
+    return replaced;
+}
+
+// ---------------------------------------------------------------- DeltaFeature
+// [type, contentsBlockSet, contentsState, rimState, sizeNode, rimSizeNode, cannotReplaceSet]
+__device__ bool deltaIsClear(const int* f, int x, int y, int z)
+{
+    int st = getBlock(x, y, z);
+    if (inSet(f[1], st)) return false;
+    if (inSet(f[6], st)) return false;
+    for (int d = 0; d < 6; d++) {
+        bool air = mAir(getBlockRel(x, y, z, d));
+        if ((air && d != 1) || (!air && d == 1)) return false;
+    }
+    return true;
+}
+__device__ bool placeDelta(FCtx& c, const int* f, int ox, int oy, int oz)
+{
+    bool anyPlaced = false;
+    double dd = rNextDouble(c.r);
+    bool spawnRim = dd < 0.9;
+    int rimX = 0, rimZ = 0;
+    if (spawnRim) rimX = pvInt(gFT, f[5], c.r);
+    if (spawnRim) rimZ = pvInt(gFT, f[5], c.r);
+    bool hasRim = spawnRim && rimX != 0 && rimZ != 0;
+    int rx = pvInt(gFT, f[4], c.r);
+    int rz = pvInt(gFT, f[4], c.r);
+    int limit = rx > rz ? rx : rz;
+    for (int md = 0; md <= rx + rz; md++) {
+        if (md > limit) break;
+        int mmx = rx < md ? rx : md;
+        for (int mx = -mmx; mx <= mmx; mx++) {
+            int ax = mx < 0 ? -mx : mx;
+            int mmy = 0 < md - ax ? 0 : md - ax;
+            for (int my = -mmy; my <= mmy; my++) {
+                int ay = my < 0 ? -my : my;
+                int mz = md - ax - ay;
+                if (mz <= rz) {
+                    for (int s = 0; s < (mz != 0 ? 2 : 1); s++) {
+                        int px = ox + mx, py = oy + my, pz = oz + (s == 0 ? mz : -mz);
+                        if (deltaIsClear(f, px, py, pz)) {
+                            if (hasRim) { anyPlaced = true; setBlock(c, px, py, pz, f[3]); }
+                            int qx = px + rimX, qz = pz + rimZ;
+                            if (deltaIsClear(f, qx, py, qz)) { anyPlaced = true; setBlock(c, qx, py, qz, f[2]); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return anyPlaced;
+}
+
+// ---------------------------------------------------------------- SteppedColumnClusterFeature
+// [type, blockProvider, continueThroughPred, canReplacePred, cannotPlaceOnSet, clusterReachNode, columnCountNode, columnReachNode, heightNode]
+__device__ bool scCanPlaceAt(FCtx& c, const int* f, int x, int y, int z)
+{
+    if (!evalBlockPredicate(c, f[3], x, y, z)) return false;
+    int below = getBlock(x, y - 1, z);
+    return !mAir(below) && !inSet(f[4], below);
+}
+__device__ bool scPlaceColumn(FCtx& c, const int* f, int ox, int oy, int oz, int columnHeight, int reach)
+{
+    bool placedAny = false;
+    for (int z = oz - reach; z <= oz + reach; z++)
+        for (int x = ox - reach; x <= ox + reach; x++) {
+            int y = oy;
+            int ddx = x - ox, ddz = z - oz;
+            int stepLimit = (ddx < 0 ? -ddx : ddx) + (ddz < 0 ? -ddz : ddz);
+            bool have = false;
+            int cx = x, cy = y, cz = z;
+            if (evalBlockPredicate(c, f[3], x, y, z)) {
+                // findSurface
+                int limit = stepLimit;
+                while (cy > gFC[FC_MINY] + 1 && limit > 0) {
+                    limit--;
+                    if (scCanPlaceAt(c, f, cx, cy, cz)) { have = true; break; }
+                    cy--;
+                }
+            } else {
+                // findAir
+                int limit = stepLimit;
+                int maxY = gFC[FC_MINY] + gFC[FC_H] - 1;
+                while (cy <= maxY && limit > 0) {
+                    limit--;
+                    int st = getBlock(cx, cy, cz);
+                    if (inSet(f[4], st)) { have = false; break; }
+                    if (mAir(st)) { have = true; break; }
+                    cy++;
+                }
+            }
+            if (have) {
+                int blocksY = columnHeight - stepLimit / 2;
+                while (blocksY >= 0) {
+                    if (evalBlockPredicate(c, f[3], cx, cy, cz)) {
+                        int st = evalStateProvider(c, f[1], cx, cy, cz);
+                        setBlock(c, cx, cy, cz, st);
+                        cy++;
+                        placedAny = true;
+                    } else {
+                        if (!evalBlockPredicate(c, f[2], cx, cy, cz)) break;
+                        cy++;
+                    }
+                    blocksY--;
+                }
+            }
+        }
+    return placedAny;
+}
+__device__ bool placeSteppedColumn(FCtx& c, const int* f, int ox, int oy, int oz)
+{
+    if (!scCanPlaceAt(c, f, ox, oy, oz)) return false;
+    int columnHeight = pvInt(gFT, f[8], c.r);
+    int cr = pvInt(gFT, f[5], c.r);
+    int clusterReach = columnHeight < cr ? columnHeight : cr;
+    int count = pvInt(gFT, f[6], c.r);
+    bool placed = false;
+    for (int i = 0; i < count; i++) {
+        int rx = rNextInt(c.r, 2 * clusterReach + 1);
+        int ry = rNextInt(c.r, 1);
+        int rz = rNextInt(c.r, 2 * clusterReach + 1);
+        int px = ox - clusterReach + rx, py = oy + ry, pz = oz - clusterReach + rz;
+        int ddx = px - ox, ddz = pz - oz;
+        int dist = (ddx < 0 ? -ddx : ddx) + (py - oy < 0 ? oy - py : py - oy) + (ddz < 0 ? -ddz : ddz);
+        int blocksToPlaceY = columnHeight - dist;
+        if (blocksToPlaceY >= 0) {
+            int reach = pvInt(gFT, f[7], c.r);
+            placed |= scPlaceColumn(c, f, px, py, pz, blocksToPlaceY, reach);
+        }
+    }
+    return placed;
+}
+
+// ---------------------------------------------------------------- FillLayerFeature  [type, height, state]
+__device__ bool placeFillLayer(FCtx& c, const int* f, int ox, int oy, int oz)
+{
+    for (int dx = 0; dx < 16; dx++)
+        for (int dz = 0; dz < 16; dz++) {
+            int x = ox + dx, z = oz + dz;
+            int y = gFC[FC_MINY] + f[1];
+            if (mAir(getBlock(x, y, z))) setBlock(c, x, y, z, f[2]);
+        }
+    return true;
+}
