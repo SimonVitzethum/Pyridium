@@ -84,7 +84,6 @@ public final class MiscEncoder {
         if (f instanceof net.minecraft.world.level.levelgen.feature.DeltaFeature d) return delta(d);
         if (f instanceof net.minecraft.world.level.levelgen.feature.SteppedColumnClusterFeature s) return steppedColumn(s);
         if (f instanceof net.minecraft.world.level.levelgen.feature.ChorusPlantFeature) return chorus();
-        if (f instanceof net.minecraft.world.level.levelgen.feature.HugeFungusFeature hf) return hugeFungus(hf);
         if (f instanceof net.minecraft.world.level.levelgen.feature.EndSpikeFeature es) return endSpike(es);
         if (f instanceof net.minecraft.world.level.levelgen.feature.EndIslandFeature)
             return new int[]{FT_END_ISLAND, id(Blocks.END_STONE.defaultBlockState())};
@@ -238,32 +237,6 @@ public final class MiscEncoder {
         return w;
     }
 
-    private int[] hugeFungus(net.minecraft.world.level.levelgen.feature.HugeFungusFeature f) {
-        if (f.planted()) throw new ProviderTable.Unsupported("huge fungus planted (bonemeal variant, destroyBlock side effects)");
-        int genDepth;
-        try {
-            var ctx = (net.minecraft.world.level.levelgen.WorldGenerationContext) ExactPlan.fieldIn(c.pt, "ctx");
-            genDepth = ctx.getGenDepth();
-        } catch (ReflectiveOperationException e) {
-            throw new ProviderTable.Unsupported("huge fungus gen depth: " + e);
-        }
-        int[] w = new int[15];
-        w[0] = FT_FUNGUS;
-        Block base = f.validBaseState().getBlock();
-        w[1] = blockSet(base);
-        w[2] = id(f.stemState());
-        w[3] = id(f.hatState());
-        w[4] = id(f.decorState());
-        w[5] = c.blockPredicate(f.replaceableBlocks());
-        w[6] = c.setOf(BlockState::canBeReplaced);
-        w[7] = blockSet(f.hatState().getBlock());
-        w[8] = f.hatState().is(Blocks.NETHER_WART_BLOCK) ? 1 : 0;
-        w[9] = genDepth;
-        w[10] = id(Blocks.AIR.defaultBlockState());
-        w[11] = id(Blocks.WEEPING_VINES_PLANT.defaultBlockState());
-        for (int a = 0; a < 3; a++) w[12 + a] = id(Blocks.WEEPING_VINES.defaultBlockState().setValue(net.minecraft.world.level.block.GrowingPlantHeadBlock.AGE, 23 + a));
-        return w;
-    }
 
     private int[] chorus() {
         int[] w = new int[69];

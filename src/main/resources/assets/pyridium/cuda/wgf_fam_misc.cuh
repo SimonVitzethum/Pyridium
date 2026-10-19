@@ -41,7 +41,6 @@ __device__ bool placeFamMisc(FCtx& c, const int* f, int x, int y, int z)
     case FT_END_PLATFORM: return placeEndPlatform(c, f, x, y, z);
     case FT_CHORUS: return placeChorus(c, f, x, y, z);
     case FT_END_SPIKE: return placeEndSpike(c, f, x, y, z);
-    case FT_FUNGUS: return placeHugeFungus(c, f, x, y, z);
     case FT_MONSTERROOM: return placeMonsterRoom(c, f, x, y, z);
     }
     return false;
