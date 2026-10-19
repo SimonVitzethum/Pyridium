@@ -52,6 +52,7 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
     public final boolean pointsUseBeardifier;
     private final GpuCompute.Kernel coords, taskPipe, taskPt, aqPipe, sfPipe;
     private final List<GpuCompute.Kernel> groupPipes;
+    private final simon.pyridium.worldgen.gen.CarverGpu carver;
     private final List<GpuCompute.Kernel> pipes = new ArrayList<>();
     /** GPU-Wandzeit des letzten Stapels (ms). */
     public double lastMs;
@@ -101,6 +102,13 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
      */
     public ExactTerrainPipeline(GpuCompute vk, Model m, int minY, int height, int maxY, long seed, int capacity, GpuCompute.BinarySource spv,
                                 boolean codegen) throws Exception {
+        this(vk, m, minY, height, maxY, seed, capacity, spv, codegen, null);
+    }
+
+    /** carver != null: the exact carving masks (simon.pyridium.worldgen.gen.CarverGpu) are applied after the surface (aquifer pass 4). */
+    public ExactTerrainPipeline(GpuCompute vk, Model m, int minY, int height, int maxY, long seed, int capacity, GpuCompute.BinarySource spv,
+                                boolean codegen, simon.pyridium.worldgen.gen.CarverGpu carver) throws Exception {
+        this.carver = carver;
         if (!m.unsupported().isEmpty()) throw new IllegalArgumentException("nicht unterstuetzt: " + m.unsupported());
         this.vk = vk;
         this.minY = minY;
@@ -124,7 +132,10 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
         long[] bCoord = vk.deviceBuffer((long) capacity * Math.max(1, plan.coordEntries) * 12L);
         long[] bScratch = vk.deviceBuffer((long) capacity * plan.scratchFloats * 4L);
         long[] bCode = vk.upload(plan.points.encodeCode()), bPParam = vk.upload(plan.points.params.toIntArray());
-        int[] aqp = m.aquifer().encode();
+        int[] aqp = java.util.Arrays.copyOf(m.aquifer().encode(), 24);
+        aqp[16] = net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+        aqp[17] = net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(net.minecraft.world.level.block.Blocks.WATER.defaultBlockState());
+        aqp[18] = net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(net.minecraft.world.level.block.Blocks.LAVA.defaultBlockState());
         aqp[14] = plan.tasks.get(plan.root).offset;
         aqp[15] = stateWords;
         long[] bAq = vk.upload(aqp), bAqState = vk.deviceBuffer((long) capacity * stateWords * 4L);
@@ -146,14 +157,14 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
         coords = pipe(spv, "wg_exact_coords", 10, 64);
         taskPipe = pipe(spv, "wg_exact_task", 11, 128);
         taskPt = pipe(spv, "wg_exact_task_pt", 11, 128);
-        aqPipe = pipe(spv, "wg_exact_aquifer", 16, 64);
+        aqPipe = pipe(spv, "wg_exact_aquifer", 19, 64);
         sfPipe = pipe(spv, "wg_exact_surface", 16, 64);
         long[][] base = {bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bBeard};
         coords.bind(java.util.Arrays.copyOf(base, 10));
         taskPipe.bind(base);
         taskPt.bind(base);
         aqPipe.bind(bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bAq, bAqState, bSubst,
-                bSurfIdx, bSurfVal, bSurfPos);
+                bSurfIdx, bSurfVal, bSurfPos, carver != null ? carver.maskBuffer() : bAq, bState, carver != null ? carver.flagsBuffer() : bAq);
         sfPipe.bind(bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bSf, bSubst, bWin, bState,
                 bStateTmp, bCol);
         groupPipes = codegen ? vk.groupKernels(plan, false, 11)
@@ -242,6 +253,7 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
         ints(bSurfIdx[1], n * 35).put(0, st.idx(), 0, n * 35);
         ints(bSurfPos[1], st.count() * 2).put(0, st.pos(), 0, st.count() * 2);
         List<GpuCompute.Dispatch> list = new ArrayList<>();
+        if (carver != null) list.addAll(carver.prepare(n, chunkXZ));
         int[] push = {0, n, plan.scratchFloats, plan.coordEntries, plan.coordSegs.size(), 0, 0, 0};
         if (plan.coordEntries > 0) list.add(new GpuCompute.Dispatch(coords, push.clone(), (plan.coordEntries + 63) / 64, n));
         GpuCompute.addGroups(list, plan, groupPipes, taskPipe, taskPt, push, n);
@@ -259,6 +271,11 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
             int[] p = push.clone();
             p[0] = pass;
             list.add(new GpuCompute.Dispatch(sfPipe, p, 4, n));
+        }
+        if (carver != null) {
+            int[] a4 = push.clone();
+            a4[0] = 4;
+            list.add(new GpuCompute.Dispatch(aqPipe, a4, 4, n));
         }
         lastList = list;
         return list;

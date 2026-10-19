@@ -14,7 +14,9 @@ extern "C" __global__ void __launch_bounds__(256) wg_full_height(FullPush p)
     int tid = threadIdx.x;
     const int H = gCfg[CFG_HEIGHT];
     int z = tid & 15, x = tid >> 4;
-    const int* col = gStates + (size_t)c * H * 256 + z + x * 16;
+    const int* remap = (const int*)vf_b[6];      // tile mode: chunk index -> tile index (null otherwise)
+    int cs = remap ? remap[c] : c;
+    const int* col = gStates + (size_t)cs * H * 256 + z + x * 16;
     unsigned char* light = p.a[2] ? (unsigned char*)vf_b[4] + (size_t)c * H * 128 : nullptr;
     int h0 = 0, h1 = 0, h2 = 0, h3 = 0;
     int L = 15;

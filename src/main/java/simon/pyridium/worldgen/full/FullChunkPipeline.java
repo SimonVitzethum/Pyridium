@@ -28,6 +28,7 @@ import simon.pyridium.worldgen.exact.GpuCompute;
 public final class FullChunkPipeline implements AutoCloseable {
     public static final int SEC_STRIDE = 1288, HSTRIDE = 64;
     private static final int RING = 3;
+    private static final long[] NONE = {0, 0, 0};
 
     public final int minY, height, sections, capacity, bcap, qh, quarts, ys, qhb;
     private final CudaCompute vk;
@@ -45,6 +46,9 @@ public final class FullChunkPipeline implements AutoCloseable {
     public final double[] stageMs = new double[8];
     public static final String[] STAGES = {"biomes", "window", "terrain", "carve", "ore", "stages", "height+light", "pack"};
     public boolean profile;
+    private simon.pyridium.worldgen.gen.TileFeatures tile;
+    /** The terrain pipeline already applies the exact Vanilla carvers (CarverGpu): the approximate carve stage is skipped. */
+    public boolean exactCarvers;
     /** bit 0 carvers, bit 1 ores, bit 2 extra stages, bit 3 decoration (-Dpyridium.fullStages, tests). */
     public int stageMask = Integer.getInteger("pyridium.fullStages", 255);
     private int profLogged;
@@ -149,8 +153,8 @@ public final class FullChunkPipeline implements AutoCloseable {
         kWin = kernel(src, "wg_full_win", 4, 128);
         kCarve = kernel(src, "wg_full_carve", 6, 256);
         kOre = kernel(src, "wg_full_ore", 6, 256);
-        kPack = kernel(src, "wg_full_pack", 6, 256);
-        kHeight = kernel(src, "wg_full_height", 6, 256);
+        kPack = kernel(src, "wg_full_pack", 7, 256);
+        kHeight = kernel(src, "wg_full_height", 7, 256);
         kZero = kernel(src, "wg_full_zero", 1, 256);
         kDecor = kernel(src, "wg_full_decor", 7, 256);
         long[] bDecor = vk.upload(decorTable);
@@ -158,8 +162,8 @@ public final class FullChunkPipeline implements AutoCloseable {
         kWin.bind(biome.outBuffer(), bSlots, bMap, terrain.windowBuffer());
         kCarve.bind(ch, st, bFlags, bCarve, bOre, bCfg);
         kOre.bind(ch, st, bFlags, bCarve, bOre, bCfg);
-        kPack.bind(ch, st, bPack, bFlags, bOre, bCfg);
-        kHeight.bind(ch, st, bFlags, bHeight, bLight, bCfg);
+        kPack.bind(ch, st, bPack, bFlags, bOre, bCfg, NONE);
+        kHeight.bind(ch, st, bFlags, bHeight, bLight, bCfg, NONE);
         kZero.bind(bLight);
         kDecor.bind(ch, st, bFlags, bDecor, biome.outBuffer(), bCfg, bSlots);
     }
@@ -207,9 +211,17 @@ public final class FullChunkPipeline implements AutoCloseable {
      * Generates up to n chunks (block minima in chunkXZ); returns the batch (possibly fewer chunks than asked, when the
      * biome neighbourhood exceeds the biome capacity: the caller re-queues the rest) or null for n == 0.
      */
-    public Out run(int n, int[] chunkXZ) throws InterruptedException {
+    /** Terrain part of one batch (biomes, window gather, terrain with carvers) prepared for a chunk list. */
+    private final class Sub {
+        int n, u;
+        int[] own, cxz;
+        List<GpuCompute.Dispatch> list = new ArrayList<>();
+        List<Integer> stage = new ArrayList<>();
+    }
+
+    /** Builds the biome slots and the terrain dispatches for up to n chunks (fewer if the biome neighbourhood exceeds its capacity). */
+    private Sub prepareTerrain(int n, int[] chunkXZ) {
         n = Math.min(n, capacity);
-        if (beforeRun != null && (stageMask & 4) != 0) beforeRun.accept(n, chunkXZ);
         // unique biome chunks: own + 8 neighbours, dedup over the batch
         Long2IntOpenHashMap slot = new Long2IntOpenHashMap();
         slot.defaultReturnValue(-1);
@@ -238,7 +250,6 @@ public final class FullChunkPipeline implements AutoCloseable {
                     winSlots[c * 9 + (dz + 1) * 3 + dx + 1] = s;
                 }
             if (!ok) {
-                // roll back this chunk's new slots (they stay in the map but unused; harmless) and stop
                 u = Math.max(u, before);
                 break;
             }
@@ -247,24 +258,39 @@ public final class FullChunkPipeline implements AutoCloseable {
         }
         n = done;
         if (n == 0) return null;
+        Sub sb = new Sub();
+        sb.n = n;
+        sb.u = u;
+        sb.own = own;
         lastUnique = u;
+        ExactTerrainPipeline.ints(bSlots[1], n * 9).put(0, winSlots, 0, n * 9);
+        var bl = biome.prepare(u, slotXZ);
+        sb.list.addAll(bl);
+        sb.stage.addAll(java.util.Collections.nCopies(bl.size(), 0));
+        sb.list.add(new GpuCompute.Dispatch(kWin, new int[]{n, qh, quarts, ys, qhb, 0, 0, 0}, (36 * qh + 127) / 128, n));
+        sb.stage.add(1);
+        sb.cxz = java.util.Arrays.copyOf(chunkXZ, n * 2);
+        var tl = terrain.prepare(n, sb.cxz);
+        sb.list.addAll(tl);
+        sb.stage.addAll(java.util.Collections.nCopies(tl.size(), 2));
+        return sb;
+    }
+
+    public Out run(int n, int[] chunkXZ) throws InterruptedException {
+        if (n <= 0) return null;
+        if (tile != null) return runTiled(n, chunkXZ);
+        if (beforeRun != null && (stageMask & 4) != 0) beforeRun.accept(Math.min(n, capacity), chunkXZ);
+        Sub sb = prepareTerrain(n, chunkXZ);
+        if (sb == null) return null;
+        n = sb.n;
+        int[] own = sb.own, cxz = sb.cxz;
         int set = ring;
         ring = (ring + 1) % RING;
         free[set].acquire();
-        // host inputs
-        ExactTerrainPipeline.ints(bSlots[1], n * 9).put(0, winSlots, 0, n * 9);
-        List<GpuCompute.Dispatch> list = new ArrayList<>();
-        List<Integer> stage = new ArrayList<>();
-        var bl = biome.prepare(u, slotXZ);
-        list.addAll(bl);
-        stage.addAll(java.util.Collections.nCopies(bl.size(), 0));
-        list.add(new GpuCompute.Dispatch(kWin, new int[]{n, qh, quarts, ys, qhb, 0, 0, 0}, (36 * qh + 127) / 128, n));
-        stage.add(1);
-        int[] cxz = java.util.Arrays.copyOf(chunkXZ, n * 2);
-        var tl = terrain.prepare(n, cxz);
-        list.addAll(tl);
-        stage.addAll(java.util.Collections.nCopies(tl.size(), 2));
-        if ((stageMask & 1) != 0) {
+        List<GpuCompute.Dispatch> list = sb.list;
+        List<Integer> stage = sb.stage;
+        int u = sb.u;
+        if ((stageMask & 1) != 0 && !exactCarvers) {
             list.add(new GpuCompute.Dispatch(kCarve, new int[]{n, 0, 0, 0, 0, 0, 0, 0}, n, 1));
             stage.add(3);
         }
@@ -305,6 +331,64 @@ public final class FullChunkPipeline implements AutoCloseable {
             for (int i = 0; i < t.length; i++) stageMs[stage.get(i)] += t[i];
         }
         return new Out(n, set, cxz, own);
+    }
+
+    /** Tile mode (exact features): terrain for requested chunks + 2-chunk ring, decoration across borders, output of the requested chunks. */
+    private Out runTiled(int nReq, int[] reqXZ) throws InterruptedException {
+        simon.pyridium.worldgen.gen.TileFeatures.Layout l = tile.layout(nReq, reqXZ);
+        int n = l.n;
+        tile.configure(l);
+        double ms = 0;
+        for (int off = 0; off < l.nRt; ) {
+            int k = Math.min(capacity, l.nRt - off);
+            int[] xz = java.util.Arrays.copyOfRange(l.rtXZ, off * 2, (off + k) * 2);
+            if (beforeRun != null && (stageMask & 4) != 0) beforeRun.accept(k, xz);
+            Sub sb = prepareTerrain(k, xz);
+            if (sb == null) throw new IllegalStateException("biome capacity too small for one chunk");
+            List<GpuCompute.Dispatch> list = sb.list;
+            if ((stageMask & 4) != 0) for (GpuCompute.Dispatch d : extraStages) {
+                int[] p = d.push().clone();
+                p[0] = sb.n;
+                list.add(new GpuCompute.Dispatch(d.kernel(), p, d.gx(), sb.n));
+            }
+            int[] subTile = new int[sb.n];
+            System.arraycopy(l.rt, off, subTile, 0, sb.n);
+            list.add(tile.put(l, subTile, sb.own, sb.n, terrain.stateBuffer(), biome.outBuffer()));
+            ms += vk.run(list);
+            off += sb.n;
+        }
+        int set = ring;
+        ring = (ring + 1) % RING;
+        free[set].acquire();
+        List<GpuCompute.Dispatch> list = new ArrayList<>(tile.featurePhase(l));
+        list.addAll(tile.output(l));
+        if (light) list.add(new GpuCompute.Dispatch(kZero, new int[]{n * height * 32, 0, 0, 0, 0, 0, 0, 0}, (n * height * 32 + 255) / 256 > 4096 ? 4096 : (n * height * 32 + 255) / 256, 1));
+        list.add(new GpuCompute.Dispatch(kHeight, new int[]{n, 0, light ? 1 : 0, 0, 0, 0, 0, 0}, n, 1));
+        list.add(new GpuCompute.Dispatch(kPack, new int[]{n, sections, 0, 0, 0, 0, 0, 0}, sections, n));
+        List<long[]> copies = new ArrayList<>();
+        copies.add(new long[]{bPack[0], rbPack[set][0], (long) n * sections * SEC_STRIDE * 4});
+        copies.add(new long[]{bHeight[0], rbHeight[set][0], (long) n * 4 * HSTRIDE * 8});
+        copies.add(new long[]{tile.biomeOutBuffer()[0], rbBio[set][0], (long) n * quarts * 4});
+        if (light) copies.add(new long[]{bLight[0], rbLight[set][0], (long) n * height * 128});
+        ms += vk.run(list, copies);
+        lastMs = ms;
+        int[] own = new int[n];
+        for (int i = 0; i < n; i++) own[i] = i;
+        return new Out(n, set, java.util.Arrays.copyOf(reqXZ, n * 2), own);
+    }
+
+    /** Switches to tile mode: exact feature decoration on a tile (approximate ore/decor stages are skipped). */
+    public void enableTile(simon.pyridium.worldgen.gen.TileFeatures t) {
+        this.tile = t;
+        kPack.bind(terrainTileBuffers(t, true));
+        kHeight.bind(terrainTileBuffers(t, false));
+        stageMask &= ~(2 | 8);
+    }
+
+    private long[][] terrainTileBuffers(simon.pyridium.worldgen.gen.TileFeatures t, boolean pack) {
+        long[] ch = terrain.chunkBuffer();
+        return pack ? new long[][]{ch, t.stateBuffer(), bPack, bFlags, bOre, bCfg, t.remapBuffer()}
+                : new long[][]{ch, t.stateBuffer(), bFlags, bHeight, bLight, bCfg, t.remapBuffer()};
     }
 
     /** Waits until all ring slots were consumed (before closing/rebuilding). */

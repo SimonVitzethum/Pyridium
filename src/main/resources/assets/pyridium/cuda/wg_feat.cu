@@ -1,0 +1,78 @@
+// wg_feat.cu - exact feature decoration of one wave of tile chunks (see wgf_core.cuh). One thread per chunk.
+//
+// Extension layout (each owner edits only its own files):
+//   wgf_pred.cuh   BlockPredicate evaluation              evalBlockPredicate
+//   wgf_state.cuh  BlockStateProvider evaluation          evalStateProvider
+//   wgf_mods.cuh   placement modifiers beyond the core    placeModExtra
+//   wgf_ore.cuh    family 0: OreFeature (type 1)
+//   wgf_fam_veg.cuh   family 1 (type ids 0x100..0x1ff): vegetation, selectors, patches, columns, vines ...
+//   wgf_fam_tree.cuh  family 2 (0x200..0x2ff): TreeFeature, trunk/foliage/root placers, decorators
+//   wgf_fam_misc.cuh  family 3 (0x300..0x3ff): disks, lakes, springs, ice, geodes, dripstone, fossils, mushrooms, corals ...
+#include "wgf_core.cuh"
+#include "wgf_pred.cuh"
+#include "wgf_state.cuh"
+#include "wgf_mods.cuh"
+#include "wgf_ore.cuh"
+#include "wgf_fam_veg.cuh"
+#include "wgf_fam_tree.cuh"
+#include "wgf_fam_misc.cuh"
+
+struct ExactPush { int task; int chunkCount; int scratchFloats; int coordEntries; int coordSegs; int pad0; int pad1; int pad2; };
+
+// Feature record dispatch: [type, ...], family = type >> 8
+__device__ bool placeConfigured(FCtx& c, int featOff, int x, int y, int z)
+{
+    const int* f = gFT + featOff;
+    switch (f[0] >> 8) {
+    case 0: if (f[0] == FT_ORE) return placeOre(c, f, x, y, z); return false;
+    case 1: return placeFamVeg(c, f, x, y, z);
+    case 2: return placeFamTree(c, f, x, y, z);
+    case 3: return placeFamMisc(c, f, x, y, z);
+    }
+    return false;
+}
+
+extern "C" __global__ void __launch_bounds__(64) wg_feat(ExactPush p)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.chunkCount) return;
+    int tile = gWave[p.scratchFloats + i];     // scratchFloats = offset of this wave in the list
+    int W = gFC[FC_W];
+    int cx = gFC[FC_X0] + tile % W, cz = gFC[FC_Z0] + tile / W;
+    FCtx c;
+    wInit(c.r);
+    c.cx0 = cx; c.cz0 = cz;
+    jlong seed = (jlong)((julong)(uint)gFC[FC_SEEDLO] | ((julong)(uint)gFC[FC_SEEDHI] << 32));
+    jlong deco = wDecorationSeed(c.r, seed, cx * 16, cz * 16);
+    // biomes present in the 3x3 chunks
+    const int BW = gFC[FC_BW];
+    unsigned int present[8];
+    for (int w = 0; w < BW; w++) present[w] = 0;
+    for (int dz = -1; dz <= 1; dz++)
+        for (int dx = -1; dx <= 1; dx++) {
+            int t = tileOf((cx + dx) * 16, (cz + dz) * 16);
+            if (t < 0) continue;
+            for (int w = 0; w < BW; w++) present[w] |= gBSet[(size_t)t * BW + w];
+        }
+    int minY = gFC[FC_MINY];
+    int nBiomes = gFC[FC_NBIOMES];
+    for (int step = 0; step < gFC[FC_NSTEPS]; step++) {
+        const int* st = gFT + gFT[gFC[FC_DIR] + step];
+        int nf = st[0], mw = st[1];
+        for (int w = 0; w < mw; w++) {
+            unsigned int u = 0;
+            for (int b = 0; b < nBiomes; b++)
+                if ((present[b >> 5] >> (b & 31)) & 1u) u |= (unsigned int)st[2 + nf + b * mw + w];
+            while (u) {
+                int bit = __ffs((int)u) - 1;
+                u &= u - 1;
+                int idx = w * 32 + bit;
+                const int* pf = gFT + st[2 + idx];
+                if (pf[0] < 0) continue;
+                wFeatureSeed(c.r, deco, idx, step);
+                c.topStep = step; c.topIdx = idx;
+                placeRec(c, pf, 0, cx * 16, minY, cz * 16);
+            }
+        }
+    }
+}

@@ -16,5 +16,7 @@ public class Pyridium implements ModInitializer {
 		ServerLifecycleEvents.SERVER_STARTING.register(simon.pyridium.worldgen.full.FullChunkService::serverStarting);
 		ServerLifecycleEvents.SERVER_STOPPED.register(simon.pyridium.worldgen.full.FullChunkService::serverStopped);
 		ServerLifecycleEvents.SERVER_STARTED.register(WorldgenBench::serverStarted);
+		ServerLifecycleEvents.SERVER_STARTED.register(simon.pyridium.worldgen.gen.CarverCheck::serverStarted);
+		ServerLifecycleEvents.SERVER_STARTED.register(simon.pyridium.worldgen.full.ChunkCompare::serverStarted);
 	}
 }

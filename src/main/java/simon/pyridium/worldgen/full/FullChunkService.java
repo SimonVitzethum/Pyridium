@@ -116,6 +116,10 @@ public final class FullChunkService {
         WorldGenerationContext ctx;
         long seed;
         net.minecraft.world.level.levelgen.RandomState rs;
+        net.minecraft.world.level.biome.BiomeSource biomeSource;
+        net.minecraft.world.level.chunk.ChunkGenerator chunkGen;
+        simon.pyridium.worldgen.gen.TileFeatures tileFeatures;
+        simon.pyridium.worldgen.gen.CarverGpu carver;
         @Nullable FullStructures structs;
         FullTables tables;
         Strategy<BlockState> blockStrategy;
@@ -131,6 +135,10 @@ public final class FullChunkService {
                 }
                 pipe.close();
             }
+            if (tileFeatures != null) tileFeatures.close();
+            tileFeatures = null;
+            if (carver != null) carver.close();
+            carver = null;
             if (terrain != null) terrain.close();
             if (biome != null) biome.close();
             if (gvk != null) gvk.close();
@@ -385,6 +393,10 @@ public final class FullChunkService {
     /** Vertical biome subsampling (quarts per sample): 4 = one biome per 16 blocks of height in the fast path. */
     private static final int BIOME_YS = !"exact".equals(System.getProperty("pyridium.fullMode", "fast")) && !VERIFY ? Math.max(1, Integer.getInteger("pyridium.fullBiomeYs", 8)) : 1;
     private static final double VRAM_SHARE = Double.parseDouble(System.getProperty("pyridium.fullVramShare", "0.11"));
+    /** Exact Vanilla carvers (CarverGpu) replace the approximate wg_full_carve stage in exact mode (-Dpyridium.exactCarvers=false to compare). */
+    private static final boolean EXACT_CARVERS = Boolean.parseBoolean(System.getProperty("pyridium.exactCarvers", "true"));
+    /** Exact Vanilla feature decoration on a tile (gen/TileFeatures, wgf_*.cuh); replaces the approximate ore/decor stages. */
+    private static final boolean EXACT_FEATURES = Boolean.parseBoolean(System.getProperty("pyridium.exactFeatures", "true"));
     private static final boolean FAST = !"exact".equals(System.getProperty("pyridium.fullMode", "fast"));
 
     private void setup(Gen g, Request r) {
@@ -483,6 +495,8 @@ public final class FullChunkService {
         g.sea = settings.seaLevel();
         g.seed = r.rs.seed();
         g.rs = r.rs;
+        g.biomeSource = r.gen.getBiomeSource();
+        g.chunkGen = r.gen;
         g.fast = FAST && !VERIFY;
         if ((g.height & 15) != 0 || g.height > 512) {
             g.disabled = "Hoehe " + g.height;
@@ -525,7 +539,8 @@ public final class FullChunkService {
                 + 4L * simon.pyridium.worldgen.exact.ExactAquifer.stateWords(g.minY, g.height) + 36L * qh * 8 + 35 * 16 * 4 * 8;
         long biomeBytes = (long) (3.5 * ((long) bp.scratchFloats * 4 + (long) bp.coordEntries * 12 + (long) quarts * 18 * 4));
         long outBytes = (long) (g.height >> 4) * 1284 * 4 + 4 * 64 * 8 + (long) g.height * 128;
-        g.perChunk = (long) ((terrainBytes + biomeBytes + outBytes) * 1.15);
+        long tileBytes = EXACT_FEATURES ? 4L * ((long) g.height * 256 * 4 + 16L * qh * 4 + 6 * 256 * 2 + 64) : 0;
+        g.perChunk = (long) ((terrainBytes + biomeBytes + outBytes + tileBytes) * 1.15);
         return true;
     }
 
@@ -535,7 +550,12 @@ public final class FullChunkService {
         g.gvk = gvk;
         TerrainSource terrain;
         if (g.fast) terrain = new FastTerrainPipeline(gvk, g.fastModel, g.minY, g.height, g.maxY, g.sea, g.seed, cap, ExactTerrainPipeline.JAR, true);
-        else terrain = new ExactTerrainPipeline(gvk, g.exactModel, g.minY, g.height, g.maxY, g.seed, cap, ExactTerrainPipeline.JAR, true);
+        else {
+            simon.pyridium.worldgen.gen.CarverGpu carver = null;
+            if (EXACT_CARVERS) carver = new simon.pyridium.worldgen.gen.CarverGpu(gvk, g.rs, g.biomeSource, g.ctx, g.seed, g.minY, g.height, cap, g.tables.flags, ExactTerrainPipeline.JAR);
+            g.carver = carver;
+            terrain = new ExactTerrainPipeline(gvk, g.exactModel, g.minY, g.height, g.maxY, g.seed, cap, ExactTerrainPipeline.JAR, true, carver);
+        }
         g.terrain = terrain;
         ExactBiomePipeline biome = new ExactBiomePipeline(gvk, g.biomeModel, g.minY, g.height, Math.min(9 * cap, cap * 3 + 64), ExactTerrainPipeline.JAR, true, BIOME_YS);
         g.biome = biome;
@@ -549,6 +569,16 @@ public final class FullChunkService {
                 Block.BLOCK_STATE_REGISTRY.getId(Blocks.LAVA.defaultBlockState()), Block.BLOCK_STATE_REGISTRY.getId(Blocks.BEDROCK.defaultBlockState()),
                 ExactTerrainPipeline.JAR, !Boolean.getBoolean("pyridium.fullNoLight"));
         pipe.profile = PROFILE;
+        pipe.exactCarvers = g.carver != null;
+        if (EXACT_FEATURES && !g.fast && g.carver != null) {
+            var fcomp = new simon.pyridium.worldgen.gen.FeatureCompiler(g.chunkGen, biome.biomes.biomes, g.ctx);
+            int[] sin = new int[65536];
+            for (int i = 0; i < sin.length; i++) sin[i] = Float.floatToRawIntBits((float) Math.sin(i / 10430.378350470453));
+            int tileCap = Math.min(1024, cap * 4 + 64);
+            g.tileFeatures = new simon.pyridium.worldgen.gen.TileFeatures(gvk, fcomp, g.tables.flags, sin, g.minY, g.height, tileCap, biome.biomes.biomes.size(), g.seed,
+                    Block.BLOCK_STATE_REGISTRY.getId(Blocks.AIR.defaultBlockState()), g.sea, ExactTerrainPipeline.JAR);
+            pipe.enableTile(g.tileFeatures);
+        }
         // Strukturen (GPU, echte Bloecke): Arena + Stufe wg_full_struct; Fehler schalten sie nur ab
         if (g.structs == null && g.rs != null) {
             g.structs = FullStructures.create(gvk, server, g.rs, g.settings, biome.biomes, g.seed, g.minY, g.height, g.sea);

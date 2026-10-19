@@ -22,6 +22,12 @@
 #define gSurfVal ((int*)vf_b[14])
 
 #define gSurfPos ((ivec2*)vf_b[15])
+// pass 4 (carver mask apply): mask bits per column (12 words), final block states, state flags
+#define gCarveMask ((const uint*)vf_b[16])
+#define gCarveStates ((int*)vf_b[17])
+#define gCarveFlags ((const int*)vf_b[18])
+#define F_UNCARVABLE_BIT 2097152
+
 
 
 // ---------- Fluessigkeitsstatus ----------
@@ -247,6 +253,84 @@ __device__ ivec3 cellLoc(int chunk, int index)
 }
 
 
+// computeSubstance(x, y, z, density) -> code | 128 (schedule fluid update); shared by pass 2 (terrain) and pass 4 (carver mask)
+__device__ uint substanceAt(int chunk, ivec2 cm, ivec3 gmin, ivec3 gsz, int x, int y, int z, float density)
+{
+    Fluid global = globalFluid(y);
+    int skipAbove = gAqState[stateBase(chunk) + SURF_WORDS];
+    if (y > skipAbove) { return uint(fluidAt(global, y)); }
+    if (fluidAt(global, y) == SUBST_LAVA) { return uint(SUBST_LAVA); }
+    int xA = (x - 5) >> 4, yA = gridY(y + 1), zA = (z - 5) >> 4;
+    int d1 = 2147483647, d2 = 2147483647, d3 = 2147483647, d4 = 2147483647;
+    int c1 = 0, c2 = 0, c3 = 0, c4 = 0;
+    for (int x1 = 0; x1 <= 1; x1++)
+        for (int y1 = -1; y1 <= 1; y1++)
+            for (int z1 = 0; z1 <= 1; z1++)
+            {
+                int gx = xA + x1, gy = yA + y1, gz = zA + z1;
+                int index = ((gy - gmin.y) * gsz.z + (gz - gmin.z)) * gsz.x + (gx - gmin.x);
+                ivec3 loc = cellLoc(chunk, index);
+                int dx = loc.x - x, dy = loc.y - y, dz = loc.z - z;
+                int nd = dx * dx + dy * dy + dz * dz;
+                if (d1 >= nd) { c4 = c3; c3 = c2; c2 = c1; c1 = index; d4 = d3; d3 = d2; d2 = d1; d1 = nd; }
+                else if (d2 >= nd) { c4 = c3; c3 = c2; c2 = index; d4 = d3; d3 = d2; d2 = nd; }
+                else if (d3 >= nd) { c4 = c3; c3 = index; d4 = d3; d3 = nd; }
+                else if (d4 >= nd) { c4 = index; d4 = nd; }
+            }
+    Fluid s1 = cellStatus(chunk, c1);
+    double sim12 = similarity(d1, d2);
+    int fluidState = fluidAt(s1, y);
+    double FLOWING = similarity(100, 144); // FLOWING_UPDATE_SIMULARITY, gleich gerechnet wie Vanilla
+    if (sim12 <= 0.0)
+    {
+        bool sched = false;
+        if (sim12 >= FLOWING)
+        {
+            Fluid s2 = cellStatus(chunk, c2);
+            sched = !(s1.level == s2.level && s1.type == s2.type);
+        }
+        return uint(fluidState) | (sched ? 128u : 0u);
+    }
+    if (fluidState == SUBST_WATER && fluidAt(globalFluid(y - 1), y - 1) == SUBST_LAVA)
+    {
+        return uint(fluidState) | 128u;
+    }
+    double barrier = double(uintBitsToFloat(0x7fc00000u));
+    Fluid s2 = cellStatus(chunk, c2);
+    double b12 = sim12 * pressure(x, y, z, barrier, s1, s2);
+    if (double(density) + b12 > 0.0) { return uint(SUBST_SOLID); }
+    Fluid s3 = cellStatus(chunk, c3);
+    double sim13 = similarity(d1, d3);
+    if (sim13 > 0.0)
+    {
+        double s1213 = sim12 * sim13;
+        double b13 = s1213 * pressure(x, y, z, barrier, s1, s3);
+        if (double(density) + b13 > 0.0) { return uint(SUBST_SOLID); }
+    }
+    double sim23 = similarity(d2, d3);
+    if (sim23 > 0.0)
+    {
+        double s1223 = sim12 * sim23;
+        double b23 = s1223 * pressure(x, y, z, barrier, s2, s3);
+        if (double(density) + b23 > 0.0) { return uint(SUBST_SOLID); }
+    }
+    bool eq12 = s1.level == s2.level && s1.type == s2.type;
+    bool eq23 = s2.level == s3.level && s2.type == s3.type;
+    bool eq13 = s1.level == s3.level && s1.type == s3.type;
+    bool flow12 = !eq12;
+    bool flow23 = sim23 >= FLOWING && !eq23;
+    bool flow13 = sim13 >= FLOWING && !eq13;
+    bool sched;
+    if (!flow12 && !flow23 && !flow13)
+    {
+        Fluid s4 = cellStatus(chunk, c4);
+        bool eq14 = s1.level == s4.level && s1.type == s4.type;
+        sched = sim13 >= FLOWING && similarity(d1, d4) >= FLOWING && !eq14;
+    }
+    else sched = true;
+    return uint(fluidState) | (sched ? 128u : 0u);
+}
+
 __device__ void main_()
 {
     int pass = gP.task;
@@ -300,6 +384,31 @@ __device__ void main_()
         gAqState[b + 4] = f.type;
         return;
     }
+    if (pass == 4)
+    {
+        // carver mask apply (NoiseBasedChunkGenerator.applyCarvingMask): one thread per column, top to bottom
+        if (t >= 256) return;
+        int lx = t >> 4, lz = t & 15;
+        int height = gAq[6], minY = gAq[5];
+        int maskMaxY = minY + height - 1 - 7;
+        const uint* col = gCarveMask + ((size_t)chunk * 256 + t) * 12;
+        int air = gAq[16], water = gAq[17], lava = gAq[18];
+        for (int y = maskMaxY; y > minY; y--)
+        {
+            int b = y - minY;
+            if (!((col[b >> 5] >> (b & 31)) & 1u)) continue;
+            size_t si = ((size_t)chunk * height + b) * 256 + lz + lx * 16;
+            int cur = gCarveStates[si];
+            if (gCarveFlags[cur & 0x3FFFFFFF] & F_UNCARVABLE_BIT) continue;
+            uint sub = substanceAt(chunk, cm, gmin, gsz, cm.x + lx, y, cm.y + lz, 0.0f);
+            uint code = sub & 127u;
+            if (code == uint(SUBST_SOLID)) continue;
+            int st = code == uint(SUBST_AIR) ? air : (code == uint(SUBST_WATER) ? water : lava);
+            if (code != uint(SUBST_AIR) && (sub & 128u)) st |= (int)0x80000000;
+            gCarveStates[si] = st;
+        }
+        return;
+    }
     // pass 2: je Block
     int height = gAq[6];
     if (t >= 256 * height) return;
@@ -309,81 +418,7 @@ __device__ void main_()
     float density = gScratch[chunk * gP.scratchFloats + gAq[14] + yIdx + (lxz + lzz * 16) * height];
     uint outIdx = uint(chunk * 256 * height + t);
     if (density > 0.0f) { gAqOut[outIdx] = uint(SUBST_SOLID); return; }
-    Fluid global = globalFluid(y);
-    int skipAbove = gAqState[stateBase(chunk) + SURF_WORDS];
-    if (y > skipAbove) { gAqOut[outIdx] = uint(fluidAt(global, y)); return; }
-    if (fluidAt(global, y) == SUBST_LAVA) { gAqOut[outIdx] = uint(SUBST_LAVA); return; }
-    int xA = (x - 5) >> 4, yA = gridY(y + 1), zA = (z - 5) >> 4;
-    int d1 = 2147483647, d2 = 2147483647, d3 = 2147483647, d4 = 2147483647;
-    int c1 = 0, c2 = 0, c3 = 0, c4 = 0;
-    for (int x1 = 0; x1 <= 1; x1++)
-        for (int y1 = -1; y1 <= 1; y1++)
-            for (int z1 = 0; z1 <= 1; z1++)
-            {
-                int gx = xA + x1, gy = yA + y1, gz = zA + z1;
-                int index = ((gy - gmin.y) * gsz.z + (gz - gmin.z)) * gsz.x + (gx - gmin.x);
-                ivec3 loc = cellLoc(chunk, index);
-                int dx = loc.x - x, dy = loc.y - y, dz = loc.z - z;
-                int nd = dx * dx + dy * dy + dz * dz;
-                if (d1 >= nd) { c4 = c3; c3 = c2; c2 = c1; c1 = index; d4 = d3; d3 = d2; d2 = d1; d1 = nd; }
-                else if (d2 >= nd) { c4 = c3; c3 = c2; c2 = index; d4 = d3; d3 = d2; d2 = nd; }
-                else if (d3 >= nd) { c4 = c3; c3 = index; d4 = d3; d3 = nd; }
-                else if (d4 >= nd) { c4 = index; d4 = nd; }
-            }
-    Fluid s1 = cellStatus(chunk, c1);
-    double sim12 = similarity(d1, d2);
-    int fluidState = fluidAt(s1, y);
-    double FLOWING = similarity(100, 144); // FLOWING_UPDATE_SIMULARITY, gleich gerechnet wie Vanilla
-    if (sim12 <= 0.0)
-    {
-        bool sched = false;
-        if (sim12 >= FLOWING)
-        {
-            Fluid s2 = cellStatus(chunk, c2);
-            sched = !(s1.level == s2.level && s1.type == s2.type);
-        }
-        gAqOut[outIdx] = uint(fluidState) | (sched ? 128u : 0u);
-        return;
-    }
-    if (fluidState == SUBST_WATER && fluidAt(globalFluid(y - 1), y - 1) == SUBST_LAVA)
-    {
-        gAqOut[outIdx] = uint(fluidState) | 128u;
-        return;
-    }
-    double barrier = double(uintBitsToFloat(0x7fc00000u));
-    Fluid s2 = cellStatus(chunk, c2);
-    double b12 = sim12 * pressure(x, y, z, barrier, s1, s2);
-    if (double(density) + b12 > 0.0) { gAqOut[outIdx] = uint(SUBST_SOLID); return; }
-    Fluid s3 = cellStatus(chunk, c3);
-    double sim13 = similarity(d1, d3);
-    if (sim13 > 0.0)
-    {
-        double s1213 = sim12 * sim13;
-        double b13 = s1213 * pressure(x, y, z, barrier, s1, s3);
-        if (double(density) + b13 > 0.0) { gAqOut[outIdx] = uint(SUBST_SOLID); return; }
-    }
-    double sim23 = similarity(d2, d3);
-    if (sim23 > 0.0)
-    {
-        double s1223 = sim12 * sim23;
-        double b23 = s1223 * pressure(x, y, z, barrier, s2, s3);
-        if (double(density) + b23 > 0.0) { gAqOut[outIdx] = uint(SUBST_SOLID); return; }
-    }
-    bool eq12 = s1.level == s2.level && s1.type == s2.type;
-    bool eq23 = s2.level == s3.level && s2.type == s3.type;
-    bool eq13 = s1.level == s3.level && s1.type == s3.type;
-    bool flow12 = !eq12;
-    bool flow23 = sim23 >= FLOWING && !eq23;
-    bool flow13 = sim13 >= FLOWING && !eq13;
-    bool sched;
-    if (!flow12 && !flow23 && !flow13)
-    {
-        Fluid s4 = cellStatus(chunk, c4);
-        bool eq14 = s1.level == s4.level && s1.type == s4.type;
-        sched = sim13 >= FLOWING && similarity(d1, d4) >= FLOWING && !eq14;
-    }
-    else sched = true;
-    gAqOut[outIdx] = uint(fluidState) | (sched ? 128u : 0u);
+    gAqOut[outIdx] = substanceAt(chunk, cm, gmin, gsz, x, y, z, density);
 }
 #undef VF_SCOPE_MEMBER
 };

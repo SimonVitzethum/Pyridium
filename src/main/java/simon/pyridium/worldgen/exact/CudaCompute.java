@@ -56,7 +56,7 @@ public final class CudaCompute implements GpuCompute {
     private static final class Api {
         final @Nullable MethodHandle funcLoad;
         final MethodHandle init, deviceGetCount, deviceGet, deviceGetName, deviceGetAttribute, primaryCtxRetain, primaryCtxRelease,
-                ctxSetCurrent, streamCreate, streamSynchronize, streamDestroy, moduleLoadData, moduleGetFunction, moduleGetGlobal,
+                ctxSetCurrent, ctxSetLimit, streamCreate, streamSynchronize, streamDestroy, moduleLoadData, moduleGetFunction, moduleGetGlobal,
                 moduleUnload, memAlloc, memGetInfo, memFree, memsetD8, memAllocHost, memFreeHost, memcpyHtoD, memcpyHtoDAsync, memcpyDtoHAsync,
                 memcpyDtoDAsync, memcpy2DAsync, memsetD8Async, launchKernel, eventCreate, eventRecord, eventSynchronize, eventElapsedTime, eventDestroy, getErrorName;
 
@@ -70,6 +70,7 @@ public final class CudaCompute implements GpuCompute {
             primaryCtxRetain = fn(lib, "cuDevicePrimaryCtxRetain", PTR, INT);
             primaryCtxRelease = fn(lib, "cuDevicePrimaryCtxRelease_v2", INT);
             ctxSetCurrent = fn(lib, "cuCtxSetCurrent", PTR);
+            ctxSetLimit = fn(lib, "cuCtxSetLimit", INT, LONG);
             streamCreate = fn(lib, "cuStreamCreateWithPriority", PTR, INT, INT);
             streamSynchronize = fn(lib, "cuStreamSynchronize", PTR);
             streamDestroy = fn(lib, "cuStreamDestroy_v2", PTR);
@@ -166,6 +167,8 @@ public final class CudaCompute implements GpuCompute {
                 check(cu, (int) cu.primaryCtxRetain.invoke(c, d), "cuDevicePrimaryCtxRetain");
                 MemorySegment ctx = c.get(ValueLayout.ADDRESS, 0);
                 check(cu, (int) cu.ctxSetCurrent.invoke(ctx), "cuCtxSetCurrent");
+                // the exact carvers/feature interpreters keep sizeable per-thread state (CU_LIMIT_STACK_SIZE = 0)
+                check(cu, (int) cu.ctxSetLimit.invoke(0, 16384L), "cuCtxSetLimit(stack)");
                 MemorySegment s = a.allocate(PTR);
                 // Pyridium: niedrigste Prioritaet (Zahl 0), das Rendern verdraengt die Generierung
                 check(cu, (int) cu.streamCreate.invoke(s, 1, 0), "cuStreamCreate"); // CU_STREAM_NON_BLOCKING

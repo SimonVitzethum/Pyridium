@@ -18,7 +18,9 @@ extern "C" __global__ void __launch_bounds__(256) wg_full_pack(FullPush p)
     if (c >= p.a[0]) return;
     int tid = threadIdx.x;
     const int H = gCfg[CFG_HEIGHT];
-    const int* st = gStates + ((size_t)c * H + sec * 16) * 256;
+    const int* remap = (const int*)vf_b[6];      // tile mode: chunk index -> tile index (null otherwise)
+    int cs = remap ? remap[c] : c;
+    const int* st = gStates + ((size_t)cs * H + sec * 16) * 256;
     int* out = (int*)vf_b[2] + ((size_t)c * p.a[1] + sec) * SEC_STRIDE;
     for (int i = tid; i < 512; i += 256) tkey[i] = -1;
     if (tid == 0) { sOverflow = 0; sCnt[0] = sCnt[1] = sCnt[2] = sCnt[3] = 0; }

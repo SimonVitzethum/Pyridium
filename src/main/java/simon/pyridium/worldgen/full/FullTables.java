@@ -51,7 +51,7 @@ public final class FullTables {
 
     public static final int F_AIR = 1, F_FLUID = 2, F_MOTION = 4, F_LEAVES = 8, F_CARVABLE = 16, F_ORE_STONE = 32, F_ORE_DEEP = 64,
             F_BEDROCK = 128, F_OPAQUE = 256, F_DAMP = 512, F_SOLID_GROUND = 1024, F_GRASS = 2048, F_SAND = 4096, F_WATER = 8192,
-            F_LAVA = 16384, F_HM_MB = 65536, F_HM_NL = 131072, F_HASFLUID = 262144, F_RTICK = 524288, F_FTICK = 1048576;
+            F_LAVA = 16384, F_HM_MB = 65536, F_HM_NL = 131072, F_HASFLUID = 262144, F_RTICK = 524288, F_FTICK = 1048576, F_UNCARVABLE = 2097152;
 
     public static final int MAX_ORE = 64;
     public static final int CFG_BITS_TABLE = 16, CFG_DECOR = 300;
@@ -106,6 +106,7 @@ public final class FullTables {
             if (!st.getFluidState().isEmpty()) v |= F_HASFLUID;
             if (st.isRandomlyTicking()) v |= F_RTICK;
             if (st.getFluidState().isRandomlyTicking()) v |= F_FTICK;
+            if (st.is(BlockTags.UNCARVABLE)) v |= F_UNCARVABLE;
             f[id] = v;
         }
         return f;

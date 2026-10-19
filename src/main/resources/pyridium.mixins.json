@@ -10,7 +10,8 @@
 		"HeightmapMixin",
 		"ChunkAccessDebugMixin",
 		"LevelChunkGpuMixin",
-		"ChunkMapSaveMixin"
+		"ChunkMapSaveMixin",
+		"FeaturePlacerFilterMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1
