@@ -40,12 +40,13 @@ import net.minecraft.world.level.levelgen.feature.stateproviders.WeightedStatePr
  * State info table (SI, {@link #SI_STRIDE} words per block state id, filled for the states the features can place):
  * [kind, surviveSetAir, surviveSetFluid, surviveSetOther, lowerDry, lowerWet, upperDry, upperWet]
  * kind 0 = not enumerated (never placed by a compiled feature), 1 = plain block (canSurvive via the sets; -1 = always),
- * 2 = double plant (lower half placed at pos, upper at pos.above(); the +Wet variants are waterlogged copies).
+ * 2 = double plant (lower half placed at pos, upper at pos.above(); the +Wet variants are waterlogged copies); +8 = survive is a decision
+ * tree (word 1 = root, evaluated by bpTree) instead of the three sets.
  * The three survive sets are chosen by the class of the state at pos (air / fluid / other), because some blocks look at it.
  */
 final class VegBlocks {
     static final int SI_STRIDE = 8;
-    static final int K_PLAIN = 1, K_DOUBLE = 2;
+    static final int K_PLAIN = 1, K_DOUBLE = 2, K_TREE = 8;
 
     private final FeatureCompiler c;
     private final int nStates;
@@ -164,7 +165,11 @@ final class VegBlocks {
 
     /** {setAir, setWater, setOther} of canSurvive for a state, see {@link #surviveSets}. */
     int[] surviveOf(BlockState s) {
-        return surviveSets(s);
+        try {
+            return surviveSets(s);
+        } catch (NeedTree t) {
+            throw new ProviderTable.Unsupported(t.getMessage());
+        }
     }
 
     // ------------------------------------------------------------------ state enumeration (what a provider can output)
@@ -252,10 +257,17 @@ final class VegBlocks {
         Block b = s.getBlock();
         if (b instanceof MossyCarpetBlock) throw new ProviderTable.Unsupported("MossyCarpetBlock (WorldGenRegion.getRandom stream)");
         int[] e = new int[SI_STRIDE];
-        int[] surv = surviveSets(s);
-        e[1] = surv[0];
-        e[2] = surv[1];
-        e[3] = surv[2];
+        boolean tree = false;
+        try {
+            int[] surv = surviveSets(s);
+            e[1] = surv[0];
+            e[2] = surv[1];
+            e[3] = surv[2];
+        } catch (NeedTree t) {
+            // survive depends on more than the block below / at pos: generic decision tree (infra) over the surrounding states
+            e[1] = new SurviveCompiler(c, s).compile();
+            tree = true;
+        }
         if (b instanceof DoublePlantBlock) {
             e[0] = K_DOUBLE;
             BlockState lower = s.setValue(DoublePlantBlock.HALF, net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER);
@@ -267,6 +279,7 @@ final class VegBlocks {
         } else {
             e[0] = K_PLAIN;
         }
+        if (tree) e[0] |= K_TREE;
         return e;
     }
 
@@ -296,7 +309,7 @@ final class VegBlocks {
             ok[id] = evalSurvive(s, pr);
             all &= ok[id];
         }
-        if (pr.other) throw new ProviderTable.Unsupported("canSurvive reads neighbours beyond the block below: " + s.getBlock().getDescriptionId());
+        if (pr.other) throw new NeedTree("canSurvive reads neighbours beyond the block below: " + s.getBlock().getDescriptionId());
         if (!pr.readPos) {
             int set = all ? -1 : setFrom(ok);
             return new int[]{set, set, set};
@@ -318,7 +331,7 @@ final class VegBlocks {
                 ok2[id] = evalSurvive(s, p2);
                 all2 &= ok2[id];
             }
-            if (p2.other) throw new ProviderTable.Unsupported("canSurvive reads neighbours beyond the block below: " + s.getBlock().getDescriptionId());
+            if (p2.other) throw new NeedTree("canSurvive reads neighbours beyond the block below: " + s.getBlock().getDescriptionId());
             res[1 + k] = all2 ? -1 : setFrom(ok2);
         }
         return res;
@@ -337,6 +350,13 @@ final class VegBlocks {
     }
 
     // ------------------------------------------------------------------ recording mock level
+    /** canSurvive reads positions the set tables cannot express (decision-tree fallback for simple block states). */
+    static final class NeedTree extends RuntimeException {
+        NeedTree(String m) {
+            super(m);
+        }
+    }
+
     static final class MockUnsupported extends RuntimeException {
         MockUnsupported(String m) {
             super(m, null, false, false);
@@ -376,6 +396,10 @@ final class VegBlocks {
             if (n.equals("getMinY")) return -64;
             if (n.equals("getMaxY")) return 319;
             if (n.equals("getHeight") && (args == null || args.length == 0)) return 384;
+            if (n.equals("getBlockEntity")) return null;
+            if (n.equals("getFluidState") && args != null && args.length == 1 && args[0] instanceof BlockPos p) return stateAt(p).getFluidState();
+            // Light: the decoration stage runs before lighting, the light engine reports 0 for the (unlit) chunks (verified by comparing runs)
+            if (n.equals("getRawBrightness") || n.equals("getBrightness")) return 0;
             if (m.isDefault()) return InvocationHandler.invokeDefault(proxy, m, args);
             throw new MockUnsupported(n);
         }
