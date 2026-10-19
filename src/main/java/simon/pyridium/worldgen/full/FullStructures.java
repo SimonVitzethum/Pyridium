@@ -33,7 +33,8 @@ public final class FullStructures implements AutoCloseable {
     private final LongOpenHashSet done = new LongOpenHashSet();
     private boolean needReset;
 
-    private FullStructures(StructureGpu sg, StructureEnv env, int reach) {
+    private FullStructures(StructureGpu sg, StructureEnv env, int reach, simon.pyridium.worldgen.exact.CudaCompute gpu) {
+        this.gpuRef = gpu;
         this.sg = sg;
         this.env = env;
         this.reach = reach;
@@ -75,7 +76,7 @@ public final class FullStructures implements AutoCloseable {
                 if (t.sets.getInt(b + StructureTables.SET_ENV_INTS) > 0) reach = Math.max(reach, t.sets.getInt(b + StructureTables.SET_ENV_R) + 16);
             }
             LOG.info("GPU-Vollchunk: Strukturen aktiv (Reichweite {} Bloecke)", reach);
-            return new FullStructures(sg, env, reach);
+            return new FullStructures(sg, env, reach, gpu);
         } catch (Throwable e) {
             LOG.error("GPU-Vollchunk: Strukturen nicht verfuegbar", e);
             return null;
@@ -108,6 +109,7 @@ public final class FullStructures implements AutoCloseable {
                 done.add(k);
                 any = true;
             }
+            if (any && Boolean.getBoolean("pyridium.structLog")) logStarts();
             if (any) {
                 int[] st = sg.arenaState();
                 if (st[2] != 0 || st[4] != 0 || st[0] >= sg.capStart || st[1] >= sg.capPieces) {
@@ -120,6 +122,34 @@ public final class FullStructures implements AutoCloseable {
             }
         } catch (Throwable e) {
             LOG.error("GPU-Vollchunk: Strukturregionen", e);
+        }
+    }
+
+    private simon.pyridium.worldgen.exact.GpuCompute.Kernel kBeard;
+    private final simon.pyridium.worldgen.exact.CudaCompute gpuRef;
+
+    /**
+     * Terrain-Beardifier aus den Strukturstarts (Kernel wg_struct_beard): je Chunk des Terrain-Teilstapels die Daten im Format von
+     * ExactBeard.encode in den Beard-Puffer des Terrains. Laeuft vor dem Terrain im selben Stream; die Strukturregionen stellt prepare bereit.
+     */
+    public java.util.function.IntFunction<simon.pyridium.worldgen.exact.GpuCompute.Dispatch> beardHook(long[] beardBuf, long[] chunkBuf, int bodyBase, int slotWords,
+                                                                                                        simon.pyridium.worldgen.exact.GpuCompute.BinarySource src) {
+        try {
+            kBeard = gpuRef.kernel(n -> src.load("wg_struct_envfill.ptx"), "wg_struct_beard", 3, 64);
+            kBeard.bind(sg.viewBuffer(), chunkBuf, beardBuf);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+        return n -> new simon.pyridium.worldgen.exact.GpuCompute.Dispatch(kBeard, new int[]{n, bodyBase, slotWords, 0, 0, 0, 0, 0}, (n + 63) / 64, 1);
+    }
+
+    /** Entwicklung (-Dpyridium.structLog=true): alle Starts der Arena mit Struktur, Box und Teilezahl */
+    private void logStarts() {
+        StructureGpu.Result r = sg.download();
+        for (int i = 0; i < r.starts; i++) {
+            int[] s = r.start(i);
+            LOG.info("Start {} chunk {},{} box [{},{},{} .. {},{},{}] Teile {}", sg.tables.structNames.get(s[StructureTables.SR_STRUCT]), s[StructureTables.SR_CX], s[StructureTables.SR_CZ],
+                    s[StructureTables.SR_MINX], s[StructureTables.SR_MINY], s[StructureTables.SR_MINZ], s[StructureTables.SR_MAXX], s[StructureTables.SR_MAXY], s[StructureTables.SR_MAXZ], s[StructureTables.SR_PIECES]);
         }
     }
 

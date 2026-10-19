@@ -196,6 +196,17 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
         return chunk * 36 * qh + y + (ix + iz * 6) * qh;
     }
 
+    /** Beardifier-Puffer (Kopf 4 ints je Chunk, danach {@link #beardSlotWords} ints je Chunk ab {@link #beardBodyBase}); die GPU-Strukturstufe befuellt ihn (FullStructures). */
+    public long[] beardBuffer() {
+        return bBeard;
+    }
+
+    public int beardBodyBase() {
+        return capacity * 4;
+    }
+
+    public static final int beardSlotWords = 2048;
+
     /** Vor dem Befuellen eines Stapels: Beardifier-Daten aller Chunks leeren. */
     public void clearBeard() {
         mem(bBeard[1], capacity * 16L).fill((byte) 0);

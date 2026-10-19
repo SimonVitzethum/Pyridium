@@ -245,6 +245,7 @@ struct StructTables {
     const int* stateBlock;    // Blockzustands-Id -> Block-Id
     const int* tagBits;       // Tag-Index * tagWords: Bitmenge ueber Block-Ids
     jlong tagWords;
+    const int* junctions;     // JigsawJunction-Zeilen (Teil, x, groundY, z), je Teil zusammenhaengend (PC_P0 = erste Zeile, PC_P1 = Anzahl; nur Pool-Teile)
 };
 
 // ---------------------------------------------------------------------------------------------

@@ -24,12 +24,12 @@ import simon.pyridium.worldgen.exact.GpuCompute;
  * {@code wg_struct_synth} (Test: analytische Umgebung).
  */
 public final class StructureGpu implements AutoCloseable {
-    public static final int CAND_HDR = 4, OUT_HDR = 4, ENV_BASE = 4;
+    public static final int CAND_HDR = 4, OUT_HDR = 8, ENV_BASE = 4;
     /** wie STRUCT_SCRATCH_INTS in wg_struct_jigsaw.cuh */
     public static final int SCRATCH_INTS = 1024 * 24 + 512 * 4 + 512 * 8 + 1024 * 8 + 96 * 2 + 3072 * 2 + 2048 * 4 + 256;
     public final StructureTables tables;
     private final CudaCompute gpu;
-    private final long[] bView, bCands, bStarts, bPieces, bScratch, bStats, bKeys, bHeads, bNodes, bOut, bEnv, bEnvCur, bRingPlanes, bEnvHdr;
+    private final long[] bView, bCands, bStarts, bPieces, bScratch, bStats, bKeys, bHeads, bNodes, bOut, bEnv, bEnvCur, bRingPlanes, bEnvHdr, bJunc;
     private final long[] rbCands, rbStarts, rbPieces, rbStats;
     private final GpuCompute.Kernel place, gen, index, indexCommit, topview, slice, rings, ringsInit, ringsSearch;
     public final int envInts;
@@ -105,6 +105,7 @@ public final class StructureGpu implements AutoCloseable {
         bCands = gpu.deviceBuffer(CAND_HDR * 4L + capCand * 16L);
         bStarts = gpu.deviceBuffer(OUT_HDR * 4L + (long) capStart * StructureTables.START_W * 4);
         bPieces = gpu.deviceBuffer((long) capPieces * StructureTables.PIECE_W * 4);
+        bJunc = gpu.deviceBuffer((long) capPieces * 2 * 16L);
         bScratch = gpu.deviceBuffer((long) slots * SCRATCH_INTS * 4L);
         bStats = gpu.deviceBuffer(256);
         bKeys = gpu.deviceBuffer(this.hashCap * 8L);
@@ -124,23 +125,23 @@ public final class StructureGpu implements AutoCloseable {
                 ringPos[0], t.ringPos.size() / 2, alias[0], mips[0], 0, 0, t.seed, t.minY, t.height, t.seaLevel, t.dimension,
                 t.emptyPool, t.emptyString, t.biomeUniverse.size(), procData[0], 0, 0,
                 bStarts[0], bPieces[0], bKeys[0], bHeads[0], bNodes[0], this.hashCap - 1, 0,
-                procCode[0], procOff[0], stateBlock[0], tagBits[0], t.tagWords};
+                procCode[0], procOff[0], stateBlock[0], tagBits[0], t.tagWords, bJunc[0]};
         for (int i = 0; i < f.length; i++) v.set(ValueLayout.JAVA_LONG, i * 8L, f[i]);
         rbCands = gpu.readbackBuffer(bCands[2]);
         rbStarts = gpu.readbackBuffer(bStarts[2]);
         rbPieces = gpu.readbackBuffer(bPieces[2]);
         rbStats = gpu.readbackBuffer(256);
-        binds = new long[][]{bView, bCands, bStarts, bPieces, bScratch, bStats, bKeys, bHeads, bNodes, bOut, bEnv, bEnvCur, bRingPlanes};
+        binds = new long[][]{bView, bCands, bStarts, bPieces, bScratch, bStats, bKeys, bHeads, bNodes, bOut, bEnv, bEnvCur, bRingPlanes, bJunc};
         GpuCompute.BinarySource mapped = name -> src.load(module + ".ptx");
-        place = gpu.kernel(mapped, "wg_struct_place", 13, 64);
-        gen = gpu.kernel(mapped, "wg_struct_gen", 13, 32);
-        index = gpu.kernel(mapped, "wg_struct_index", 13, 64);
-        indexCommit = gpu.kernel(mapped, "wg_struct_index_commit", 13, 1);
-        topview = gpu.kernel(mapped, "wg_struct_topview", 13, 64);
-        slice = gpu.kernel(mapped, "wg_struct_slice", 13, 64);
-        rings = gpu.kernel(mapped, "wg_struct_rings", 13, 128);
-        ringsInit = gpu.kernel(mapped, "wg_struct_rings_init", 13, 128);
-        ringsSearch = gpu.kernel(mapped, "wg_struct_rings_search", 13, 128);
+        place = gpu.kernel(mapped, "wg_struct_place", 14, 64);
+        gen = gpu.kernel(mapped, "wg_struct_gen", 14, 32);
+        index = gpu.kernel(mapped, "wg_struct_index", 14, 64);
+        indexCommit = gpu.kernel(mapped, "wg_struct_index_commit", 14, 1);
+        topview = gpu.kernel(mapped, "wg_struct_topview", 14, 64);
+        slice = gpu.kernel(mapped, "wg_struct_slice", 14, 64);
+        rings = gpu.kernel(mapped, "wg_struct_rings", 14, 128);
+        ringsInit = gpu.kernel(mapped, "wg_struct_rings_init", 14, 128);
+        ringsSearch = gpu.kernel(mapped, "wg_struct_rings_search", 14, 128);
         for (GpuCompute.Kernel k : new GpuCompute.Kernel[]{place, gen, index, indexCommit, topview, slice, rings, ringsInit, ringsSearch}) k.bind(binds);
     }
 
@@ -363,7 +364,7 @@ public final class StructureGpu implements AutoCloseable {
         return bRingPlanes;
     }
 
-    /** Die 13 Bindungen der StructureGpu-Kernel (fuer Anbieter-Kernel im selben Modul) */
+    /** Die 14 Bindungen der StructureGpu-Kernel (fuer Anbieter-Kernel im selben Modul) */
     public long[][] bindings() {
         return binds;
     }
