@@ -153,7 +153,3 @@ __device__ int evalStateProviderOpt(FCtx& c, int off, int x, int y, int z)
     }
     return gFC[FC_AIR];
 }
-__device__ int evalStateProviderOpt(FCtx& c, int off, int x, int y, int z)
-{
-    return evalStateProvider(c, off, x, y, z);   // TODO infra: -1 for null
-}
