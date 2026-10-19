@@ -26,7 +26,7 @@ import simon.pyridium.worldgen.exact.GpuCompute;
 public final class StructureGpu implements AutoCloseable {
     public static final int CAND_HDR = 4, OUT_HDR = 4, ENV_BASE = 4;
     /** wie STRUCT_SCRATCH_INTS in wg_struct_jigsaw.cuh */
-    public static final int SCRATCH_INTS = 1024 * 24 + 512 * 4 + 512 * 8 + 1024 * 8 + 96 * 2 + 1536 * 2 + 256;
+    public static final int SCRATCH_INTS = 1024 * 24 + 512 * 4 + 512 * 8 + 1024 * 8 + 96 * 2 + 3072 * 2 + 2048 * 4 + 256;
     public final StructureTables tables;
     private final CudaCompute gpu;
     private final long[] bView, bCands, bStarts, bPieces, bScratch, bStats, bKeys, bHeads, bNodes, bOut, bEnv, bEnvCur, bRingPlanes, bEnvHdr;

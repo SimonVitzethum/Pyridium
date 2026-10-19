@@ -93,7 +93,8 @@ __device__ bool st_tryStructure(const StructTables& T, int structIdx, int cx, in
     c.lstSrc = c.nodes + JG_MAXN * 8;
     c.lstTgt = c.lstSrc + JG_MAXJIG;
     c.lstPool = c.lstTgt + JG_MAXJIG;
-    int* tail = c.lstPool + JG_MAXPOOL * 2;       // Scratch-Rest: Alias-Tabellen
+    c.junc = c.lstPool + JG_MAXPOOL * 2; c.nj = 0;
+    int* tail = c.junc + JG_MAXJ * 4;             // Scratch-Rest: Alias-Tabellen
     c.aliasFrom = tail; c.aliasTo = tail + 16;
     c.nAlias = 0;
     c.maxDepth = S[ST_MAX_DEPTH];

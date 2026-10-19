@@ -25,8 +25,9 @@ __device__ int penv_ringBiome(const StructTables& T, int set, int ring, int qx, 
 #define JG_MAXF 512
 #define JG_MAXN 1024
 #define JG_MAXJIG 96
-#define JG_MAXPOOL 1536
-#define STRUCT_SCRATCH_INTS (JG_MAXP * PIECE_W + JG_MAXQ * 4 + JG_MAXF * 8 + JG_MAXN * 8 + JG_MAXJIG * 2 + JG_MAXPOOL * 2 + 256)
+#define JG_MAXPOOL 3072
+#define JG_MAXJ 2048
+#define STRUCT_SCRATCH_INTS (JG_MAXP * PIECE_W + JG_MAXQ * 4 + JG_MAXF * 8 + JG_MAXN * 8 + JG_MAXJIG * 2 + JG_MAXPOOL * 2 + JG_MAXJ * 4 + 256)
 
 #ifdef STRUCT_STATS
 #define STAT(i, n) atomicAdd(((unsigned long long*)vf_b[5]) + (i), (unsigned long long)(n))
@@ -52,6 +53,7 @@ struct JigCtx {
     int structIdx;
     int overflow;
     unsigned int hseed;
+    int* junc; int nj;      // Kreuzungen (JigsawJunction): je 4 ints (Teil, x, groundY, z) in Vanillas Reihenfolge
 };
 
 __device__ __forceinline__ const int* EL(const StructTables& T, int e) { return T.elems + e * ELEM_W; }
@@ -70,6 +72,13 @@ __device__ __forceinline__ void jg_shuffle(LRand& r, int* a, int n) {
         a[i - 1] = a[swapTo];
         a[swapTo] = t;
     }
+}
+
+// Warp-sichere Variante fuer Listen im gemeinsamen Scratch: nur Lane 0 mischt (und zieht Zufall), danach Zustand an alle Lanes
+__device__ __forceinline__ void jg_shuffleW(LRand& r, int* a, int n) {
+    if ((threadIdx.x & 31) == 0) jg_shuffle(r, a, n);
+    __syncwarp();
+    r.s = __shfl_sync(0xffffffffu, r.s, 0);
 }
 
 // Jigsaw-Block eines Elements: g = Tabellenindex (Vorlagen-Jigsaw) oder -1 = synthetischer Feature-Jigsaw
@@ -91,10 +100,12 @@ __device__ JigV jg_load(const StructTables& T, int g, int rot, int px, int py, i
     return v;
 }
 
-// StructurePoolElement.getShuffledJigsawBlocks: Liste mischen (Util.shuffle), stabil nach Auswahlprioritaet absteigend
+// StructurePoolElement.getShuffledJigsawBlocks: Liste mischen (Util.shuffle), stabil nach Auswahlprioritaet absteigend.
+// Warp-sicher: Lane 0 schreibt die Liste, alle Lanes fuehren den Zufall mit (gleicher Zustand danach).
 __device__ int jg_jigList(const StructTables& T, int elem, LRand& r, int* out) {
     const int* E = EL(T, elem);
     int kind = E[EL_KIND];
+    const bool l0 = (threadIdx.x & 31) == 0;
     // ListPoolElement: Jigsaws des ersten Elements (verschachtelte Listen iterativ aufloesen)
     for (int guard = 0; kind == 2 && guard < 4; guard++) {
         if (E[EL_SUB_COUNT] == 0) return 0;
@@ -102,23 +113,28 @@ __device__ int jg_jigList(const StructTables& T, int elem, LRand& r, int* out) {
         kind = E[EL_KIND];
     }
     if (kind == 3) {
-        out[0] = -1;   // ein Feature-Jigsaw (keine Zufallsaufrufe: List.of)
+        if (l0) out[0] = -1;   // ein Feature-Jigsaw (keine Zufallsaufrufe: List.of)
+        __syncwarp();
         return 1;
     }
     if (kind != 1) return 0;
     const int* P = TP(T, E[EL_TEMPLATE]);
     int n = P[TP_JIGCOUNT];
     if (n > JG_MAXJIG) n = JG_MAXJIG;
-    for (int i = 0; i < n; i++) out[i] = P[TP_JIG] + i;
-    jg_shuffle(r, out, n);
-    // stabile Insertion-Sortierung, hoechste selection_priority zuerst
-    for (int i = 1; i < n; i++) {
-        int g = out[i];
-        int pr = T.jigsaws[g * JIG_W + JG_SPRIO];
-        int j = i - 1;
-        while (j >= 0 && T.jigsaws[out[j] * JIG_W + JG_SPRIO] < pr) { out[j + 1] = out[j]; j--; }
-        out[j + 1] = g;
+    if (l0) {
+        for (int i = 0; i < n; i++) out[i] = P[TP_JIG] + i;
+        jg_shuffle(r, out, n);
+        // stabile Insertion-Sortierung, hoechste selection_priority zuerst
+        for (int i = 1; i < n; i++) {
+            int g = out[i];
+            int pr = T.jigsaws[g * JIG_W + JG_SPRIO];
+            int j = i - 1;
+            while (j >= 0 && T.jigsaws[out[j] * JIG_W + JG_SPRIO] < pr) { out[j + 1] = out[j]; j--; }
+            out[j + 1] = g;
+        }
     }
+    __syncwarp();
+    r.s = __shfl_sync(0xffffffffu, r.s, 0);
     return n;
 }
 
@@ -176,17 +192,19 @@ __device__ void jg_freeSub(JigCtx& c, int fi, const BBox& b) {
     n[7] = fi;                       // Besitzer (fuer den warp-parallelen Test in jg_freeFits)
     c.frees[fi * 8 + 6] = c.nn++;
 }
-// !Shapes.joinIsNotEmpty(free, box.deflate(0.25), ONLY_SECOND): Box liegt in der Basis und trifft keinen abgezogenen Block
+// !Shapes.joinIsNotEmpty(free, box.deflate(0.25), ONLY_SECOND): Box liegt in der Basis und trifft keinen abgezogenen Block.
+// Warp-kollektiv: die Knoten (abgezogene Boxen) werden ueber die Lanes verteilt.
 __device__ bool jg_freeFits(const JigCtx& c, int fi, const BBox& b) {
     STAT(3, 1);
     const int* f = c.frees + fi * 8;
     if (b.x0 < f[0] || b.y0 < f[1] || b.z0 < f[2] || b.x1 + 1 > f[3] || b.y1 + 1 > f[4] || b.z1 + 1 > f[5]) return false;
-    for (int n = f[6]; n >= 0; n = c.nodes[n * 8 + 6]) {
+    __syncwarp();
+    bool hit = false;
+    for (int n = (threadIdx.x & 31); n < c.nn; n += 32) {
         const int* s = c.nodes + n * 8;
-        STAT(4, 1);
-        if (b.x0 <= s[3] && b.x1 >= s[0] && b.y0 <= s[4] && b.y1 >= s[1] && b.z0 <= s[5] && b.z1 >= s[2]) return false;
+        if (s[7] == fi && b.x0 <= s[3] && b.x1 >= s[0] && b.y0 <= s[4] && b.y1 >= s[1] && b.z0 <= s[5] && b.z1 >= s[2]) hit = true;
     }
-    return true;
+    return !__any_sync(0xffffffffu, hit);
 }
 
 __device__ int jg_addPiece(JigCtx& c, int elem, int x, int y, int z, int rot, int ground, const BBox& bb, int depth) {
@@ -199,6 +217,12 @@ __device__ int jg_addPiece(JigCtx& c, int elem, int x, int y, int z, int rot, in
     p[PC_MINX] = bb.x0; p[PC_MINY] = bb.y0; p[PC_MINZ] = bb.z0; p[PC_MAXX] = bb.x1; p[PC_MAXY] = bb.y1; p[PC_MAXZ] = bb.z1;
     p[PC_DEPTH] = depth; p[PC_FLAGS] = (E[EL_FLAGS] & 1) | (E[EL_PROJ] == 0 ? 2 : 0); p[PC_STRUCT] = c.structIdx; p[PC_PROCS] = E[EL_PROCS];
     return c.np++;
+}
+__device__ __forceinline__ void jg_junction(JigCtx& c, int piece, int x, int groundY, int z) {
+    if (c.nj >= JG_MAXJ) { c.overflow = 1; return; }
+    int* j = c.junc + c.nj * 4;
+    j[0] = piece; j[1] = x; j[2] = groundY; j[3] = z;
+    c.nj++;
 }
 __device__ __forceinline__ BBox jg_pieceBox(const int* p) {
     BBox b = {p[PC_MINX], p[PC_MINY], p[PC_MINZ], p[PC_MAXX], p[PC_MAXY], p[PC_MAXZ]};
@@ -238,103 +262,39 @@ __device__ __forceinline__ bool jg_poolUsable(const StructTables& T, int p) {
     return P[PL_COUNT] > 0 || P[PL_IS_EMPTYKEY];
 }
 
-// Zaehlerbasierter Zufall (kein sequentieller Zustand): Rang eines Versuchs aus (Struktur-Seed, Quellteil, Quell-Jigsaw, Versuch)
-__device__ __forceinline__ unsigned int jg_hash(unsigned int a, unsigned int b, unsigned int c3, unsigned int d) {
-    unsigned int h = a * 0x9E3779B1u ^ (b + 0x7F4A7C15u) * 0x85EBCA77u ^ (c3 + 0x165667B1u) * 0xC2B2AE3Du ^ (d + 0x27D4EB2Fu) * 0x9E3779B9u;
-    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
-    return h;
-}
-
-// Jigsaw-Block-Liste eines Elements ohne Mischen: Rueckgabe Anzahl, *base = erster Tabellenindex (-1: ein Feature-Jigsaw)
-__device__ int jg_jigRange(const StructTables& T, int elem, int* base) {
-    const int* E = EL(T, elem);
-    int kind = E[EL_KIND];
-    for (int guard = 0; kind == 2 && guard < 4; guard++) {
-        if (E[EL_SUB_COUNT] == 0) return 0;
-        E = EL(T, T.subElems[E[EL_SUB_START]]);
-        kind = E[EL_KIND];
-    }
-    if (kind == 3) { *base = -1; return 1; }
-    if (kind != 1) return 0;
-    const int* P = TP(T, E[EL_TEMPLATE]);
-    *base = P[TP_JIG];
-    return min(P[TP_JIGCOUNT], JG_MAXJIG);
-}
-
 struct JigAtt {
-    int tel, tRot, rawX, rawZ, tPosY, tGround;
+    int tel, tRot, rawX, rawZ, tPosY, tGround, tjy, deltaY, targetBoxY;
     BBox tBB;
-    bool empty;      // EmptyPoolElement: beendet die Kandidatenliste (nichts platzieren)
 };
 
-// Ein Versuch (Element x Rotation x Start-Jigsaw): passt das Ziel an den Quell-Jigsaw und in den Freiraum? Reine Lesezugriffe (Lanes laufen divergent).
-__device__ bool jg_attempt(const JigCtx& c, const JigV& sj, int tjx, int tjy, int tjz, bool sRigid, int sBoxY, int sLocalY, int baseHeight, int childrenFree,
-                           int sGround, int tel, int tRot, unsigned int rankSeed, JigAtt& out) {
+// Geometrie eines Versuchs (Ziel-Jigsaw tv an Quell-Jigsaw sj) wie JigsawPlacement.Placer.tryPlacingChildren; reine Rechnung, ohne Zufall
+__device__ void jg_attemptGeom(const JigCtx& c, const JigV& sj, const JigV& tv, int tjx, int tjy, int tjz, bool sRigid, int sBoxY, int sLocalY, int& baseHeight,
+                               int sGround, int tel, int tRot, int expandTo, JigAtt& out, bool tRigid) {
     const StructTables& T = *c.T;
-    const int* TE = EL(T, tel);
-    out.tel = tel; out.tRot = tRot; out.empty = false;
-    if (TE[EL_KIND] == 0) { out.empty = true; return true; }
-    int jb;
-    int nTj = jg_jigRange(T, tel, &jb);
-    if (nTj == 0) return false;
-    BBox hack = jg_elemBox(T, tel, 0, 0, 0, tRot);
-    int expandTo = 0;
-    if (c.expansion && (hack.y1 - hack.y0 + 1) <= 16) {
-        for (int k = 0; k < nTj; k++) {
-            JigV tv = jg_load(T, jb < 0 ? -1 : jb + k, tRot, 0, 0, 0);
-            int v = 0;
-            if (bbInside(hack, tv.x + DIR_X[tv.front], tv.y + DIR_Y[tv.front], tv.z + DIR_Z[tv.front])) {
-                int cp = jg_alias(c, tv.pool);
-                int a = 0, b = 0;
-                if (cp >= 0 && PL(T, cp)[PL_EXISTS]) {
-                    a = PL(T, cp)[PL_MAXSIZE];
-                    int fb = PL(T, cp)[PL_FALLBACK];
-                    if (fb >= 0) b = PL(T, fb)[PL_MAXSIZE];
-                }
-                v = max(a, b);
-            }
-            expandTo = max(expandTo, v);
-        }
+    int rawX = tjx - tv.x, rawY = tjy - tv.y, rawZ = tjz - tv.z;
+    BBox rawBB = jg_elemBox(T, tel, rawX, rawY, rawZ, tRot);
+    int rawTargetY = rawBB.y0;
+    int deltaY = sLocalY - tv.y + DIR_Y[sj.front];
+    int targetBoxY;
+    if (sRigid && tRigid) {
+        targetBoxY = sBoxY + deltaY;
+    } else {
+        if (baseHeight == SMINI) baseHeight = penv_height(T, sj.x, sj.z, HM_WORLD_SURFACE_WG);
+        targetBoxY = baseHeight - tv.y;
     }
-    int k0 = nTj > 1 ? (int)(rankSeed % (unsigned)nTj) : 0;      // Start-Jigsaw je Versuch zufaellig statt feste Reihenfolge
-    for (int kk = 0; kk < nTj; kk++) {
-        int k = (k0 + kk) % nTj;
-        JigV tv = jg_load(T, jb < 0 ? -1 : jb + k, tRot, 0, 0, 0);
-        if (!jg_canAttach(sj, tv)) continue;
-        int rawX = tjx - tv.x, rawY = tjy - tv.y, rawZ = tjz - tv.z;
-        BBox rawBB = jg_elemBox(T, tel, rawX, rawY, rawZ, tRot);
-        int rawTargetY = rawBB.y0;
-        bool tRigid = TE[EL_PROJ] == 1;
-        int deltaY = sLocalY - tv.y + DIR_Y[sj.front];
-        int targetBoxY = (sRigid && tRigid) ? sBoxY + deltaY : baseHeight - tv.y;
-        int yOff = targetBoxY - rawTargetY;
-        BBox tBB = bbMoved(rawBB, 0, yOff, 0);
-        int tPosY = rawY + yOff;
-        if (expandTo > 0) {
-            int newSize = max(expandTo + 1, tBB.y1 - tBB.y0);
-            tBB.y1 = max(tBB.y1, tBB.y0 + newSize);
-        }
-        if (jg_freeFits(c, childrenFree, tBB)) {
-            out.rawX = rawX; out.rawZ = rawZ; out.tPosY = tPosY; out.tBB = tBB;
-            out.tGround = tRigid ? sGround - deltaY : 1;
-            return true;
-        }
+    int yOff = targetBoxY - rawTargetY;
+    BBox tBB = bbMoved(rawBB, 0, yOff, 0);
+    out.tPosY = rawY + yOff;
+    if (expandTo > 0) {
+        int newSize = max(expandTo + 1, tBB.y1 - tBB.y0);
+        tBB.y1 = max(tBB.y1, tBB.y0 + newSize);
     }
-    return false;
+    out.tel = tel; out.tRot = tRot; out.rawX = rawX; out.rawZ = rawZ; out.tBB = tBB; out.tjy = tv.y; out.deltaY = deltaY; out.targetBoxY = targetBoxY;
+    out.tGround = tRigid ? sGround - deltaY : 1;
 }
 
-__device__ __forceinline__ unsigned long long jg_warpMin(unsigned long long v) {
-    for (int o = 16; o > 0; o >>= 1) {
-        unsigned int lo = __shfl_xor_sync(0xffffffffu, (unsigned int)v, o), hi = __shfl_xor_sync(0xffffffffu, (unsigned int)(v >> 32), o);
-        unsigned long long w = ((unsigned long long)hi << 32) | lo;
-        v = w < v ? w : v;
-    }
-    return v;
-}
-
-// JigsawPlacement.Placer.tryPlacingChildren, parallel: alle (Element x Rotation)-Versuche eines Quell-Jigsaws laufen ueber die 32 Lanes des Warps;
-// gewaehlt wird der Passende mit dem kleinsten zufaelligen Rang (Hauptpool vor Fallback, EmptyPoolElement beendet die Liste).
-// Alle Lanes fuehren den uebrige Code konvergent und mit gleichen Daten aus (siehe wg_struct_gen).
+// JigsawPlacement.Placer.tryPlacingChildren: Vanillas Zufallsreihenfolge exakt. Alle Lanes fuehren den Ablauf konvergent aus (gleicher Zustand, gleiche
+// Daten); Zufall und Listen-Schreibzugriffe macht Lane 0 (jg_shuffleW), die Boxtests gegen die abgezogenen Boxen verteilen sich auf die Lanes.
 __device__ void jg_tryPlacingChildren(JigCtx& c, int srcIdx, int contextFree, int depth) {
     const StructTables& T = *c.T;
     LRand& rnd = *c.rnd;
@@ -366,49 +326,89 @@ __device__ void jg_tryPlacingChildren(JigCtx& c, int srcIdx, int contextFree, in
         } else {
             childrenFree = contextFree;
         }
-        // Kandidaten: Elemente des Ziel-Pools (ausser auf maximaler Tiefe), dann die des Fallbacks (ungemischt, der Rang mischt)
-        int nT = 0, nMain = 0;
+        // Kandidaten: gemischte Elemente des Ziel-Pools (ausser auf maximaler Tiefe), dann die des Fallbacks (je Pool eine Util.shuffle)
+        int nT = 0;
         if (depth != c.maxDepth) {
             const int* P = PL(T, poolName);
             int cnt = P[PL_COUNT];
-            if (cnt > JG_MAXPOOL) cnt = JG_MAXPOOL;
-            for (int i = 0; i < cnt; i++) c.lstPool[nT + i] = T.poolElems[P[PL_START] + i];
-            nT += cnt;
-            nMain = cnt;
+            if (cnt > JG_MAXPOOL) { cnt = JG_MAXPOOL; c.overflow = 1; }
+            for (int i = lane; i < cnt; i += 32) c.lstPool[i] = T.poolElems[P[PL_START] + i];
+            __syncwarp();
+            jg_shuffleW(rnd, c.lstPool, cnt);
+            nT = cnt;
         }
         {
             const int* P = PL(T, fallback);
             int cnt = P[PL_COUNT];
-            if (nT + cnt > JG_MAXPOOL * 2) cnt = JG_MAXPOOL * 2 - nT;
-            for (int i = 0; i < cnt; i++) c.lstPool[nT + i] = T.poolElems[P[PL_START] + i];
+            if (nT + cnt > JG_MAXPOOL * 2) { cnt = JG_MAXPOOL * 2 - nT; c.overflow = 1; }
+            for (int i = lane; i < cnt; i += 32) c.lstPool[nT + i] = T.poolElems[P[PL_START] + i];
+            __syncwarp();
+            jg_shuffleW(rnd, c.lstPool + nT, cnt);
             nT += cnt;
         }
-        __syncwarp();
         STAT(5, nT);
-        int baseHeight = penv_height(T, sj.x, sj.z, HM_WORLD_SURFACE_WG);
-        unsigned int sseed = jg_hash(c.hseed, (unsigned)srcIdx, (unsigned)si, 77u);
-        int nA = nT * 4;
-        unsigned long long best = ~0ull;
-        for (int a = lane; a < nA; a += 32) {
-            int ti = a >> 2, tRot = a & 3;
-            unsigned int h = jg_hash(sseed, (unsigned)ti, (unsigned)tRot, (unsigned)a);
-            unsigned long long key = ((unsigned long long)((ti >= nMain ? 0x80000000u : 0u) | (h & 0x7fffffffu)) << 32) | (unsigned)a;
-            if (key >= best) continue;
-            JigAtt at;
-            STAT(1, 1);
-            if (jg_attempt(c, sj, tjx, tjy, tjz, sRigid, sBoxY, sLocalY, baseHeight, childrenFree, sGround, c.lstPool[ti], tRot, h, at)) best = key;
+        int baseHeight = SMINI;       // sourceJigsawBaseHeight (lazy wie Vanilla)
+        bool placed = false;
+        for (int ci = 0; ci < nT && !placed; ci++) {
+            int tel = c.lstPool[ci];
+            const int* TE = EL(T, tel);
+            if (TE[EL_KIND] == 0) break;      // EmptyPoolElement beendet die Kandidatenliste
+            int rots[4] = {0, 1, 2, 3};       // Rotation.getShuffled
+            jg_shuffle(rnd, rots, 4);
+            bool tRigid = TE[EL_PROJ] == 1;
+            for (int ri = 0; ri < 4 && !placed; ri++) {
+                int tRot = rots[ri];
+                STAT(1, 1);
+                int nTj = jg_jigList(T, tel, rnd, c.lstTgt);
+                if (nTj == 0) continue;
+                BBox hack = jg_elemBox(T, tel, 0, 0, 0, tRot);
+                int expandTo = 0;
+                if (c.expansion && (hack.y1 - hack.y0 + 1) <= 16) {
+                    for (int k = 0; k < nTj; k++) {
+                        int g = c.lstTgt[k];
+                        JigV tv = jg_load(T, g, tRot, 0, 0, 0);
+                        int v = 0;
+                        if (bbInside(hack, tv.x + DIR_X[tv.front], tv.y + DIR_Y[tv.front], tv.z + DIR_Z[tv.front])) {
+                            int cp = jg_alias(c, tv.pool);
+                            int a = 0, b = 0;
+                            if (cp >= 0 && PL(T, cp)[PL_EXISTS]) {
+                                a = PL(T, cp)[PL_MAXSIZE];
+                                int fb = PL(T, cp)[PL_FALLBACK];
+                                if (fb >= 0) b = PL(T, fb)[PL_MAXSIZE];
+                            }
+                            v = max(a, b);
+                        }
+                        expandTo = max(expandTo, v);
+                    }
+                }
+                for (int k = 0; k < nTj; k++) {
+                    JigV tv = jg_load(T, c.lstTgt[k], tRot, 0, 0, 0);
+                    if (!jg_canAttach(sj, tv)) continue;
+                    STAT(2, 1);
+                    JigAtt at;
+                    jg_attemptGeom(c, sj, tv, tjx, tjy, tjz, sRigid, sBoxY, sLocalY, baseHeight, sGround, tel, tRot, expandTo, at, tRigid);
+                    if (!jg_freeFits(c, childrenFree, at.tBB)) continue;
+                    // platzieren
+                    jg_freeSub(c, childrenFree, at.tBB);
+                    int junctionY;
+                    if (sRigid) {
+                        junctionY = sBoxY + sLocalY;
+                    } else if (tRigid) {
+                        junctionY = at.targetBoxY + at.tjy;
+                    } else {
+                        if (baseHeight == SMINI) baseHeight = penv_height(T, sj.x, sj.z, HM_WORLD_SURFACE_WG);
+                        junctionY = baseHeight + at.deltaY / 2;
+                    }
+                    int pi = jg_addPiece(c, at.tel, at.rawX, at.tPosY, at.rawZ, at.tRot, at.tGround, at.tBB, depth + 1);
+                    // JigsawJunction an Quell- und Zielteil (Reihenfolge wie Vanilla: erst Quelle, dann Ziel)
+                    jg_junction(c, srcIdx, tjx, junctionY - sLocalY + sGround, tjz);
+                    jg_junction(c, pi, sj.x, junctionY - at.tjy + at.tGround, sj.z);
+                    placed = true;
+                    if (depth + 1 <= c.maxDepth) jg_queuePush(c, pi, childrenFree, depth + 1, sj.pprio);
+                    break;
+                }
+            }
         }
-        best = jg_warpMin(best);
-        if (best == ~0ull) continue;
-        int a = (int)(unsigned)best;
-        int ti = a >> 2, tRot = a & 3;
-        JigAtt at;
-        unsigned int h = jg_hash(sseed, (unsigned)ti, (unsigned)tRot, (unsigned)a);
-        jg_attempt(c, sj, tjx, tjy, tjz, sRigid, sBoxY, sLocalY, baseHeight, childrenFree, sGround, c.lstPool[ti], tRot, h, at);
-        if (at.empty) continue;
-        jg_freeSub(c, childrenFree, at.tBB);
-        int pi = jg_addPiece(c, at.tel, at.rawX, at.tPosY, at.rawZ, at.tRot, at.tGround, at.tBB, depth + 1);
-        if (depth + 1 <= c.maxDepth) jg_queuePush(c, pi, childrenFree, depth + 1, sj.pprio);
         __syncwarp();
     }
 }

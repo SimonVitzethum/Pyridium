@@ -558,7 +558,7 @@ public final class StructureHarness {
     }
 
     static int convertedSkipped;
-    static final boolean JIGSAW_LOOSE = !Boolean.getBoolean("strict");
+    static final boolean JIGSAW_LOOSE = Boolean.getBoolean("loose");
     static final Map<String, double[]> jigStats = new TreeMap<>();
 
     static void bench(Env env, int radius) throws Exception {
