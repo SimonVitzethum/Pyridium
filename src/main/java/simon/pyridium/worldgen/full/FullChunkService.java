@@ -571,6 +571,7 @@ public final class FullChunkService {
         pipe.profile = PROFILE;
         pipe.exactCarvers = g.carver != null;
         if (EXACT_FEATURES && !g.fast && g.carver != null) {
+            simon.pyridium.worldgen.gen.MiscEncoder.bindServer(server);
             var fcomp = new simon.pyridium.worldgen.gen.FeatureCompiler(g.chunkGen, biome.biomes.biomes, g.ctx);
             int[] sin = new int[65536];
             for (int i = 0; i < sin.length; i++) sin[i] = Float.floatToRawIntBits((float) Math.sin(i / 10430.378350470453));
