@@ -185,6 +185,9 @@ public final class FullChunkPipeline implements AutoCloseable {
         extraStages.add(d);
     }
 
+    /** Beardifier-Daten der Strukturen auf der GPU: liefert den Dispatch (vor dem Terrain eines Teilstapels von n Chunks), siehe FullStructures.beardDispatch */
+    public java.util.function.IntFunction<GpuCompute.Dispatch> beardHook;
+
     /** Hook vor jedem Stapel (Strukturregionen bereitstellen), siehe FullStructures */
     public java.util.function.BiConsumer<Integer, int[]> beforeRun;
 
@@ -197,6 +200,8 @@ public final class FullChunkPipeline implements AutoCloseable {
         k.bind(terrain.chunkBuffer(), terrain.stateBuffer(), bFlags, bCarve, bOre, bCfg, fs.sg.viewBuffer());
         addStage(new GpuCompute.Dispatch(k, new int[]{0, dirtId, 0, 0, 0, 0, 0, 0}, 1, 0));
         beforeRun = (n, xz) -> fs.prepare(n, xz);
+        if (terrain instanceof ExactTerrainPipeline etp && Boolean.parseBoolean(System.getProperty("pyridium.structBeard", "true")))
+            beardHook = fs.beardHook(etp.beardBuffer(), terrain.chunkBuffer(), etp.beardBodyBase(), ExactTerrainPipeline.beardSlotWords, src);
     }
 
     public long[] stateBuffer() {
@@ -270,6 +275,10 @@ public final class FullChunkPipeline implements AutoCloseable {
         sb.list.add(new GpuCompute.Dispatch(kWin, new int[]{n, qh, quarts, ys, qhb, 0, 0, 0}, (36 * qh + 127) / 128, n));
         sb.stage.add(1);
         sb.cxz = java.util.Arrays.copyOf(chunkXZ, n * 2);
+        if (beardHook != null) {
+            sb.list.add(beardHook.apply(n));
+            sb.stage.add(2);
+        }
         var tl = terrain.prepare(n, sb.cxz);
         sb.list.addAll(tl);
         sb.stage.addAll(java.util.Collections.nCopies(tl.size(), 2));

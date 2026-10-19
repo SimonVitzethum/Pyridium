@@ -93,7 +93,8 @@ __device__ bool st_tryStructure(const StructTables& T, int structIdx, int cx, in
     c.lstSrc = c.nodes + JG_MAXN * 8;
     c.lstTgt = c.lstSrc + JG_MAXJIG;
     c.lstPool = c.lstTgt + JG_MAXJIG;
-    int* tail = c.lstPool + JG_MAXPOOL * 2;       // Scratch-Rest: Alias-Tabellen
+    c.junc = c.lstPool + JG_MAXPOOL * 2; c.nj = 0;
+    int* tail = c.junc + JG_MAXJ * 4;             // Scratch-Rest: Alias-Tabellen
     c.aliasFrom = tail; c.aliasTo = tail + 16;
     c.nAlias = 0;
     c.maxDepth = S[ST_MAX_DEPTH];
@@ -122,10 +123,29 @@ __device__ bool st_tryStructure(const StructTables& T, int structIdx, int cx, in
         bb.x0 = min(bb.x0, p[PC_MINX]); bb.y0 = min(bb.y0, p[PC_MINY]); bb.z0 = min(bb.z0, p[PC_MINZ]);
         bb.x1 = max(bb.x1, p[PC_MAXX]); bb.y1 = max(bb.y1, p[PC_MAXY]); bb.z1 = max(bb.z1, p[PC_MAXZ]);
     }
-    int infl = S[ST_ADAPT] != 0 ? 12 : 0;
+    // Kreuzungen je Teil gruppieren (Zaehlsortierung, Reihenfolge je Teil bleibt): Ergebnis in c.nodes, Bereich je Teil in PC_P0/PC_P1 (lokal)
+    if ((threadIdx.x & 31) == 0) {
+        int* cnt = c.queue;
+        for (int i = 0; i < c.np; i++) cnt[i] = 0;
+        for (int j = 0; j < c.nj; j++) cnt[c.junc[j * 4]]++;
+        int run = 0;
+        for (int i = 0; i < c.np; i++) {
+            int t = cnt[i];
+            int* pc = c.pieces + i * PIECE_W;
+            if (pc[PC_KIND] == PK_POOL) { pc[PC_P0] = run; pc[PC_P1] = t; }
+            cnt[i] = run;
+            run += t;
+        }
+        for (int j = 0; j < c.nj; j++) {
+            int d = cnt[c.junc[j * 4]]++;
+            for (int k = 0; k < 4; k++) c.nodes[d * 4 + k] = c.junc[j * 4 + k];
+        }
+    }
+    __syncwarp();
+    rec[16] = c.nj;
     rec[SR_STRUCT] = structIdx; rec[SR_CX] = cx; rec[SR_CZ] = cz; rec[SR_PIECES] = c.np;
-    rec[SR_MINX] = bb.x0 - infl; rec[SR_MINY] = bb.y0 - infl; rec[SR_MINZ] = bb.z0 - infl;
-    rec[SR_MAXX] = bb.x1 + infl; rec[SR_MAXY] = bb.y1 + infl; rec[SR_MAXZ] = bb.z1 + infl;
+    rec[SR_MINX] = bb.x0; rec[SR_MINY] = bb.y0; rec[SR_MINZ] = bb.z0;
+    rec[SR_MAXX] = bb.x1; rec[SR_MAXY] = bb.y1; rec[SR_MAXZ] = bb.z1;
     rec[SR_STATE] = c.overflow ? 2 : 1;
     rec[SR_POSX] = stub.posX; rec[SR_POSY] = stub.posY; rec[SR_POSZ] = stub.posZ;
     return true;
@@ -139,7 +159,7 @@ __device__ bool st_tryStructure(const StructTables& T, int structIdx, int cx, in
 struct StructPush { int cx0, cz0, cw, cd, capCand, capStart, capPieces, flags; };
 
 #define CAND_HDR 4
-#define OUT_HDR 4
+#define OUT_HDR 8
 
 extern "C" __global__ void __launch_bounds__(64) wg_struct_place(StructPush p) {
     const StructTables& T = *structTables();
@@ -230,18 +250,29 @@ extern "C" __global__ void __launch_bounds__(32) wg_struct_gen(StructPush p) {
     }
     __syncwarp();
     if (!ok) continue;
-    int np = rec[SR_PIECES];
-    int si = 0, pb = 0;
-    if (lane == 0) { si = atomicAdd(&starts[0], 1); pb = atomicAdd(&starts[1], np); }
+    int np = rec[SR_PIECES], nj = rec[16];
+    int si = 0, pb = 0, jb = 0;
+    if (lane == 0) { si = atomicAdd(&starts[0], 1); pb = atomicAdd(&starts[1], np); jb = atomicAdd(&starts[4], nj); }
     si = __shfl_sync(0xffffffffu, si, 0);
     pb = __shfl_sync(0xffffffffu, pb, 0);
-    if (si >= p.capStart || pb + np > p.capPieces) { if (lane == 0) atomicOr(&starts[2], 1); continue; }
+    jb = __shfl_sync(0xffffffffu, jb, 0);
+    if (si >= p.capStart || pb + np > p.capPieces || jb + nj > 2 * p.capPieces) { if (lane == 0) atomicOr(&starts[2], 1); continue; }
     rec[SR_SET] = set; rec[SR_PIECE0] = pb;
+    {
+        int* jout = (int*)vf_b[13] + (size_t)jb * 4;
+        const int* jin = sc + JG_MAXP * PIECE_W + JG_MAXQ * 4 + JG_MAXF * 8;
+        for (int w = lane; w < nj; w += 32) {
+            jout[w * 4] = pb + jin[w * 4]; jout[w * 4 + 1] = jin[w * 4 + 1]; jout[w * 4 + 2] = jin[w * 4 + 2]; jout[w * 4 + 3] = jin[w * 4 + 3];
+        }
+    }
     int* d = starts + OUT_HDR + si * START_W;
     for (int k = lane; k < START_W; k += 32) d[k] = rec[k];
     for (int w = lane; w < np * PIECE_W; w += 32) {
         int k = w / PIECE_W, q = w - k * PIECE_W;
-        pieces[(size_t)(pb + k) * PIECE_W + q] = q == PC_START ? si : sc[k * PIECE_W + q];
+        int v = sc[k * PIECE_W + q];
+        if (q == PC_START) v = si;
+        else if (q == PC_P0 && sc[k * PIECE_W + PC_KIND] == PK_POOL) v += jb;
+        pieces[(size_t)(pb + k) * PIECE_W + q] = v;
     }
     __syncwarp();
     }
@@ -282,6 +313,107 @@ extern "C" __global__ void __launch_bounds__(64) wg_struct_index(StructPush p) {
 extern "C" __global__ void wg_struct_index_commit(StructPush p) {
     int* hdr = (int*)vf_b[2];
     hdr[3] = min(hdr[1], p.capPieces);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Beardifier-Daten je Chunk (Beardifier.forStructuresInChunk) fuer den Gelaende-Kernel (OP_BEARD, Format wie ExactBeard.encode):
+// Starts mit Gelaendeanpassung, deren Box den Chunk (x/z) schneidet, davon die Teile im Abstand <= 12 (Vanilla: Struktur-Referenzen +
+// isCloseToChunk): starre Teile bzw. Nicht-Jigsaw-Teile als Quader, Kreuzungen im 12-Block-Rand. Reihenfolge wie Vanilla (Start, Teil).
+// Bindungen: 0 Tabellen, 1 Chunk-Minima (int2 je Chunk), 2 Beard-Puffer (Kopf 4 ints je Chunk, danach Platz je Chunk).
+// Push: cx0 = Chunkzahl, cz0 = Wortindex des ersten Platzes, cw = Worte je Platz. Ein Thread je Chunk.
+// ---------------------------------------------------------------------------------------------
+__device__ __forceinline__ bool beard_eligible(const StructTables& T, const int* p, int x0, int z0) {
+    if (p[PC_MAXX] < x0 - 12 || p[PC_MINX] > x0 + 15 + 12 || p[PC_MAXZ] < z0 - 12 || p[PC_MINZ] > z0 + 15 + 12) return false;
+    const int* rec = T.starts + OUT_HDR + (size_t)p[PC_START] * START_W;
+    if (T.structs[rec[SR_STRUCT] * STRUCT_W + ST_ADAPT] == 0) return false;
+    return rec[SR_MAXX] >= x0 && rec[SR_MINX] <= x0 + 15 && rec[SR_MAXZ] >= z0 && rec[SR_MINZ] <= z0 + 15;
+}
+
+extern "C" __global__ void __launch_bounds__(64) wg_struct_beard(StructPush p) {
+    const StructTables& T = *structTables();
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= p.cx0) return;
+    const int* xz = (const int*)vf_b[1];
+    int* B = (int*)vf_b[2];
+    const int x0 = xz[c * 2], z0 = xz[c * 2 + 1];
+    int* head = B + (size_t)c * 4;
+    int* body = B + (size_t)p.cz0 + (size_t)c * p.cw;
+    head[0] = p.cz0 + c * p.cw; head[1] = 0; head[2] = 0; head[3] = 0;
+    if (T.cellKeys == nullptr) return;
+    const int cellX0 = (x0 - 12) >> STRUCT_CELL_SHIFT, cellX1 = (x0 + 27) >> STRUCT_CELL_SHIFT;
+    const int cellZ0 = (z0 - 12) >> STRUCT_CELL_SHIFT, cellZ1 = (z0 + 27) >> STRUCT_CELL_SHIFT;
+    const unsigned int mask = (unsigned int)T.hashMask;
+    int np = 0, nj = 0;
+    int bx0 = SMAXI, by0 = SMAXI, bz0 = SMAXI, bx1 = SMINI, by1 = SMINI, bz1 = SMINI;
+    for (int pass = 0; pass < 2; pass++) {
+        int wp = 0, wj = 0;
+        int last = -1;
+        for (;;) {
+            int best = SMAXI;
+            for (int cz = cellZ0; cz <= cellZ1; cz++)
+                for (int cx = cellX0; cx <= cellX1; cx++) {
+                    unsigned long long key = struct_cellKey(cx, cz);
+                    unsigned int slot = struct_cellHash(key) & mask;
+                    bool found = false;
+                    for (unsigned int probe = 0; probe <= mask; probe++) {
+                        unsigned long long k = T.cellKeys[slot];
+                        if (k == key) { found = true; break; }
+                        if (k == 0ULL) break;
+                        slot = (slot + 1) & mask;
+                    }
+                    if (!found) continue;
+                    for (int nd = T.cellHeads[slot]; nd != 0; nd = T.nodes[(size_t)nd * 2 + 1]) {
+                        int pi = T.nodes[(size_t)nd * 2];
+                        if (pi <= last || pi >= best) continue;
+                        if (beard_eligible(T, T.pieces + (size_t)pi * PIECE_W, x0, z0)) best = pi;
+                    }
+                }
+            if (best == SMAXI) break;
+            last = best;
+            const int* pc = T.pieces + (size_t)best * PIECE_W;
+            const int* rec = T.starts + OUT_HDR + (size_t)pc[PC_START] * START_W;
+            int adj = T.structs[rec[SR_STRUCT] * STRUCT_W + ST_ADAPT];
+            bool pool = pc[PC_KIND] == PK_POOL;
+            if (!pool || pc[PC_PROJ] == 1) {
+                if (pass == 0) {
+                    np++;
+                    bx0 = min(bx0, pc[PC_MINX]); by0 = min(by0, pc[PC_MINY]); bz0 = min(bz0, pc[PC_MINZ]);
+                    bx1 = max(bx1, pc[PC_MAXX]); by1 = max(by1, pc[PC_MAXY]); bz1 = max(bz1, pc[PC_MAXZ]);
+                } else {
+                    int* w = body + 6 + wp * 8;
+                    w[0] = pc[PC_MINX]; w[1] = pc[PC_MINY]; w[2] = pc[PC_MINZ]; w[3] = pc[PC_MAXX]; w[4] = pc[PC_MAXY]; w[5] = pc[PC_MAXZ];
+                    w[6] = adj; w[7] = pool ? pc[PC_GROUND] : 0;
+                }
+                wp++;
+            }
+            if (pool) {
+                for (int j = 0; j < pc[PC_P1]; j++) {
+                    const int* row = T.junctions + (size_t)(pc[PC_P0] + j) * 4;
+                    int jx = row[1], jz = row[3];
+                    if (jx > x0 - 12 && jz > z0 - 12 && jx < x0 + 15 + 12 && jz < z0 + 15 + 12) {
+                        if (pass == 0) {
+                            nj++;
+                            bx0 = min(bx0, jx); by0 = min(by0, row[2]); bz0 = min(bz0, jz);
+                            bx1 = max(bx1, jx); by1 = max(by1, row[2]); bz1 = max(bz1, jz);
+                        } else {
+                            int* w = body + 6 + np * 8 + wj * 3;
+                            w[0] = jx; w[1] = row[2]; w[2] = jz;
+                        }
+                        wj++;
+                    }
+                }
+            }
+        }
+        if (pass == 0) {
+            if (np + nj == 0) return;
+            if (6 + np * 8 + nj * 3 > p.cw) {      // Platz reicht nicht: nie still abschneiden, Arena-Flag setzen (Bit 2)
+                atomicOr(((int*)T.starts) + 2, 4);
+                return;
+            }
+        }
+    }
+    body[0] = bx0 - 24; body[1] = by0 - 24; body[2] = bz0 - 24; body[3] = bx1 + 24; body[4] = by1 + 24; body[5] = bz1 + 24;
+    head[1] = np; head[2] = nj; head[3] = 1;
 }
 
 // Testwerkzeug: Draufsicht. Je Pixel (Spalte x0 + px * step, z0 + pz * step) das oberste Strukturblock-Ergebnis von y1 abwaerts bis y0.

@@ -16,8 +16,8 @@ public final class SynthEnvProvider implements StructureGpu.EnvProvider, AutoClo
     public SynthEnvProvider(StructureGpu sg, GpuCompute.BinarySource src, String module) throws Exception {
         this.gpu = sg.gpu();
         GpuCompute.BinarySource mapped = name -> src.load(module + ".ptx");
-        fillTiles = gpu.kernel(mapped, "wg_struct_envfill_synth", 13, 256);
-        fillRings = gpu.kernel(mapped, "wg_struct_ringfill_synth", 13, 256);
+        fillTiles = gpu.kernel(mapped, "wg_struct_envfill_synth", 14, 256);
+        fillRings = gpu.kernel(mapped, "wg_struct_ringfill_synth", 14, 256);
         fillTiles.bind(sg.bindings());
         fillRings.bind(sg.bindings());
     }

@@ -198,7 +198,7 @@ tasks.register("structHarness", JavaExec) {
 	mainClass = "simon.pyridium.worldgen.structures.tools.StructureHarness"
 	workingDir = projectDir
 	jvmArgs("--enable-native-access=ALL-UNNAMED", "-Xmx3g")
-	["mode", "seed", "radius", "count", "structure", "out", "slots", "capStart", "capPieces", "dim", "module", "sets", "real", "pick", "nbt", "strict"].each { k ->
+	["mode", "seed", "radius", "count", "structure", "out", "slots", "capStart", "capPieces", "dim", "module", "sets", "real", "pick", "nbt", "strict", "loose"].each { k ->
 		if (project.hasProperty(k)) systemProperty(k, project.property(k).toString())
 	}
 }
