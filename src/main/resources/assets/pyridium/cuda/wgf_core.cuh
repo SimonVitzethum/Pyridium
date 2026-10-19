@@ -251,6 +251,8 @@ __device__ bool placeConfigured(FCtx& c, int featOff, int x, int y, int z);
 __device__ bool evalBlockPredicate(FCtx& c, int off, int x, int y, int z);
 // BlockStateProvider.getState(random, pos) -> block state id                                   (wgf_state.cuh)
 __device__ int evalStateProvider(FCtx& c, int off, int x, int y, int z);
+// BlockStateProvider.getOptionalState: the state id, or -1 where Vanilla returns null (rule based / random block providers)   (wgf_state.cuh)
+__device__ int evalStateProviderOpt(FCtx& c, int off, int x, int y, int z);
 // Placement modifiers beyond the core ones: returns true if the modifier type was handled; `any` accumulates
 // placed-ness, the modifier recurses with placeRec(c, pf, k + 1, ...) for each output position              (wgf_mods.cuh)
 __device__ bool placeModExtra(FCtx& c, const int* pf, int k, const int* m, int x, int y, int z, bool& any);
