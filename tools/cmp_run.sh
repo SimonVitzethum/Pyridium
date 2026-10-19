@@ -24,7 +24,7 @@ echo "renderDistance:2" >> "$test_dir/options.txt"
 dump_arg="-Dpyridium.cmpDump=$out"; [[ $out == */none ]] && dump_arg=""
 gpu=true; [[ $mode == vanilla ]] && gpu=false
 fullgpu=$gpu
-jvm="-Dpyridium.headless=true -Dpyridium.noPrefetch=true -Dpyridium.skipWorldRender=true -Dpyridium.viewChunks=4 -Dpyridium.gpuWorldgen=$gpu -Dpyridium.fullGpu=$fullgpu $dump_arg -Dpyridium.cmpAt=${CMP_AT:-0,0} -Dpyridium.cmpR=${CMP_R:-8} -Dpyridium.autoQuit=3000 -Dpyridium.testAutoConfirm=true ${CMP_EXTRA_JVM:-}"
+jvm="-Dpyridium.headless=true -Dpyridium.noPrefetch=true -Dpyridium.skipWorldRender=true -Dpyridium.viewChunks=4 -Dpyridium.gpuWorldgen=$gpu -Dpyridium.fullGpu=$fullgpu $dump_arg -Dpyridium.cmpAt=${CMP_AT:-0,0} -Dpyridium.cmpR=${CMP_R:-8} -Dpyridium.autoQuit=3000 -Dpyridium.testTimeout=1500 -Dpyridium.testAutoConfirm=true ${CMP_EXTRA_JVM:-}"
 jvm=$(echo $jvm)   # squeeze blanks: Gradle splits pydJvm on single spaces
 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ALSOFT_DRIVERS=null \
 ./gradlew runClient -Pcubin=120 -PgpuLockHeld=1 -PpydRunDir="$test_dir" -PquickWorld=RenderTest -PpydSize=640x360 "-PpydJvm=$jvm" > "$test_dir/run.log" 2>&1 || true
