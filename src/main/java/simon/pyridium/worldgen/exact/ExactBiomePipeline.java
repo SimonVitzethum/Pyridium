@@ -61,16 +61,44 @@ public final class ExactBiomePipeline implements AutoCloseable {
 
     /** Vertical subsampling factor (1 = every quart); {@link #qh} is the number of samples per column. */
     public final int ys;
+    /** Point mode: one climate sample per chunk (block minimum x/z, y = 0), used for the carver source biomes. */
+    public final boolean point;
+
+    /**
+     * Model for the point mode: the six climate functions at the single point (chunk min x, 0, chunk min z) - this is the quart
+     * (4cx, 0, 4cz) at which Vanilla picks the carvers of a source chunk.
+     */
+    public static Model pointModel(RandomState rs, NoiseGeneratorSettings settings, BiomeSource source) {
+        var router = settings.noiseRouter();
+        List<DensitySampler> roots = new ArrayList<>();
+        List<ExactPlan.Vol> vols = new ArrayList<>();
+        for (var f : List.of(router.temperature(), router.vegetation(), router.continents(), router.erosion(), router.depth(), router.ridges())) {
+            roots.add(rs.getSampler(f));
+            vols.add(new ExactPlan.Vol(1, 1, 1, 0, 0, 0, 1, 1, 1, 0));
+        }
+        ExactPlan plan = ExactPlan.forRoots(roots, vols, false);
+        ExactBiomes eb = new ExactBiomes(source);
+        List<String> unsup = new ArrayList<>();
+        unsup.addAll(plan.unsupported);
+        unsup.addAll(eb.unsupported);
+        return new Model(plan, eb, unsup);
+    }
 
     public ExactBiomePipeline(GpuCompute vk, Model m, int minY, int height, int capacity, GpuCompute.BinarySource spv, boolean codegen, int ys)
             throws Exception {
+        this(vk, m, minY, height, capacity, spv, codegen, ys, false);
+    }
+
+    public ExactBiomePipeline(GpuCompute vk, Model m, int minY, int height, int capacity, GpuCompute.BinarySource spv, boolean codegen, int ys,
+                              boolean point) throws Exception {
+        this.point = point;
         this.ys = ys;
         if (!m.unsupported().isEmpty()) throw new IllegalArgumentException("nicht unterstuetzt: " + m.unsupported());
         this.vk = vk;
         this.minY = minY;
         this.height = height;
-        this.qh = (height >> 2) / ys;
-        this.quarts = 16 * qh;
+        this.qh = point ? 1 : (height >> 2) / ys;
+        this.quarts = point ? 1 : 16 * qh;
         this.capacity = capacity;
         this.plan = m.plan();
         this.biomes = m.biomes();
@@ -131,8 +159,37 @@ public final class ExactBiomePipeline implements AutoCloseable {
         int[] p1 = push.clone();
         p1[0] = 1;
         list.add(new GpuCompute.Dispatch(biomePipe, push.clone(), (quarts + 63) / 64, n));
+        if (point) p1[0] = 2;
         list.add(new GpuCompute.Dispatch(biomePipe, p1, 1, n));
         return list;
+    }
+
+    /** Device-side chunk list: the chunk minima of a dense grid (w x d chunks from chunk x0/z0) are written by wg_grid_fill, nothing is computed on the CPU. */
+    public List<GpuCompute.Dispatch> prepareGrid(int x0, int z0, int w, int d, GpuCompute.Kernel fill) {
+        int n = w * d;
+        if (n <= 0 || n > capacity) throw new IllegalArgumentException("Raster " + n + " / " + capacity);
+        List<GpuCompute.Dispatch> list = new ArrayList<>();
+        list.add(new GpuCompute.Dispatch(fill, new int[]{n, w, x0, z0, 0, 0, 0, 0}, (n + 255) / 256, 1));
+        List<GpuCompute.Dispatch> rest = prepareDevice(n);
+        list.addAll(rest);
+        return list;
+    }
+
+    private List<GpuCompute.Dispatch> prepareDevice(int n) {
+        List<GpuCompute.Dispatch> list = new ArrayList<>();
+        int[] push = {0, n, plan.scratchFloats, plan.coordEntries, plan.coordSegs.size(), 0, 0, 0};
+        if (plan.coordEntries > 0) list.add(new GpuCompute.Dispatch(coords, push.clone(), (plan.coordEntries + 63) / 64, n));
+        GpuCompute.addGroups(list, plan, groupPipes, taskPipe, null, push, n);
+        int[] p1 = push.clone();
+        p1[0] = point ? 2 : 1;
+        list.add(new GpuCompute.Dispatch(biomePipe, push.clone(), (quarts + 63) / 64, n));
+        list.add(new GpuCompute.Dispatch(biomePipe, p1, 1, n));
+        return list;
+    }
+
+    /** Device buffer of the chunk minima (written by wg_grid_fill in grid mode). */
+    public long[] chunkBuffer() {
+        return bChunk;
     }
 
     /** Geraetepuffer: Biom-Index je Quart, Chunk c ab c * quarts, Index qy + (qx + qz * 4) * qh. */

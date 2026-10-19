@@ -324,6 +324,7 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
             if (d.kernel() == coords) name = "coords";
             else if (d.kernel() == aqPipe) name = "aquifer" + d.push()[0];
             else if (d.kernel() == sfPipe) name = "surface" + d.push()[0];
+            else if (gi >= groups || (carver != null && (i == 0 || i == 1) && gi == 0)) name = i == 0 ? "carve-mask-clear" : "carve-sim";
             else {
                 int[] g = plan.groups.get(Math.min(gi++, groups - 1));
                 name = "grp#" + g[0] + "x" + g[1] + " n=" + plan.groupSize(g) + (groupPipes.get(gi - 1) != null ? " (codegen)" : "");

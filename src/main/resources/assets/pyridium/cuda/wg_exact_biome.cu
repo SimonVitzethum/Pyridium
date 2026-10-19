@@ -170,6 +170,14 @@ __device__ void main_()
         }
         return;
     }
+    // Pass 2 (point mode, one climate sample per chunk): biome of the leaf found in pass 0 - used for the carver source biomes
+    if (gP.task == 2)
+    {
+        if (vf_gid.x != 0) return;
+        int leaf = gTmp[(chunk * quarts) * TMP_WORDS];
+        gBiomeOut[chunk * quarts] = gNode[leaf * NODE_WORDS + 30];
+        return;
+    }
     // Pass 1: Kette je Chunk
     if (vf_gid.x != 0) return;
     int prev = -1;

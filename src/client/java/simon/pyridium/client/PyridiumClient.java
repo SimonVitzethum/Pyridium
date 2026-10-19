@@ -51,6 +51,28 @@ public class PyridiumClient implements ClientModInitializer {
 		net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STARTED.register(simon.pyridium.client.world.LodGenerator::prepareAsync);
 		net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(s -> simon.pyridium.client.world.LodGenerator.shutdown());
 		ClientChunkEvents.CHUNK_UNLOAD.register(SectionSync::chunkUnloaded);
+		if (Boolean.getBoolean("pyridium.testAutoConfirm")) {
+			// headless test worlds (datapack worlds trigger the experimental/backup confirmation): answer "load" automatically
+			net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+				var screen = mc.gui.screen();
+				try {
+					if (screen instanceof net.minecraft.client.gui.screens.BackupConfirmScreen b) {
+						var f = net.minecraft.client.gui.screens.BackupConfirmScreen.class.getDeclaredField("onProceed");
+						f.setAccessible(true);
+						((net.minecraft.client.gui.screens.BackupConfirmScreen.Listener) f.get(b)).proceed(false, false);
+					} else if (screen instanceof net.minecraft.client.gui.screens.ConfirmScreen c) {
+						for (var f : net.minecraft.client.gui.screens.ConfirmScreen.class.getDeclaredFields())
+							if (it.unimi.dsi.fastutil.booleans.BooleanConsumer.class.isAssignableFrom(f.getType())) {
+								f.setAccessible(true);
+								((it.unimi.dsi.fastutil.booleans.BooleanConsumer) f.get(c)).accept(true);
+								break;
+							}
+					}
+				} catch (ReflectiveOperationException e) {
+					LOGGER.warn("testAutoConfirm: {}", e.toString());
+				}
+			});
+		}
 		LOGGER.info("Pyridium: Renderer = Pyrit (CUDA, Sparse Voxel Hash-DAG), Ausgabe ueber Wayland");
 	}
 }

@@ -13,13 +13,18 @@ exec 9>"${lock_root:-$project_dir}/build/gpu-test.lock"; flock 9
 test_dir=$(mktemp -d "$project_dir/build/cmp-run.XXXXXX"); mkdir -p "$test_dir/saves"
 cp -a -- "$save" "$test_dir/saves/RenderTest"
 rm -rf "$test_dir"/saves/RenderTest/dimensions/minecraft/*/{region,entities,poi}
+if [[ -n "${CMP_DATAPACK:-}" ]]; then   # datapack zip(s), comma separated: copied into the disposable save and enabled in level.dat
+  mkdir -p "$test_dir/saves/RenderTest/datapacks"
+  IFS=, read -ra packs <<< "$CMP_DATAPACK"
+  for pk in "${packs[@]}"; do cp -- "$pk" "$test_dir/saves/RenderTest/datapacks/"; python3 -I "$project_dir/tools/nbt_enable_pack.py" "$test_dir/saves/RenderTest" "$(basename "$pk")"; done
+fi
 touch "$test_dir/options.txt"
 for cat in master music record weather block hostile neutral player ambient voice; do echo "soundCategory_$cat:0.0" >> "$test_dir/options.txt"; done
 echo "renderDistance:2" >> "$test_dir/options.txt"
 dump_arg="-Dpyridium.cmpDump=$out"; [[ $out == */none ]] && dump_arg=""
 gpu=true; [[ $mode == vanilla ]] && gpu=false
 fullgpu=$gpu
-jvm="-Dpyridium.headless=true -Dpyridium.noPrefetch=true -Dpyridium.skipWorldRender=true -Dpyridium.viewChunks=4 -Dpyridium.gpuWorldgen=$gpu -Dpyridium.fullGpu=$fullgpu $dump_arg -Dpyridium.cmpAt=${CMP_AT:-0,0} -Dpyridium.cmpR=${CMP_R:-8} -Dpyridium.autoQuit=3000 ${CMP_EXTRA_JVM:-}"
+jvm="-Dpyridium.headless=true -Dpyridium.noPrefetch=true -Dpyridium.skipWorldRender=true -Dpyridium.viewChunks=4 -Dpyridium.gpuWorldgen=$gpu -Dpyridium.fullGpu=$fullgpu $dump_arg -Dpyridium.cmpAt=${CMP_AT:-0,0} -Dpyridium.cmpR=${CMP_R:-8} -Dpyridium.autoQuit=3000 -Dpyridium.testAutoConfirm=true ${CMP_EXTRA_JVM:-}"
 jvm=$(echo $jvm)   # squeeze blanks: Gradle splits pydJvm on single spaces
 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ALSOFT_DRIVERS=null \
 ./gradlew runClient -PgpuLockHeld=1 -PpydRunDir="$test_dir" -PquickWorld=RenderTest -PpydSize=640x360 "-PpydJvm=$jvm" > "$test_dir/run.log" 2>&1 || true

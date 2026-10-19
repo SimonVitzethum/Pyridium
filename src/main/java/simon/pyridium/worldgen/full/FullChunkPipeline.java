@@ -355,6 +355,14 @@ public final class FullChunkPipeline implements AutoCloseable {
             System.arraycopy(l.rt, off, subTile, 0, sb.n);
             list.add(tile.put(l, subTile, sb.own, sb.n, terrain.stateBuffer(), biome.outBuffer()));
             ms += vk.run(list);
+            if (profile && sb.n >= 32 && profLogged < 2) {
+                var log = org.slf4j.LoggerFactory.getLogger("pyridium/full-gpu");
+                double[] t = vk.runTimed(list);
+                double tot = 0;
+                for (double v : t) tot += v;
+                log.info("Tile-Profil Terrain-Teilstapel {} Chunks: {} ms gesamt", sb.n, String.format("%.2f", tot));
+                for (String line : terrain.profileLast()) log.info("  {}", line);
+            }
             off += sb.n;
         }
         int set = ring;
@@ -371,6 +379,15 @@ public final class FullChunkPipeline implements AutoCloseable {
         copies.add(new long[]{tile.biomeOutBuffer()[0], rbBio[set][0], (long) n * quarts * 4});
         if (light) copies.add(new long[]{bLight[0], rbLight[set][0], (long) n * height * 128});
         ms += vk.run(list, copies);
+        if (profile && n >= 16 && profLogged++ < 2) {
+            var log = org.slf4j.LoggerFactory.getLogger("pyridium/full-gpu");
+            double[] t = vk.runTimed(list);
+            double tot = 0;
+            for (double v : t) tot += v;
+            StringBuilder sb2 = new StringBuilder();
+            for (int i = 0; i < t.length; i++) sb2.append(String.format(" [%d]%.2f", i, t[i]));
+            log.info("Tile-Profil Feature-Phase {} Chunks (Region {}x{}, {} Terrain-Chunks, {} dekoriert): {} ms gesamt;{}", n, l.w, l.d, l.nRt, l.nFeat, String.format("%.2f", tot), sb2);
+        }
         lastMs = ms;
         int[] own = new int[n];
         for (int i = 0; i < n; i++) own[i] = i;
