@@ -152,6 +152,7 @@ def findExecutable = { String name ->
 }
 tasks.register("compileCuda") {
 	inputs.dir(cudaSrc)
+	inputs.property("cubin", project.findProperty("cubin") ?: "default")   // switching PTX-only / SASS must rebuild
 	outputs.dir(cudaOut)
 	doLast {
 		cudaOut.deleteDir()
@@ -168,7 +169,9 @@ tasks.register("compileCuda") {
 				pool.submit({
 					// -Pcubin[=75,120]: Fatbin (PTX compute_75 + fertiger SASS je Architektur) statt reinem PTX. Der Treiber muss dann nicht beim
 					// ersten Laden jeden Kernel uebersetzen (JIT: ~30 s je grossem Modul, nur einmal je PTX-Hash, aber bei jeder Neuinstallation).
-					def sasm = project.hasProperty("cubin") ? (project.property("cubin").toString() == "true" ? "75,80,86,89,90,120" : project.property("cubin").toString()).split(",") : null
+					// Default: SASS for the common desktop architectures next to PTX (the driver JIT of the large exact kernels needs tens of GB of host RAM); -Pcubin=none for PTX only.
+					def sasm = project.hasProperty("cubin") ? (project.property("cubin").toString() == "true" ? "75,80,86,89,90,120" : (project.property("cubin").toString() == "none" ? null : project.property("cubin").toString().split(","))) : ["86", "89", "120"]
+					if (sasm instanceof String) sasm = sasm.split(",")
 					def arch = sasm == null ? ["-ptx", "-arch=compute_75"] : (["-fatbin", "-gencode", "arch=compute_75,code=compute_75"] + sasm.findAll { it != "75" || true }.collectMany { a -> ["-gencode", "arch=compute_${a},code=sm_${a}"] })
 					def cmd = ([nvcc] + arch + ["-std=c++17", "-fmad=false", "-prec-div=true", "-prec-sqrt=true", "-ftz=false",
 						"-I" + cudaSrc, "-o", new File(cudaOut, (f.name - ".cu") + ".ptx").toString(), f.toString()]).collect { it.toString() }

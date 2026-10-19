@@ -27,6 +27,6 @@ fullgpu=$gpu
 jvm="-Dpyridium.headless=true -Dpyridium.noPrefetch=true -Dpyridium.skipWorldRender=true -Dpyridium.viewChunks=4 -Dpyridium.gpuWorldgen=$gpu -Dpyridium.fullGpu=$fullgpu $dump_arg -Dpyridium.cmpAt=${CMP_AT:-0,0} -Dpyridium.cmpR=${CMP_R:-8} -Dpyridium.autoQuit=3000 -Dpyridium.testAutoConfirm=true ${CMP_EXTRA_JVM:-}"
 jvm=$(echo $jvm)   # squeeze blanks: Gradle splits pydJvm on single spaces
 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ALSOFT_DRIVERS=null \
-./gradlew runClient -PgpuLockHeld=1 -PpydRunDir="$test_dir" -PquickWorld=RenderTest -PpydSize=640x360 "-PpydJvm=$jvm" > "$test_dir/run.log" 2>&1 || true
+./gradlew runClient -Pcubin=120 -PgpuLockHeld=1 -PpydRunDir="$test_dir" -PquickWorld=RenderTest -PpydSize=640x360 "-PpydJvm=$jvm" > "$test_dir/run.log" 2>&1 || true
 grep -a "pyridium/cmp\|pyridium/carver\|GPU-Vollchunk\|Fallback\|ERROR\]" "$test_dir/logs/latest.log" 2>/dev/null | grep -v "Download\|narrator\|Pipeline minecraft" | head -30 || true
 echo "log: $test_dir/logs/latest.log"

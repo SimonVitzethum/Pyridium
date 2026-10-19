@@ -56,11 +56,13 @@ public final class TileFeatures implements AutoCloseable {
         bHM = vk.deviceBuffer((long) tileCap * 6 * 256 * 2);
         bTB = vk.deviceBuffer((long) tileCap * quarts * 4);
         bBSet = vk.deviceBuffer((long) tileCap * biomeWords * 4);
-        bFT = vk.upload(fc.table());
+        int[] ftab = fc.table(), fsets = fc.stateSets();
+        org.slf4j.LoggerFactory.getLogger("pyridium/full-gpu").info("Feature-Tabellen: {} MiB Records, {} MiB Zustandsmengen ({} Mengen)", ftab.length >> 18, fsets.length >> 18, fsets.length / Math.max(1, fc.setWords));
+        bFT = vk.upload(ftab);
         bFlags = vk.upload(flags);
         bCfg = vk.buffer(256);
         bWave = vk.buffer((long) waveCap * 4);
-        bSets = vk.upload(fc.stateSets());
+        bSets = vk.upload(fsets);
         bSin = vk.upload(sin);
         bMap = vk.buffer((long) tileCap * 8);
         bRemap = vk.buffer((long) tileCap * 4);
