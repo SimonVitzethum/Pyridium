@@ -344,3 +344,68 @@ __device__ bool placeChorus(FCtx& c, const int* f, int ox, int oy, int oz)
     }
     return false;
 }
+
+// ---------------------------------------------------------------- EndSpikeFeature
+// [type, obsidianState, airState, bedrockState, fireState, ironBars[16] (north 1, south 2, west 4, east 8), nSpikes (0: from the level seed), (cx, cz, r, h, guarded)*]
+#define FT_END_SPIKE 0x31d
+__device__ void esPlace(FCtx& c, const int* f, int cx, int cz, int radius, int height, bool guarded)
+{
+    int minY = gFC[FC_MINY];
+    for (int z = cz - radius; z <= cz + radius; z++)
+        for (int y = minY; y <= height + 10; y++)
+            for (int x = cx - radius; x <= cx + radius; x++) {
+                double dx = (double)(x - cx), dz = (double)(z - cz);
+                if (dx * dx + 0.0 + dz * dz <= (double)(radius * radius + 1) && y < height) setBlock(c, x, y, z, f[1]);
+                else if (y > 65) setBlock(c, x, y, z, f[2]);
+            }
+    if (guarded) {
+        for (int dx = -2; dx <= 2; dx++)
+            for (int dz = -2; dz <= 2; dz++)
+                for (int dy = 0; dy <= 3; dy++) {
+                    bool isXSide = (dx < 0 ? -dx : dx) == 2, isZSide = (dz < 0 ? -dz : dz) == 2, top = dy == 3;
+                    if (isXSide || isZSide || top) {
+                        bool xEdge = dx == -2 || dx == 2 || top, zEdge = dz == -2 || dz == 2 || top;
+                        int m = ((xEdge && dz != -2) ? 1 : 0) | ((xEdge && dz != 2) ? 2 : 0) | ((zEdge && dx != -2) ? 4 : 0) | ((zEdge && dx != 2) ? 8 : 0);
+                        setBlock(c, cx + dx, height + dy, cz + dz, f[5 + m]);
+                    }
+                }
+    }
+    float yaw = rNextFloat(c.r) * 360.0f;   // endCrystal.snapTo(..., random.nextFloat() * 360.0F, 0.0F)
+    (void)yaw;
+    setBlock(c, cx, height, cz, f[3]);
+    setBlock(c, cx, height + 1, cz, f[4]);
+}
+__device__ bool placeEndSpike(FCtx& c, const int* f, int ox, int oy, int oz)
+{
+    int n = f[21];
+    int ccx = ox >> 4, ccz = oz >> 4;
+    if (n > 0) {
+        for (int i = 0; i < n; i++) {
+            const int* s = f + 22 + i * 5;
+            if ((s[0] >> 4) == ccx && (s[1] >> 4) == ccz) esPlace(c, f, s[0], s[1], s[2], s[3], s[4] != 0);
+        }
+        return true;
+    }
+    // getSpikesForLevel: key = SingleThreadedRandomSource(seed).nextLong() & 65535; shuffled sizes from SingleThreadedRandomSource(key)
+    jlong seed = (jlong)((julong)(uint)gFC[FC_SEEDLO] | ((julong)(uint)gFC[FC_SEEDHI] << 32));
+    LRand r;
+    lSeed(r, seed);
+    jlong key = rNextLong(r) & 65535LL;
+    lSeed(r, key);
+    int sizes[10];
+    for (int i = 0; i < 10; i++) sizes[i] = i;
+    for (int i = 10; i > 1; i--) {
+        int j = rNextInt(r, i);
+        int t = sizes[i - 1]; sizes[i - 1] = sizes[j]; sizes[j] = t;
+    }
+    for (int i = 0; i < 10; i++) {
+        double ang = 2.0 * (-3.141592653589793 + (3.141592653589793 / 10) * (double)i);
+        int x = mthFloor(42.0 * cos(ang));
+        int z = mthFloor(42.0 * sin(ang));
+        int size = sizes[i];
+        int radius = 2 + size / 3, height = 76 + size * 3;
+        bool guarded = size == 1 || size == 2;
+        if ((x >> 4) == ccx && (z >> 4) == ccz) esPlace(c, f, x, z, radius, height, guarded);
+    }
+    return true;
+}

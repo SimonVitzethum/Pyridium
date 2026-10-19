@@ -41,7 +41,7 @@ import simon.pyridium.worldgen.exact.ExactPlan;
 public final class MiscEncoder {
     static final int FT_DISK = 0x300, FT_SPRING = 0x301, FT_LAKE = 0x302, FT_BLOCKBLOB = 0x303, FT_SPIKE = 0x304, FT_ICEBERG = 0x305, FT_BLUEICE = 0x306,
             FT_MAGMA = 0x307, FT_GEODE = 0x308, FT_SPELEOTHEM = 0x309, FT_SPELEOCLUSTER = 0x30a, FT_LARGEDRIP = 0x30b, FT_MONSTERROOM = 0x30e, FT_CORALTREE = 0x30f, FT_CORALCLAW = 0x310, FT_HUGEBROWN = 0x311, FT_HUGERED = 0x312,
-            FT_SCATTERED_ORE = 0x315, FT_REPLACE_BLOBS = 0x316, FT_DELTA = 0x317, FT_STEPPED_COLUMN = 0x318, FT_FILL_LAYER = 0x319, FT_END_ISLAND = 0x31a, FT_VOID_PLATFORM = 0x31b, FT_END_PLATFORM = 0x31c, FT_CHORUS = 0x314;
+            FT_SCATTERED_ORE = 0x315, FT_REPLACE_BLOBS = 0x316, FT_DELTA = 0x317, FT_STEPPED_COLUMN = 0x318, FT_FILL_LAYER = 0x319, FT_END_ISLAND = 0x31a, FT_VOID_PLATFORM = 0x31b, FT_END_PLATFORM = 0x31c, FT_CHORUS = 0x314, FT_END_SPIKE = 0x31d;
 
     private final FeatureCompiler c;
     private final MiscTemplates tpl;
@@ -84,6 +84,7 @@ public final class MiscEncoder {
         if (f instanceof net.minecraft.world.level.levelgen.feature.DeltaFeature d) return delta(d);
         if (f instanceof net.minecraft.world.level.levelgen.feature.SteppedColumnClusterFeature s) return steppedColumn(s);
         if (f instanceof net.minecraft.world.level.levelgen.feature.ChorusPlantFeature) return chorus();
+        if (f instanceof net.minecraft.world.level.levelgen.feature.EndSpikeFeature es) return endSpike(es);
         if (f instanceof net.minecraft.world.level.levelgen.feature.EndIslandFeature)
             return new int[]{FT_END_ISLAND, id(Blocks.END_STONE.defaultBlockState())};
         if (f instanceof net.minecraft.world.level.levelgen.feature.VoidStartPlatformFeature)
@@ -209,6 +210,31 @@ public final class MiscEncoder {
         return new int[]{FT_STEPPED_COLUMN, c.stateProvider(s.block().value()), c.blockPredicate(s.continueThrough()), c.blockPredicate(s.canReplace()),
                 c.setOf(st -> st.is(cannot)), c.pt.intProvider(s.clusterReach()), c.pt.intProvider(s.columnCount()), c.pt.intProvider(s.columnReach()),
                 c.pt.intProvider(s.height())};
+    }
+
+    private int[] endSpike(net.minecraft.world.level.levelgen.feature.EndSpikeFeature e) {
+        var spikes = e.spikes();
+        int[] w = new int[22 + spikes.size() * 5];
+        w[0] = FT_END_SPIKE;
+        w[1] = id(Blocks.OBSIDIAN.defaultBlockState());
+        w[2] = id(Blocks.AIR.defaultBlockState());
+        w[3] = id(Blocks.BEDROCK.defaultBlockState());
+        w[4] = id(Blocks.FIRE.defaultBlockState());
+        BlockState bars = Blocks.IRON_BARS.defaultBlockState();
+        var B = net.minecraft.world.level.block.IronBarsBlock.class;
+        for (int m = 0; m < 16; m++)
+            w[5 + m] = id(bars.setValue(net.minecraft.world.level.block.IronBarsBlock.NORTH, (m & 1) != 0).setValue(net.minecraft.world.level.block.IronBarsBlock.SOUTH, (m & 2) != 0)
+                    .setValue(net.minecraft.world.level.block.IronBarsBlock.WEST, (m & 4) != 0).setValue(net.minecraft.world.level.block.IronBarsBlock.EAST, (m & 8) != 0));
+        w[21] = spikes.size();
+        for (int i = 0; i < spikes.size(); i++) {
+            var s = spikes.get(i);
+            w[22 + i * 5] = s.getCenterX();
+            w[23 + i * 5] = s.getCenterZ();
+            w[24 + i * 5] = s.getRadius();
+            w[25 + i * 5] = s.getHeight();
+            w[26 + i * 5] = s.isGuarded() ? 1 : 0;
+        }
+        return w;
     }
 
     private int[] chorus() {
