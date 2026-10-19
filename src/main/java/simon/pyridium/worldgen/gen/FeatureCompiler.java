@@ -71,6 +71,8 @@ public final class FeatureCompiler {
     public final List<String> unsupported = new ArrayList<>();
     public final Map<String, Integer> unsupportedCount = new TreeMap<>();
     public final int nSteps, dirOff, biomeWords, setWords, nStates;
+    /** Biome index space of the engine (index = bit in the per-biome feature masks). */
+    public final List<Holder<Biome>> biomes;
     private final Map<PlacedFeature, Integer> pfOff = new IdentityHashMap<>();
     private final Map<String, Integer> setIds = new HashMap<>();
     private final List<int[]> sets = new ArrayList<>();
@@ -78,6 +80,7 @@ public final class FeatureCompiler {
 
     public FeatureCompiler(ChunkGenerator gen, List<Holder<Biome>> biomes, WorldGenerationContext ctx) {
         this.pt = new ProviderTable(ctx);
+        this.biomes = biomes;
         this.nStates = Block.BLOCK_STATE_REGISTRY.size();
         this.setWords = (nStates + 31) / 32;
         this.biomeWords = (biomes.size() + 31) / 32;
