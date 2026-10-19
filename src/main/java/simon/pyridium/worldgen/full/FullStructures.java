@@ -150,6 +150,16 @@ public final class FullStructures implements AutoCloseable {
             int[] s = r.start(i);
             LOG.info("Start {} chunk {},{} box [{},{},{} .. {},{},{}] Teile {}", sg.tables.structNames.get(s[StructureTables.SR_STRUCT]), s[StructureTables.SR_CX], s[StructureTables.SR_CZ],
                     s[StructureTables.SR_MINX], s[StructureTables.SR_MINY], s[StructureTables.SR_MINZ], s[StructureTables.SR_MAXX], s[StructureTables.SR_MAXY], s[StructureTables.SR_MAXZ], s[StructureTables.SR_PIECES]);
+            String want = System.getProperty("pyridium.structLogPieces", "");
+            if (!want.isEmpty() && sg.tables.structNames.get(s[StructureTables.SR_STRUCT]).contains(want) && s[StructureTables.SR_MAXX] >= -140 && s[StructureTables.SR_MINX] <= 140
+                    && s[StructureTables.SR_MAXZ] >= -140 && s[StructureTables.SR_MINZ] <= 140)
+                for (int j = 0; j < s[StructureTables.SR_PIECES]; j++) {
+                    int[] p = r.piece(s[StructureTables.SR_PIECE0] + j);
+                    int tpl = p[StructureTables.PC_TPL];
+                    LOG.info("  Teil {} {} pos {},{},{} rot {} mirror {} box [{},{},{} .. {},{},{}]", j, tpl >= 0 ? sg.tables.templateNames.get(tpl) : "-", p[StructureTables.PC_X], p[StructureTables.PC_Y],
+                            p[StructureTables.PC_Z], p[StructureTables.PC_ROT], p[StructureTables.PC_MIRROR], p[StructureTables.PC_MINX], p[StructureTables.PC_MINY], p[StructureTables.PC_MINZ],
+                            p[StructureTables.PC_MAXX], p[StructureTables.PC_MAXY], p[StructureTables.PC_MAXZ]);
+                }
         }
     }
 
