@@ -38,16 +38,23 @@ import simon.pyridium.worldgen.exact.ExactPlan;
  * device side wgf_fam_misc.cuh (+ wgf_misc_*.cuh). Records are plain int tables (see the header comments of the device files for the layouts).
  * Block ids that Vanilla hard-codes inside a Feature class (e.g. cobblestone in the monster room) are passed through the record as well.
  */
-final class MiscEncoder {
+public final class MiscEncoder {
     static final int FT_DISK = 0x300, FT_SPRING = 0x301, FT_LAKE = 0x302, FT_BLOCKBLOB = 0x303, FT_SPIKE = 0x304, FT_ICEBERG = 0x305, FT_BLUEICE = 0x306,
             FT_MAGMA = 0x307, FT_GEODE = 0x308, FT_SPELEOTHEM = 0x309, FT_SPELEOCLUSTER = 0x30a, FT_LARGEDRIP = 0x30b, FT_MONSTERROOM = 0x30e, FT_CORALTREE = 0x30f, FT_CORALCLAW = 0x310, FT_HUGEBROWN = 0x311, FT_HUGERED = 0x312,
             FT_SCATTERED_ORE = 0x315, FT_REPLACE_BLOBS = 0x316, FT_DELTA = 0x317, FT_STEPPED_COLUMN = 0x318, FT_FILL_LAYER = 0x319;
 
     private final FeatureCompiler c;
+    private final MiscTemplates tpl;
     private int biomeTable = -1;
 
     private MiscEncoder(FeatureCompiler c) {
         this.c = c;
+        this.tpl = new MiscTemplates(c);
+    }
+
+    /** Binds the server whose StructureTemplateManager supplies template NBT (FossilFeature, TemplateFeature); call before the FeatureCompiler is built. */
+    public static void bindServer(net.minecraft.server.MinecraftServer server) {
+        MiscTemplates.bind(server);
     }
 
     static void register(FeatureCompiler c) {
@@ -69,6 +76,8 @@ final class MiscEncoder {
         if (f instanceof SpeleothemClusterFeature sc) return speleoCluster(sc);
         if (f instanceof LargeDripstoneFeature ld) return largeDripstone(ld);
         if (f instanceof GeodeFeature g) return geode(g);
+        if (f instanceof net.minecraft.world.level.levelgen.feature.FossilFeature fo) return tpl.fossil(fo);
+        if (f instanceof net.minecraft.world.level.levelgen.feature.TemplateFeature tf) return tpl.templateFeature(tf);
         if (f instanceof net.minecraft.world.level.levelgen.feature.ScatteredOreFeature o) return scatteredOre(o);
         if (f instanceof net.minecraft.world.level.levelgen.feature.ReplaceBlobsFeature r)
             return new int[]{FT_REPLACE_BLOBS, blockSet(r.targetState().getBlock()), id(r.replaceState()), c.pt.intProvider(r.radius())};

@@ -8,6 +8,7 @@
 #include "wgf_misc_geode.cuh"
 #include "wgf_misc_plants.cuh"
 #include "wgf_misc_nether.cuh"
+#include "wgf_misc_template.cuh"
 
 __device__ bool placeFamMisc(FCtx& c, const int* f, int x, int y, int z)
 {
@@ -33,6 +34,8 @@ __device__ bool placeFamMisc(FCtx& c, const int* f, int x, int y, int z)
     case FT_DELTA: return placeDelta(c, f, x, y, z);
     case FT_STEPPED_COLUMN: return placeSteppedColumn(c, f, x, y, z);
     case FT_FILL_LAYER: return placeFillLayer(c, f, x, y, z);
+    case FT_FOSSIL: return placeFossil(c, f, x, y, z);
+    case FT_TEMPLATE: return placeTemplateFeature(c, f, x, y, z);
     case FT_MONSTERROOM: return placeMonsterRoom(c, f, x, y, z);
     }
     return false;
