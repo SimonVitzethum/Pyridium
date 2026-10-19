@@ -41,7 +41,7 @@ import simon.pyridium.worldgen.exact.ExactPlan;
 public final class MiscEncoder {
     static final int FT_DISK = 0x300, FT_SPRING = 0x301, FT_LAKE = 0x302, FT_BLOCKBLOB = 0x303, FT_SPIKE = 0x304, FT_ICEBERG = 0x305, FT_BLUEICE = 0x306,
             FT_MAGMA = 0x307, FT_GEODE = 0x308, FT_SPELEOTHEM = 0x309, FT_SPELEOCLUSTER = 0x30a, FT_LARGEDRIP = 0x30b, FT_MONSTERROOM = 0x30e, FT_CORALTREE = 0x30f, FT_CORALCLAW = 0x310, FT_HUGEBROWN = 0x311, FT_HUGERED = 0x312,
-            FT_SCATTERED_ORE = 0x315, FT_REPLACE_BLOBS = 0x316, FT_DELTA = 0x317, FT_STEPPED_COLUMN = 0x318, FT_FILL_LAYER = 0x319;
+            FT_SCATTERED_ORE = 0x315, FT_REPLACE_BLOBS = 0x316, FT_DELTA = 0x317, FT_STEPPED_COLUMN = 0x318, FT_FILL_LAYER = 0x319, FT_END_ISLAND = 0x31a, FT_VOID_PLATFORM = 0x31b, FT_END_PLATFORM = 0x31c, FT_CHORUS = 0x314;
 
     private final FeatureCompiler c;
     private final MiscTemplates tpl;
@@ -83,6 +83,13 @@ public final class MiscEncoder {
             return new int[]{FT_REPLACE_BLOBS, blockSet(r.targetState().getBlock()), id(r.replaceState()), c.pt.intProvider(r.radius())};
         if (f instanceof net.minecraft.world.level.levelgen.feature.DeltaFeature d) return delta(d);
         if (f instanceof net.minecraft.world.level.levelgen.feature.SteppedColumnClusterFeature s) return steppedColumn(s);
+        if (f instanceof net.minecraft.world.level.levelgen.feature.ChorusPlantFeature) return chorus();
+        if (f instanceof net.minecraft.world.level.levelgen.feature.EndIslandFeature)
+            return new int[]{FT_END_ISLAND, id(Blocks.END_STONE.defaultBlockState())};
+        if (f instanceof net.minecraft.world.level.levelgen.feature.VoidStartPlatformFeature)
+            return new int[]{FT_VOID_PLATFORM, id(Blocks.COBBLESTONE.defaultBlockState()), id(Blocks.STONE.defaultBlockState())};
+        if (f instanceof net.minecraft.world.level.levelgen.feature.EndPlatformFeature)
+            return new int[]{FT_END_PLATFORM, blockSet(Blocks.OBSIDIAN), blockSet(Blocks.AIR), id(Blocks.OBSIDIAN.defaultBlockState()), id(Blocks.AIR.defaultBlockState())};
         if (f instanceof net.minecraft.world.level.levelgen.feature.FillLayerFeature fl) return new int[]{FT_FILL_LAYER, fl.height(), id(fl.state())};
         if (f instanceof net.minecraft.world.level.levelgen.feature.CoralTreeFeature t) return new int[]{FT_CORALTREE, c.placedRef(t.feature())};
         if (f instanceof net.minecraft.world.level.levelgen.feature.CoralClawFeature t) return new int[]{FT_CORALCLAW, c.placedRef(t.feature())};
@@ -202,6 +209,22 @@ public final class MiscEncoder {
         return new int[]{FT_STEPPED_COLUMN, c.stateProvider(s.block().value()), c.blockPredicate(s.continueThrough()), c.blockPredicate(s.canReplace()),
                 c.setOf(st -> st.is(cannot)), c.pt.intProvider(s.clusterReach()), c.pt.intProvider(s.columnCount()), c.pt.intProvider(s.columnReach()),
                 c.pt.intProvider(s.height())};
+    }
+
+    private int[] chorus() {
+        int[] w = new int[69];
+        w[0] = FT_CHORUS;
+        w[1] = c.setOf(s -> s.is(BlockTags.SUPPORTS_CHORUS_PLANT));
+        w[2] = blockSet(Blocks.CHORUS_PLANT);
+        w[3] = blockSet(Blocks.CHORUS_FLOWER);
+        w[4] = id(Blocks.CHORUS_FLOWER.defaultBlockState().setValue(net.minecraft.world.level.block.ChorusFlowerBlock.AGE, 5));
+        BlockState p = Blocks.CHORUS_PLANT.defaultBlockState();
+        var P = net.minecraft.world.level.block.ChorusPlantBlock.class;
+        for (int m = 0; m < 64; m++)
+            w[5 + m] = id(p.trySetValue(net.minecraft.world.level.block.PipeBlock.DOWN, (m & 1) != 0).trySetValue(net.minecraft.world.level.block.PipeBlock.UP, (m & 2) != 0)
+                    .trySetValue(net.minecraft.world.level.block.PipeBlock.NORTH, (m & 4) != 0).trySetValue(net.minecraft.world.level.block.PipeBlock.EAST, (m & 8) != 0)
+                    .trySetValue(net.minecraft.world.level.block.PipeBlock.SOUTH, (m & 16) != 0).trySetValue(net.minecraft.world.level.block.PipeBlock.WEST, (m & 32) != 0));
+        return w;
     }
 
     // ------------------------------------------------------------------ corals, huge mushrooms

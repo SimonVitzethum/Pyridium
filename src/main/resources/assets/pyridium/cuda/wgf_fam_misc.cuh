@@ -36,6 +36,10 @@ __device__ bool placeFamMisc(FCtx& c, const int* f, int x, int y, int z)
     case FT_FILL_LAYER: return placeFillLayer(c, f, x, y, z);
     case FT_FOSSIL: return placeFossil(c, f, x, y, z);
     case FT_TEMPLATE: return placeTemplateFeature(c, f, x, y, z);
+    case FT_END_ISLAND: return placeEndIsland(c, f, x, y, z);
+    case FT_VOID_PLATFORM: return placeVoidStartPlatform(c, f, x, y, z);
+    case FT_END_PLATFORM: return placeEndPlatform(c, f, x, y, z);
+    case FT_CHORUS: return placeChorus(c, f, x, y, z);
     case FT_MONSTERROOM: return placeMonsterRoom(c, f, x, y, z);
     }
     return false;

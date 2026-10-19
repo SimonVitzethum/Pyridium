@@ -231,3 +231,116 @@ __device__ bool placeFillLayer(FCtx& c, const int* f, int ox, int oy, int oz)
         }
     return true;
 }
+
+// ---------------------------------------------------------------- End features
+#define FT_END_ISLAND 0x31a
+#define FT_VOID_PLATFORM 0x31b
+#define FT_END_PLATFORM 0x31c
+
+// EndIslandFeature [type, endStoneState]
+__device__ bool placeEndIsland(FCtx& c, const int* f, int ox, int oy, int oz)
+{
+    float size = (float)rNextInt(c.r, 3) + 4.0f;
+    for (int y = 0; size > 0.5f; y--) {
+        int xlo = mthFloor((double)(-size)), xhi = mthCeilFl(size);
+        for (int x = xlo; x <= xhi; x++)
+            for (int z = xlo; z <= xhi; z++) {
+                float lim = (size + 1.0f) * (size + 1.0f);
+                if ((float)(x * x + z * z) <= lim) setBlock(c, ox + x, oy + y, oz + z, f[1]);
+            }
+        int d = rNextInt(c.r, 2);
+        size -= (float)d + 0.5f;
+    }
+    return true;
+}
+
+// VoidStartPlatformFeature [type, cobblestoneState, stoneState]; platform offset (8, 3, 8) is a constant of the Vanilla class
+__device__ bool placeVoidStartPlatform(FCtx& c, const int* f, int ox, int oy, int oz)
+{
+    int cx = ox >> 4, cz = oz >> 4;
+    int dx = cx < 0 ? -cx : cx, dz = cz < 0 ? -cz : cz;
+    if ((dx > dz ? dx : dz) > 1) return true;
+    int py = oy + 3;
+    for (int z = cz * 16; z <= cz * 16 + 15; z++)
+        for (int x = cx * 16; x <= cx * 16 + 15; x++) {
+            int ax = (8 - x) < 0 ? x - 8 : 8 - x, az = (8 - z) < 0 ? z - 8 : 8 - z;
+            if ((ax > az ? ax : az) <= 16) setBlock(c, x, py, z, (x == 8 && z == 8) ? f[1] : f[2]);
+        }
+    return true;
+}
+
+// EndPlatformFeature [type, obsidianSet, airSet, obsidianState, airState]
+__device__ bool placeEndPlatform(FCtx& c, const int* f, int ox, int oy, int oz)
+{
+    for (int dz = -2; dz <= 2; dz++)
+        for (int dx = -2; dx <= 2; dx++)
+            for (int dy = -1; dy < 3; dy++) {
+                int x = ox + dx, y = oy + dy, z = oz + dz;
+                int set = dy == -1 ? f[1] : f[2];
+                if (!inSet(set, getBlock(x, y, z))) setBlock(c, x, y, z, dy == -1 ? f[3] : f[4]);
+            }
+    return true;
+}
+
+// ---------------------------------------------------------------- ChorusPlantFeature
+// [type, supportsSet, chorusPlantSet, chorusFlowerSet, flowerAge5State, plantByConnections[64] (down 1, up 2, north 4, east 8, south 16, west 32)]
+#define FT_CHORUS 0x314
+__device__ void chSet(FCtx& c, const int* f, int x, int y, int z)
+{
+    int down = getBlock(x, y - 1, z), up = getBlock(x, y + 1, z);
+    int n = getBlock(x, y, z - 1), e = getBlock(x + 1, y, z), s = getBlock(x, y, z + 1), w = getBlock(x - 1, y, z);
+    int m = 0;
+    if (inSet(f[2], down) || inSet(f[3], down) || inSet(f[1], down)) m |= 1;
+    if (inSet(f[2], up) || inSet(f[3], up)) m |= 2;
+    if (inSet(f[2], n) || inSet(f[3], n)) m |= 4;
+    if (inSet(f[2], e) || inSet(f[3], e)) m |= 8;
+    if (inSet(f[2], s) || inSet(f[3], s)) m |= 16;
+    if (inSet(f[2], w) || inSet(f[3], w)) m |= 32;
+    setBlock(c, x, y, z, f[5 + m]);
+}
+__device__ bool chAllEmpty(int x, int y, int z, int ignore)
+{
+    for (int h = 0; h < 4; h++) {
+        int d = MD_HORIZ[h];
+        if (d != ignore && !mAir(getBlock(x + MD_DX[d], y, z + MD_DZ[d]))) return false;
+    }
+    return true;
+}
+__device__ void chGrow(FCtx& c, const int* f, int cx, int cy, int cz, int sx, int sz, int maxSpread, int depth)
+{
+    int height = rNextInt(c.r, 4) + 1;
+    if (depth == 0) height++;
+    for (int i = 0; i < height; i++) {
+        int ty = cy + i + 1;
+        if (!chAllEmpty(cx, ty, cz, -1)) return;
+        chSet(c, f, cx, ty, cz);
+        chSet(c, f, cx, ty - 1, cz);
+    }
+    bool placedStem = false;
+    if (depth < 4) {
+        int stems = rNextInt(c.r, 4);
+        if (depth == 0) stems++;
+        for (int i = 0; i < stems; i++) {
+            int d = MD_HORIZ[rNextInt(c.r, 4)];
+            int tx = cx + MD_DX[d], ty = cy + height, tz = cz + MD_DZ[d];
+            if ((tx - sx < 0 ? sx - tx : tx - sx) < maxSpread && (tz - sz < 0 ? sz - tz : tz - sz) < maxSpread && mAir(getBlock(tx, ty, tz))
+                && mAir(getBlock(tx, ty - 1, tz)) && chAllEmpty(tx, ty, tz, mdOpp(d))) {
+                placedStem = true;
+                chSet(c, f, tx, ty, tz);
+                int o = mdOpp(d);
+                chSet(c, f, tx + MD_DX[o], ty, tz + MD_DZ[o]);
+                chGrow(c, f, tx, ty, tz, sx, sz, maxSpread, depth + 1);
+            }
+        }
+    }
+    if (!placedStem) setBlock(c, cx, cy + height, cz, f[4]);
+}
+__device__ bool placeChorus(FCtx& c, const int* f, int ox, int oy, int oz)
+{
+    if (mAir(getBlock(ox, oy, oz)) && inSet(f[1], getBlock(ox, oy - 1, oz))) {
+        chSet(c, f, ox, oy, oz);
+        chGrow(c, f, ox, oy, oz, ox, oz, 8, 0);
+        return true;
+    }
+    return false;
+}
