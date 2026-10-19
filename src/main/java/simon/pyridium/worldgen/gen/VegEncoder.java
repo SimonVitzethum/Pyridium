@@ -43,7 +43,7 @@ import simon.pyridium.worldgen.exact.ExactPlan;
 final class VegEncoder {
     static final int FT_RANDOM_SELECTOR = 0x101, FT_SIMPLE_RANDOM = 0x102, FT_WEIGHTED_RANDOM = 0x103, FT_RANDOM_BOOLEAN = 0x104,
             FT_SEQUENCE = 0x105, FT_OVERLAY = 0x106, FT_SIMPLE_BLOCK = 0x110, FT_BLOCK_COLUMN = 0x111, FT_VINES = 0x112, FT_MULTIFACE = 0x113, FT_BAMBOO = 0x114,
-            FT_PILLAR = 0x115, FT_REPLACE_BLOCK = 0x116, FT_REPLACE_BLOBS = 0x117, FT_NEIGHBOR_SPREAD = 0x118, FT_VEG_PATCH = 0x119;
+            FT_PILLAR = 0x115, FT_REPLACE_BLOCK = 0x116, FT_REPLACE_BLOBS = 0x117, FT_NEIGHBOR_SPREAD = 0x118, FT_VEG_PATCH = 0x119, FT_SNOW = 0x120;
 
     private final FeatureCompiler c;
     private final VegBlocks blocks;
@@ -75,6 +75,7 @@ final class VegEncoder {
         if (f instanceof ReplaceBlobsFeature r) return replaceBlobs(r);
         if (f instanceof RandomNeighborSpreadFeature r) return neighborSpread(r);
         if (f instanceof VegetationPatchFeature r) return vegPatch(r);
+        if (f instanceof net.minecraft.world.level.levelgen.feature.SnowAndFreezeFeature) return snowAndFreeze();
         return null;
     }
 
@@ -276,6 +277,67 @@ final class VegEncoder {
     private int[] neighborSpread(RandomNeighborSpreadFeature r) {
         return new int[]{FT_NEIGHBOR_SPREAD, c.stateProvider(r.block().value()), c.setOf(st -> st.is(r.acceptedNeighbors())),
                 c.blockPredicate(r.canReplace()), c.pt.intProvider(r.attempts()), c.pt.intProvider(r.xzOffset()), c.pt.intProvider(r.yOffset())};
+    }
+
+    // ------------------------------------------------------------------ snow and freeze (freeze_top_layer)
+    /**
+     * Biome temperature tables come from the biome registry (base temperature, TemperatureModifier, precipitation); the SimplexNoise objects of
+     * Biome (TEMPERATURE_NOISE, FROZEN_TEMPERATURE_NOISE, BIOME_INFO_NOISE) are serialised from the live Vanilla instances.
+     */
+    @SuppressWarnings("deprecation")
+    private int[] snowAndFreeze() {
+        try {
+            List<Holder<net.minecraft.world.level.biome.Biome>> biomes = c.biomes;
+            int[] bt = new int[Math.max(1, biomes.size()) * 3];
+            for (int i = 0; i < biomes.size(); i++) {
+                net.minecraft.world.level.biome.Biome b = biomes.get(i).value();
+                Object cs = ExactPlan.fieldIn(b, "climateSettings");
+                Object mod = ExactPlan.fieldIn(cs, "temperatureModifier");
+                int m;
+                if (mod == net.minecraft.world.level.biome.Biome.TemperatureModifier.NONE) m = 0;
+                else if (mod == net.minecraft.world.level.biome.Biome.TemperatureModifier.FROZEN) m = 1;
+                else throw new ProviderTable.Unsupported("temperature modifier " + mod);
+                bt[i * 3] = Float.floatToRawIntBits(b.getBaseTemperature());
+                bt[i * 3 + 1] = m;
+                bt[i * 3 + 2] = b.hasPrecipitation() ? 1 : 0;
+            }
+            java.lang.reflect.Field tf = net.minecraft.world.level.biome.Biome.class.getDeclaredField("TEMPERATURE_NOISE");
+            tf.setAccessible(true);
+            int tempRec = NoiseEncoder.simplex(c, tf.get(null));
+            int infoRec = NoiseEncoder.simplex(c, net.minecraft.world.level.biome.Biome.BIOME_INFO_NOISE);
+            Object stack = net.minecraft.world.level.biome.Biome.FROZEN_TEMPERATURE_NOISE;
+            Object[] layers = (Object[]) ExactPlan.fieldIn(stack, "layers");
+            if (layers.length > 4) throw new ProviderTable.Unsupported("frozen temperature noise layers");
+            int[] w = new int[32];
+            w[0] = FT_SNOW;
+            w[1] = c.pt.appendWords(bt);
+            w[2] = tempRec;
+            w[3] = infoRec;
+            w[4] = layers.length;
+            for (int i = 0; i < layers.length; i++) {
+                Object noise = ExactPlan.fieldIn(layers[i], "noise");
+                double freq = (double) ExactPlan.fieldIn(layers[i], "frequency");
+                w[5 + i * 4] = NoiseEncoder.lo(freq);
+                w[6 + i * 4] = NoiseEncoder.hi(freq);
+                w[7 + i * 4] = Float.floatToRawIntBits((float) ExactPlan.fieldIn(layers[i], "amplitude"));
+                w[8 + i * 4] = NoiseEncoder.simplex(c, noise);
+            }
+            BlockState snow = Blocks.SNOW.defaultBlockState();
+            int[] surv = blocks.surviveOf(snow);
+            w[21] = id(Blocks.ICE.defaultBlockState());
+            w[22] = id(snow);
+            w[23] = surv[0];
+            w[24] = surv[1];
+            w[25] = surv[2];
+            w[26] = blocks.waterSet();
+            w[27] = c.setOf(st -> st.getFluidState().is(net.minecraft.world.level.material.Fluids.WATER)
+                    && st.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock);
+            w[28] = blocks.blockSet(Blocks.SNOW);
+            w[29] = blocks.boolTrueTable(net.minecraft.world.level.block.SnowyBlock.SNOWY);
+            return w;
+        } catch (ReflectiveOperationException e) {
+            throw new ProviderTable.Unsupported("snow_and_freeze " + e);
+        }
     }
 
     // ------------------------------------------------------------------ vegetation patch (+ waterlogged)

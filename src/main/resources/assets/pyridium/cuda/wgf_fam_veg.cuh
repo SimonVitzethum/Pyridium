@@ -3,6 +3,8 @@
 // net/minecraft/world/level/levelgen/feature/*.java (26.3); statements are split into Vanilla evaluation order.
 #pragma once
 #include "wgf_core.cuh"
+#include "wgf_infra.cuh"
+#include "wgf_pred.cuh"
 
 // Direction.values() order: DOWN, UP, NORTH, SOUTH, WEST, EAST (same numbering as wgf_infra.cuh)
 __device__ __forceinline__ int vdx(int d) { return d == 4 ? -1 : (d == 5 ? 1 : 0); }
@@ -30,6 +32,8 @@ __device__ int evalStateProviderOpt(FCtx& c, int off, int x, int y, int z);
 #define FT_REPLACE_BLOBS 0x117
 #define FT_NEIGHBOR_SPREAD 0x118
 #define FT_VEG_PATCH 0x119
+
+#define FT_SNOW 0x120
 
 #define SI_STRIDE 8
 #define SK_DOUBLE 2
@@ -66,10 +70,14 @@ __device__ bool vegSimpleBlock(FCtx& c, const int* f, int x, int y, int z)
     const int* si = gFT + f[2] + state * SI_STRIDE;
     // BlockState.canSurvive(level, origin): table of the states below that let the block live, selected by the class of the state at origin
     int cur = getBlock(x, y, z);
-    int cls = (gFlg[cur] & F_AIR) ? 0 : (inSet(f[4], cur) ? 1 : 2);
-    int set = si[1 + cls];
-    if (set >= 0 && !inSet(set, getBlock(x, y - 1, z))) return false;
-    if (si[0] == SK_DOUBLE) {
+    if (si[0] & 8) {
+        if (!bpTree(si[1], x, y, z)) return false;      // survive as a decision tree over the surrounding states (SurviveCompiler)
+    } else {
+        int cls = (gFlg[cur] & F_AIR) ? 0 : (inSet(f[4], cur) ? 1 : 2);
+        int set = si[1 + cls];
+        if (set >= 0 && !inSet(set, getBlock(x, y - 1, z))) return false;
+    }
+    if ((si[0] & 7) == SK_DOUBLE) {
         int above = getBlock(x, y + 1, z);
         if (!(gFlg[above] & F_AIR)) {
             // !Objects.equals(stateToPlace.getFluidState(), aboveState.getFluidState()) || !aboveState.canBeReplaced()
@@ -430,7 +438,7 @@ __device__ bool vegPlaceGround(FCtx& c, const int* f, int bx, int by, int bz, in
     }
     return true;
 }
-__device__ bool vegPatch(FCtx& c, const int* f, int ox, int oy, int oz)
+__device__ __noinline__ bool vegPatch(FCtx& c, const int* f, int ox, int oy, int oz)
 {
     int xr = pvInt(gFT, f[10], c.r) + 1;
     int zr = pvInt(gFT, f[10], c.r) + 1;
@@ -528,6 +536,85 @@ __device__ bool vegPatch(FCtx& c, const int* f, int ox, int oy, int oz)
     return nsurf > 0;
 }
 
+
+// ---- SnowAndFreezeFeature (freeze_top_layer) ----
+// [t, biomeTable (baseTempBits, modifier, hasPrecip)*, tempNoiseRec, infoNoiseRec, nFrozenLayers, (freqLo, freqHi, ampBits, rec)*4, iceState,
+//  snowState, snowSurviveSet[3], waterSet, liquidWaterSet, snowBlockSet, snowyTable]
+// Biome.getHeightAdjustedTemperature(pos, seaLevel) with the TemperatureModifier of the biome (NONE / FROZEN)
+__device__ float vegBiomeTemp(const int* f, int biome, int x, int y, int z)
+{
+    const int* b = gFT + f[1] + biome * 3;
+    float base = fbits(b[0]);
+    float adj = base;
+    if (b[1] == 1) {
+        // TemperatureModifier.FROZEN
+        float lv = 0.0f;
+        for (int i = 0; i < f[4]; i++) {
+            const int* l = f + 5 + i * 4;
+            double fr = __hiloint2double(l[1], l[0]);
+            float amp = fbits(l[2]);
+            double sx = (double)x * 0.05;
+            double sz = (double)z * 0.05;
+            float s = simplexGet2(gFT + l[3], sx * fr, sz * fr);
+            float m = amp * s;
+            lv = lv + m;
+        }
+        double groundValueLargeVariation = (double)(lv * 7.0f);
+        double groundValueEdgeVariation = (double)simplexGet2(gFT + f[3], (double)x * 0.2, (double)z * 0.2);
+        double icePatches = groundValueLargeVariation + groundValueEdgeVariation;
+        if (icePatches < 0.3) {
+            double groundValueSmallVariation = (double)simplexGet2(gFT + f[3], (double)x * 0.09, (double)z * 0.09);
+            if (groundValueSmallVariation < 0.8) adj = 0.2f;
+        }
+    }
+    int snowLevel = gFC[FC_SEA] + 17;
+    if (y > snowLevel) {
+        float n = simplexGet2(gFT + f[2], (double)((float)x / 8.0f), (double)((float)z / 8.0f));
+        float v = n * 8.0f;
+        float d = v + (float)y;
+        d = d - (float)snowLevel;
+        d = d * 0.05f;
+        d = d / 40.0f;
+        return adj - d;
+    }
+    return adj;
+}
+
+__device__ bool vegSnowFreeze(FCtx& c, const int* f, int ox, int oy, int oz)
+{
+    const int minY = gFC[FC_MINY], topY = gFC[FC_MINY] + gFC[FC_H];
+    for (int dx = 0; dx < 16; dx++) {
+        for (int dz = 0; dz < 16; dz++) {
+            int x = ox + dx, z = oz + dz;
+            int y = getHeight(HM_MB, x, z);
+            int by = y - 1;
+            int biome = biomeAt(x, y, z);
+            // biome.shouldFreeze(level, belowPos, false): cold enough, below is a water LiquidBlock (block light assumed 0 during decoration)
+            float tBelow = vegBiomeTemp(f, biome, x, by, z);
+            if (!(tBelow >= 0.15f)) {
+                if (by >= minY && by < topY) {
+                    if (inSet(f[27], getBlock(x, by, z))) setBlock(c, x, by, z, f[21]);
+                }
+            }
+            // biome.shouldSnow(level, topPos)
+            const int* bb = gFT + f[1] + biome * 3;
+            if (bb[2] != 0) {
+                float tTop = vegBiomeTemp(f, biome, x, y, z);
+                if (!(tTop >= 0.15f) && y >= minY && y < topY) {
+                    int st = getBlock(x, y, z);
+                    if (((gFlg[st] & F_AIR) || inSet(f[28], st)) && vegSurvive(f + 23, f[26], x, y, z)) {
+                        setBlock(c, x, y, z, f[22]);
+                        int belowState = getBlock(x, by, z);
+                        int sn = gFT[f[29] + belowState];
+                        if (sn >= 0) setBlock(c, x, by, z, sn);
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 __device__ bool placeFamVeg(FCtx& c, const int* f, int x, int y, int z)
 {
     switch (f[0]) {
@@ -561,6 +648,7 @@ __device__ bool placeFamVeg(FCtx& c, const int* f, int x, int y, int z)
     case FT_REPLACE_BLOBS: return vegReplaceBlobs(c, f, x, y, z);
     case FT_NEIGHBOR_SPREAD: return vegNeighborSpread(c, f, x, y, z);
     case FT_VEG_PATCH: return vegPatch(c, f, x, y, z);
+    case FT_SNOW: return vegSnowFreeze(c, f, x, y, z);
     }
     return false;
 }
