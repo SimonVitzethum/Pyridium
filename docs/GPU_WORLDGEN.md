@@ -1,5 +1,9 @@
 # Pyridium GPU-Worldgen („PG“): Entwurf
 
+> **Hinweis (2026-10-19):** Dieses Dokument beschreibt den ursprünglichen Entwurf für die LOD-Ferne. Für die exakte, Vanilla-gleiche
+> Generierung (Terrain, Carver, Features, Strukturen, > 99,5 % Blockübereinstimmung) gilt `docs/EXACT_GENERATION.md` und
+> `docs/EXACT_FEATURES.md`. Die Aussage „Bitgleichheit mit Vanilla ist kein Ziel“ unten trifft nur noch auf die LOD-Ferne zu.
+
 Ziel: schöne, vanilla-artige Welten, vollständig auf der GPU (CUDA), direkt auf jeder
 LOD-Stufe erzeugbar, Datapacks (Biome, Noise, Strukturen, Features) werden übernommen.
 Bitgleichheit mit Vanilla ist **kein** Ziel; Plausibilität, Look und Geschwindigkeit sind es.

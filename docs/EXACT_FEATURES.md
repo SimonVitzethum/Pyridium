@@ -71,5 +71,6 @@ beardifier effects add unrelated differences near villages/trial chambers - rest
 Worktrees: `ln -s <main>/.mcsrc .mcsrc`, `ln -s <main>/.mcassets .mcassets` (both git-ignored); pass the save explicitly or rely on the default (main checkout's `run/saves/Pyridium Test`).
 Vanilla source for porting: `.mcsrc/net/minecraft/...` (decompiled 26.3, read the real code; do not port from memory).
 
-## Open items (to-do list = the "Noch nicht portiert" log line printed when the engine starts)
-Run any GPU test once and read `build/cmp-run.*/logs/latest.log` (`pyridium/feature-compiler`).
+## Open items
+The to-do list is the "Noch nicht portiert" log line printed when the engine starts (`pyridium/feature-compiler` in `build/cmp-run.*/logs/latest.log`).
+Status, measurements, plan and tools: `docs/EXACT_GENERATION.md`.

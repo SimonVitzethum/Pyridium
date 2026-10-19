@@ -22,6 +22,10 @@ The punchline: doubling view distance adds *one* coarse LOD level (~4k cheap ent
 - **Shaderpacks:** runtime NVRTC packs (`display`/`sky`/`sun` stages, ABI 1) with hot-reload; the default look is itself a pack.
 - **Caching at full path tracing:** GI every Nth frame (`PYRIT_GI_EVERY`), static frame reuse (`PYRIT_STATIC_REUSE=1`, opt-in), pipelined LOD stats. No ray is ever dropped — only reuse.
 
+## Exact generation (Vanilla block match)
+
+The terrain path reproduces Vanilla 26.3 chunks on the GPU: 99.4-99.5 % of the non-air blocks of a 17x17-chunk region match (Vanilla against Vanilla: 99.89 %), including carvers, 241 of 260 placed features (data-driven, from the registries/datapacks) and structures. Speed is still far below the 10k chunks/s target. Details, measurements, tools and plan: [`docs/EXACT_GENERATION.md`](docs/EXACT_GENERATION.md), [`docs/EXACT_FEATURES.md`](docs/EXACT_FEATURES.md).
+
 ## Status and verified limits
 
 Production target is 165 FPS at 1024 chunks view distance — **not proven**. Measured (RTX 5070 Laptop, 1920×1080 native, 1024-chunk radius, Duty 1):
