@@ -105,7 +105,12 @@ public final class FeatureCompiler {
             int[] words = new int[2 + nf + biomes.size() * mw];
             words[0] = nf;
             words[1] = mw;
-            for (int i = 0; i < nf; i++) words[2 + i] = placed(sd.features().get(i));
+            for (int i = 0; i < nf; i++) {
+                PlacedFeature top = sd.features().get(i);
+                // test isolation filter applies to top-level features only (nested ones go through FeaturePlacer.place in Vanilla)
+                boolean filtered = ONLY_SET != null && !ONLY_SET.contains(top.feature().value().getClass().getSimpleName());
+                words[2 + i] = filtered ? pt.appendWords(new int[]{-1, 0}) : placed(top);
+            }
             for (int b = 0; b < biomes.size(); b++) {
                 List<HolderSet<PlacedFeature>> perStep = gen.getBiomeGenerationSettings(biomes.get(b)).features();
                 if (s >= perStep.size()) continue;
@@ -179,8 +184,7 @@ public final class FeatureCompiler {
         placedTotal++;
         int off;
         try {
-            if (ONLY_SET != null && !ONLY_SET.contains(pf.feature().value().getClass().getSimpleName()))
-                throw new ProviderTable.Unsupported("filtered");
+
             int[] feat = encodeFeature(pf.feature().value());
             int featOff = pt.appendWords(feat);
             int[] words = new int[2 + pf.placement().size()];
