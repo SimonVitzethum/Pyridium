@@ -41,7 +41,7 @@ import simon.pyridium.worldgen.exact.ExactPlan;
 public final class MiscEncoder {
     static final int FT_DISK = 0x300, FT_SPRING = 0x301, FT_LAKE = 0x302, FT_BLOCKBLOB = 0x303, FT_SPIKE = 0x304, FT_ICEBERG = 0x305, FT_BLUEICE = 0x306,
             FT_MAGMA = 0x307, FT_GEODE = 0x308, FT_SPELEOTHEM = 0x309, FT_SPELEOCLUSTER = 0x30a, FT_LARGEDRIP = 0x30b, FT_MONSTERROOM = 0x30e, FT_CORALTREE = 0x30f, FT_CORALCLAW = 0x310, FT_HUGEBROWN = 0x311, FT_HUGERED = 0x312,
-            FT_SCATTERED_ORE = 0x315, FT_REPLACE_BLOBS = 0x316, FT_DELTA = 0x317, FT_STEPPED_COLUMN = 0x318, FT_FILL_LAYER = 0x319, FT_END_ISLAND = 0x31a, FT_VOID_PLATFORM = 0x31b, FT_END_PLATFORM = 0x31c, FT_CHORUS = 0x314, FT_END_SPIKE = 0x31d;
+            FT_SCATTERED_ORE = 0x315, FT_REPLACE_BLOBS = 0x316, FT_DELTA = 0x317, FT_STEPPED_COLUMN = 0x318, FT_FILL_LAYER = 0x319, FT_END_ISLAND = 0x31a, FT_VOID_PLATFORM = 0x31b, FT_END_PLATFORM = 0x31c, FT_CHORUS = 0x314, FT_END_SPIKE = 0x31d, FT_FUNGUS = 0x313;
 
     private final FeatureCompiler c;
     private final MiscTemplates tpl;
@@ -84,6 +84,7 @@ public final class MiscEncoder {
         if (f instanceof net.minecraft.world.level.levelgen.feature.DeltaFeature d) return delta(d);
         if (f instanceof net.minecraft.world.level.levelgen.feature.SteppedColumnClusterFeature s) return steppedColumn(s);
         if (f instanceof net.minecraft.world.level.levelgen.feature.ChorusPlantFeature) return chorus();
+        if (f instanceof net.minecraft.world.level.levelgen.feature.HugeFungusFeature hf) return hugeFungus(hf);
         if (f instanceof net.minecraft.world.level.levelgen.feature.EndSpikeFeature es) return endSpike(es);
         if (f instanceof net.minecraft.world.level.levelgen.feature.EndIslandFeature)
             return new int[]{FT_END_ISLAND, id(Blocks.END_STONE.defaultBlockState())};
@@ -234,6 +235,33 @@ public final class MiscEncoder {
             w[25 + i * 5] = s.getHeight();
             w[26 + i * 5] = s.isGuarded() ? 1 : 0;
         }
+        return w;
+    }
+
+    private int[] hugeFungus(net.minecraft.world.level.levelgen.feature.HugeFungusFeature f) {
+        if (f.planted()) throw new ProviderTable.Unsupported("huge fungus planted (bonemeal variant, destroyBlock side effects)");
+        int genDepth;
+        try {
+            var ctx = (net.minecraft.world.level.levelgen.WorldGenerationContext) ExactPlan.fieldIn(c.pt, "ctx");
+            genDepth = ctx.getGenDepth();
+        } catch (ReflectiveOperationException e) {
+            throw new ProviderTable.Unsupported("huge fungus gen depth: " + e);
+        }
+        int[] w = new int[15];
+        w[0] = FT_FUNGUS;
+        Block base = f.validBaseState().getBlock();
+        w[1] = blockSet(base);
+        w[2] = id(f.stemState());
+        w[3] = id(f.hatState());
+        w[4] = id(f.decorState());
+        w[5] = c.blockPredicate(f.replaceableBlocks());
+        w[6] = c.setOf(BlockState::canBeReplaced);
+        w[7] = blockSet(f.hatState().getBlock());
+        w[8] = f.hatState().is(Blocks.NETHER_WART_BLOCK) ? 1 : 0;
+        w[9] = genDepth;
+        w[10] = id(Blocks.AIR.defaultBlockState());
+        w[11] = id(Blocks.WEEPING_VINES_PLANT.defaultBlockState());
+        for (int a = 0; a < 3; a++) w[12 + a] = id(Blocks.WEEPING_VINES.defaultBlockState().setValue(net.minecraft.world.level.block.GrowingPlantHeadBlock.AGE, 23 + a));
         return w;
     }
 

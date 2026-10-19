@@ -409,3 +409,98 @@ __device__ bool placeEndSpike(FCtx& c, const int* f, int ox, int oy, int oz)
     }
     return true;
 }
+
+// ---------------------------------------------------------------- HugeFungusFeature (planted = false only)
+// [type, validBaseSet, stemState, hatState, decorState, replaceablePred, canBeReplacedSet, hatBlockSet, placeVines, genDepth, airState, vinePlantState, vineHead[3] (age 23..25)]
+#define FT_FUNGUS 0x313
+__device__ void fgVines(FCtx& c, const int* f, int hx, int hy, int hz)
+{
+    int px = hx, py = hy - 1, pz = hz;
+    if (mAir(getBlock(px, py, pz))) {
+        int goal = rNextInt(c.r, 5) + 1;
+        if (rNextInt(c.r, 7) == 0) goal *= 2;
+        for (int h = 0; h <= goal; h++) {
+            if (mAir(getBlock(px, py, pz))) {
+                if (h == goal || !mAir(getBlock(px, py - 1, pz))) {
+                    int age = rNextInt(c.r, 3);
+                    setBlock(c, px, py, pz, f[12 + age]);
+                    break;
+                }
+                setBlock(c, px, py, pz, f[11]);
+            }
+            py--;
+        }
+    }
+}
+__device__ void fgHatBlock(FCtx& c, const int* f, int x, int y, int z, float decorP, float hatP, float vinesP)
+{
+    float a = rNextFloat(c.r);
+    if (a < decorP) { setBlock(c, x, y, z, f[4]); return; }
+    float b = rNextFloat(c.r);
+    if (b < hatP) {
+        setBlock(c, x, y, z, f[3]);
+        float v = rNextFloat(c.r);
+        if (v < vinesP) fgVines(c, f, x, y, z);
+    }
+}
+__device__ bool placeHugeFungus(FCtx& c, const int* f, int ox, int oy, int oz)
+{
+    if (!inSet(f[1], getBlock(ox, oy - 1, oz))) return false;
+    int total = rNextInt(c.r, 10) + 4;
+    if (rNextInt(c.r, 12) == 0) total *= 2;
+    if (oy + total + 1 >= f[9]) return false;
+    float hf = rNextFloat(c.r);
+    bool isHuge = hf < 0.06f;
+    setBlock(c, ox, oy, oz, f[10]);
+    // placeStem
+    int sr = isHuge ? 1 : 0;
+    for (int dx = -sr; dx <= sr; dx++)
+        for (int dz = -sr; dz <= sr; dz++) {
+            bool corner = isHuge && (dx < 0 ? -dx : dx) == sr && (dz < 0 ? -dz : dz) == sr;
+            for (int dy = 0; dy < total; dy++) {
+                int x = ox + dx, y = oy + dy, z = oz + dz;
+                if (inSet(f[6], getBlock(x, y, z)) || evalBlockPredicate(c, f[5], x, y, z)) {
+                    if (corner) {
+                        float cf = rNextFloat(c.r);
+                        if (cf < 0.1f) setBlock(c, x, y, z, f[2]);
+                    } else setBlock(c, x, y, z, f[2]);
+                }
+            }
+        }
+    // placeHat
+    bool vines = f[8] != 0;
+    int hatHeight = rNextInt(c.r, 1 + total / 3) + 5;
+    if (hatHeight > total) hatHeight = total;
+    int hatStartY = total - hatHeight;
+    for (int dy = hatStartY; dy <= total; dy++) {
+        int rr = rNextInt(c.r, 3);
+        int radius = dy < total - rr ? 2 : 1;
+        if (hatHeight > 8 && dy < hatStartY + 4) radius = 3;
+        if (isHuge) radius++;
+        for (int dx = -radius; dx <= radius; dx++)
+            for (int dz = -radius; dz <= radius; dz++) {
+                bool ex = dx == -radius || dx == radius, ez = dz == -radius || dz == radius;
+                bool inside = !ex && !ez && dy != total;
+                bool corner = ex && ez;
+                bool bottom = dy < hatStartY + 3;
+                int x = ox + dx, y = oy + dy, z = oz + dz;
+                if (inSet(f[6], getBlock(x, y, z))) {
+                    if (bottom) {
+                        if (!inside) {
+                            if (inSet(f[7], getBlock(x, y - 1, z))) setBlock(c, x, y, z, f[3]);
+                            else {
+                                float d = rNextFloat(c.r);
+                                if ((double)d < 0.15) {
+                                    setBlock(c, x, y, z, f[3]);
+                                    if (vines && rNextInt(c.r, 11) == 0) fgVines(c, f, x, y, z);
+                                }
+                            }
+                        }
+                    } else if (inside) fgHatBlock(c, f, x, y, z, 0.1f, 0.2f, vines ? 0.1f : 0.0f);
+                    else if (corner) fgHatBlock(c, f, x, y, z, 0.01f, 0.7f, vines ? 0.083f : 0.0f);
+                    else fgHatBlock(c, f, x, y, z, 5.0E-4f, 0.98f, vines ? 0.07f : 0.0f);
+                }
+            }
+    }
+    return true;
+}
