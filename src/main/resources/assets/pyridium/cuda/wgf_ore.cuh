@@ -85,7 +85,8 @@ __device__ bool placeOre(FCtx& c, const int* f, int ox, int oy, int oz)
     if (nw > 320) nw = 320;
     for (int i = lane; i < nw; i += 32) tested[i] = 0;
     __syncwarp();
-    double data[64 * 4];
+    ArenaScope as(c);
+    double* data = (double*)aAlloc(c, 64 * 4 * 2);
     for (int i = 0; i < size; i++) {
         float step = (float)i / (float)size;
         double xx = x0 + (double)step * (x1 - x0);

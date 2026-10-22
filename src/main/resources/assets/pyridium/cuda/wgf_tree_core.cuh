@@ -70,8 +70,9 @@ struct Tree {
     int nT, nR, nA, nF;
     int bx0, by0, bz0, bx1, by1, bz1;   // bounding box of all sets (+ decorations); empty while bx0 > bx1
     int extraValid;    // additional TrunkPlacer.validTreePos state set or -1
-    unsigned int mem[TR_NT + TR_NR + TR_NA * 2 + TR_NS + TR_NF];
+    unsigned int* mem;      // TR_WORDS in the chunk arena
 };
+#define TR_WORDS (TR_NT + TR_NR + TR_NA * 2 + TR_NS + TR_NF)
 #define TR_T(t) ((t).mem)
 #define TR_R(t) ((t).mem + TR_NT)
 #define TR_A(t) ((t).mem + TR_NT + TR_NR)

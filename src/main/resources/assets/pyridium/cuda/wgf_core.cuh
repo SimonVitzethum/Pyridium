@@ -73,6 +73,26 @@ struct FCtx {
     WRand r;
     int cx0, cz0;          // generating chunk
     int topStep, topIdx;   // placed feature being placed (BiomeFilter)
+    unsigned int* ar;      // per-chunk arena (binding 12) for the big work arrays of features, LIFO with the recursion
+    int arTop;
+    bool par;              // inside a lane-parallel count loop: lanes diverge, no further warp-cooperative code
+};
+// arena instead of large local arrays: keeps the CUDA stack small (nested datapack features recurse deeply) and, in lockstep, one copy per
+// chunk instead of one per lane. ArenaScope restores the top when the feature returns.
+#define ARENA_WORDS 16384
+#define gArena ((unsigned int*)vf_b[12])
+__device__ __forceinline__ unsigned int* aAlloc(FCtx& c, int words)
+{
+    unsigned int* p = c.ar + c.arTop;
+    c.arTop += (words + 3) & ~3;
+    if (c.arTop > ARENA_WORDS) { if ((threadIdx.x & 31) == 0) printf("pyridium arena overflow (%d words)\n", c.arTop); __trap(); }
+    return p;
+}
+struct ArenaScope {
+    FCtx& c;
+    int top;
+    __device__ ArenaScope(FCtx& cc) : c(cc), top(cc.arTop) {}
+    __device__ ~ArenaScope() { c.arTop = top; }
 };
 
 // Mth.sin / Mth.cos (double argument, table lookup)
@@ -274,6 +294,48 @@ __device__ __forceinline__ bool placeNested(FCtx& c, int pfOff, int x, int y, in
     return placeRec(c, pf, 0, x, y, z);
 }
 
+// ---- Xoroshiro jump-ahead (gen/XoroJump.java): T^(2^b) as 32 nibble tables of 16 {lo, hi} entries, binding 13 ----
+#define gJump ((const julong*)vf_b[13])
+__device__ void xoJump(WRand& r, unsigned int steps)
+{
+    for (int b = 0; steps; b++, steps >>= 1) {
+        if (!(steps & 1u)) continue;
+        julong nlo = 0, nhi = 0;
+        const julong* tb = gJump + (size_t)b * 32 * 16 * 2;
+        #pragma unroll 8
+        for (int q = 0; q < 32; q++) {
+            int v = (int)((q < 16 ? r.lo >> (q * 4) : r.hi >> ((q - 16) * 4)) & 15ULL);
+            const julong* e = tb + (q * 16 + v) * 2;
+            nlo ^= __ldg(e);
+            nhi ^= __ldg(e + 1);
+        }
+        r.lo = nlo; r.hi = nhi;
+    }
+}
+
+// count loop whose attempts all consume `steps` random steps (DrawAnalysis): attempt a starts at stream offset a * steps, so the lanes run
+// attempts a = lane, lane + 32, ... concurrently (each with its own copy of the random); afterwards the warp's random is advanced by n * steps.
+// Attempts of one batch that read/write overlapping blocks race (accepted: chunk-crossing feature parallelism).
+__device__ bool placeCountParallel(FCtx& c, const int* pf, int k, int n, int steps, int x, int y, int z)
+{
+    const int lane = laneId();
+    WRand mine = c.r;
+    if (steps) xoJump(mine, (unsigned int)(lane * steps));
+    bool anyl = false;
+    for (int b = 0; b < n; b += 32) {
+        if (b + lane < n) {
+            FCtx cl = c;
+            cl.r = mine;
+            cl.par = true;
+            anyl |= placeRec(cl, pf, k + 1, x, y, z);
+        }
+        if (steps && b + 32 < n) xoJump(mine, (unsigned int)(32 * steps));
+    }
+    __syncwarp();
+    if (steps) xoJump(c.r, (unsigned int)(n * steps));
+    return __any_sync(WFULL, anyl);
+}
+
 __device__ bool placeRec(FCtx& c, const int* pf, int k, int x, int y, int z)
 {
     if (k == pf[0]) return placeConfigured(c, pf[1], x, y, z);
@@ -287,6 +349,7 @@ __device__ bool placeRec(FCtx& c, const int* pf, int k, int x, int y, int z)
     }
     case MOD_COUNT: {
         int n = pvInt(gFT, m[1], c.r);
+        if (m[2] >= 0 && n > 1 && !c.par) { any = placeCountParallel(c, pf, k, n, m[2], x, y, z); break; }
         for (int i = 0; i < n; i++) any |= placeRec(c, pf, k + 1, x, y, z);
         break;
     }

@@ -167,7 +167,8 @@ __device__ bool placeGeodeSerial(FCtx& c, const int* f, int ox, int oy, int oz)
         nCrack = 3;
     }
     FGUARD(((f[33] - f[32] + 1) * (f[33] - f[32] + 1) * (f[33] - f[32] + 1) + 31) / 32 <= MG_BOX_WORDS, "geode box > MG_BOX_WORDS");
-    unsigned int potential[MG_BOX_WORDS];
+    ArenaScope as(c);
+    unsigned int* potential = aAlloc(c, MG_BOX_WORDS);
     for (int i = 0; i < MG_BOX_WORDS; i++) potential[i] = 0;
     const int mn = f[32], mx = f[33];
     const int span = mx - mn + 1;

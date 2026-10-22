@@ -105,7 +105,9 @@ __device__ void trUpdateLeaves(Tree& t)
 
 __device__ __noinline__ bool placeTreeFeature(FCtx& c, const int* f, int ox, int oy, int oz)
 {
+    ArenaScope as(c);
     Tree t;
+    t.mem = aAlloc(c, TR_WORDS);
     t.c = &c; t.f = f;
     t.g = gFT + f[TF_G];
     t.tp = gFT + f[TF_TRUNKPL];

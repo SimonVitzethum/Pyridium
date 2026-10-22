@@ -72,7 +72,8 @@ __device__ bool tplPlace(FCtx& c, const int* g, int tplOff, int procOff, int px,
     const int n = p[0];
     if (n == 0 || t[0] < 1 || t[1] < 1 || t[2] < 1) return false;
     FGUARD(n <= TPL_MAXB, "template blocks > TPL_MAXB");
-    int pst[TPL_MAXB];
+    ArenaScope as(c);
+    int* pst = (int*)aAlloc(c, TPL_MAXB);
     const int* proc = gFT + procOff;
     const int nOps = proc[0];
     // processBlockInfos
@@ -110,7 +111,8 @@ __device__ bool tplPlace(FCtx& c, const int* g, int tplOff, int procOff, int px,
         if (!removed) pst[i] = rs;
     }
     // placement
-    unsigned int locked[(TPL_MAXB + 31) / 32], fill[(TPL_MAXB + 31) / 32];
+    unsigned int* locked = aAlloc(c, (TPL_MAXB + 31) / 32);
+    unsigned int* fill = aAlloc(c, (TPL_MAXB + 31) / 32);
     for (int i = 0; i < (TPL_MAXB + 31) / 32; i++) { locked[i] = 0; fill[i] = 0; }
     bool anyFill = false;
     for (int i = 0; i < n; i++) {

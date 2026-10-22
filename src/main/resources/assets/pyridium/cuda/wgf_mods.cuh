@@ -63,7 +63,8 @@ __device__ int findOnGroundY(int x, int yStart, int z, int layerToPlaceOn, int e
 __device__ __noinline__ bool modEveryLayer(FCtx& c, const int* pf, int k, const int* m, int x, int y, int z)
 {
     // collect every output first (Vanilla's modifier computes them all before any is placed); packed: dx(4) dz(4) y-minY(24)
-    unsigned int out[EVERY_LAYER_CAP];
+    ArenaScope as(c);
+    unsigned int* out = aAlloc(c, EVERY_LAYER_CAP);
     int nOut = 0;
     int layer = 0;
     bool foundAny;

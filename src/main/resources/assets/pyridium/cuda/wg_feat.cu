@@ -45,6 +45,9 @@ extern "C" __global__ void __launch_bounds__(64) wg_feat(ExactPush p)
     FCtx c;
     wInit(c.r);
     c.cx0 = cx; c.cz0 = cz;
+    c.ar = gArena + (size_t)i * ARENA_WORDS;
+    c.arTop = 0;
+    c.par = false;
     jlong seed = (jlong)((julong)(uint)gFC[FC_SEEDLO] | ((julong)(uint)gFC[FC_SEEDHI] << 32));
     jlong deco = wDecorationSeed(c.r, seed, cx * 16, cz * 16);
     // biomes present in the 3x3 chunks

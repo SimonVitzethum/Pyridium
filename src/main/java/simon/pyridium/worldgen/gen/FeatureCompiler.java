@@ -76,7 +76,7 @@ public final class FeatureCompiler {
     private final Map<PlacedFeature, Integer> pfOff = new IdentityHashMap<>();
     private final Map<String, Integer> setIds = new HashMap<>();
     private final List<int[]> sets = new ArrayList<>();
-    public int placedTotal, placedSupported;
+    public int placedTotal, placedSupported, parallelCounts;
     /** Registered name per step and feature index (profiling). */
     public final String[][] names;
 
@@ -130,7 +130,8 @@ public final class FeatureCompiler {
             stepOffs[s] = pt.appendWords(words);
         }
         this.dirOff = pt.appendWords(stepOffs);
-        LOG.info("Feature-Tabelle: {} Schritte, {} PlacedFeatures, davon exakt portiert {}", nSteps, placedTotal, placedSupported);
+        LOG.info("Feature-Tabelle: {} Schritte, {} PlacedFeatures, davon exakt portiert {}; {} count-Schleifen lane-parallel (statische Zufallsfolge)",
+                nSteps, placedTotal, placedSupported, parallelCounts);
         if (!unsupportedCount.isEmpty()) LOG.info("Noch nicht portiert (Typ -> Anzahl PlacedFeatures): {}", unsupportedCount);
     }
 
@@ -198,7 +199,16 @@ public final class FeatureCompiler {
             int[] words = new int[2 + pf.placement().size()];
             words[0] = pf.placement().size();
             words[1] = featOff;
-            for (int i = 0; i < pf.placement().size(); i++) words[2 + i] = pt.appendWords(encodeModifier(pf.placement().get(i)));
+            Object featObj = pf.feature().value();
+            for (int i = 0; i < pf.placement().size(); i++) {
+                PlacementModifier m = pf.placement().get(i);
+                if (m instanceof CountPlacement cp) {
+                    // optimiser pass: static random steps per attempt of the chain tail -> lane-parallel count loop (DrawAnalysis)
+                    int steps = DrawAnalysis.tailSteps(pf.placement(), i + 1, featObj);
+                    if (steps >= 0) parallelCounts++;
+                    words[2 + i] = pt.appendWords(new int[]{MOD_COUNT, pt.intProvider(cp.count()), steps});
+                } else words[2 + i] = pt.appendWords(encodeModifier(m));
+            }
             off = pt.appendWords(words);
             placedSupported++;
         } catch (ProviderTable.Unsupported e) {
@@ -211,7 +221,7 @@ public final class FeatureCompiler {
 
     public int[] encodeModifier(PlacementModifier m) {
         if (m instanceof BiomeFilter) return new int[]{MOD_BIOME};
-        if (m instanceof CountPlacement c) return new int[]{MOD_COUNT, pt.intProvider(c.count())};
+        if (m instanceof CountPlacement c) return new int[]{MOD_COUNT, pt.intProvider(c.count()), -1};
         if (m instanceof InSquarePlacement) return new int[]{MOD_SQUARE};
         if (m instanceof HeightRangePlacement h) return new int[]{MOD_HEIGHTRANGE, pt.heightProvider(h.height())};
         if (m instanceof RarityFilter r) return new int[]{MOD_RARITY, r.chance()};

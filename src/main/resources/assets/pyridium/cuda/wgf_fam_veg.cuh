@@ -448,7 +448,8 @@ __device__ __noinline__ bool vegPatch(FCtx& c, const int* f, int ox, int oy, int
     const float extraBottom = fbits(f[7]);
     const int vr = f[8];
     const int sturdySetIdx = f[15 + (sdy < 0 ? 1 : 0)];     // isFaceSturdy(.., surface.getDirection().getOpposite())
-    unsigned sp[PATCH_CAP];
+    ArenaScope as(c);
+    unsigned* sp = aAlloc(c, PATCH_CAP);
     int ns = 0;
     for (int dx = -xr; dx <= xr; dx++) {
         bool isXEdge = dx == -xr || dx == xr;
@@ -483,8 +484,8 @@ __device__ __noinline__ bool vegPatch(FCtx& c, const int* f, int ox, int oy, int
             }
         }
     }
-    unsigned short order[PATCH_CAP];
-    unsigned ws[PATCH_CAP];
+    unsigned short* order = (unsigned short*)aAlloc(c, PATCH_CAP / 2);
+    unsigned* ws = aAlloc(c, PATCH_CAP);
     int nw = 0;
     const unsigned* surf = sp;
     int nsurf = ns;

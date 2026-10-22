@@ -17,7 +17,9 @@
 __device__ __noinline__ void trFallenDecorate(FCtx& c, const int* f, unsigned int* logsRel, int nLogs, int ox, int oy, int oz, int firstDeco, int nDeco)
 {
     if (nDeco <= 0) return;
+    ArenaScope as(c);
     Tree t;
+    t.mem = aAlloc(c, TR_WORDS);
     t.c = &c; t.f = f; t.g = gFT + f[1];
     t.tp = (const int*)0; t.fp = (const int*)0; t.rp = (const int*)0;
     t.ox = ox; t.oy = oy; t.oz = oz;

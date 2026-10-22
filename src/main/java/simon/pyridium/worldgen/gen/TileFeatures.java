@@ -74,7 +74,7 @@ public final class TileFeatures implements AutoCloseable {
         long[] none = {0, 0, 0};
         kPut = vk.kernel(spv, "wg_tile_put", 13, 256);
         kHm = vk.kernel(spv, "wg_tile_hm", 8, 256);
-        kFeat = vk.kernel(spv, "wg_feat", 12, 64);
+        kFeat = vk.kernel(spv, "wg_feat", 14, 64);
         kGet = vk.kernel(spv, "wg_tile_get", 13, 256);
         kZero = vk.kernel(spv, "wg_full_zero", 1, 256);
         kZero.bind(bBSet);
@@ -99,7 +99,12 @@ public final class TileFeatures implements AutoCloseable {
                 org.slf4j.LoggerFactory.getLogger("pyridium/full-gpu").error("wg_feat-Fehler: zuletzt begonnene Features (Chunks):{}", b);
             });
         }
-        kFeat.bind(bTS, bHM, bTB, bBSet, bFT, bFlags, bCfg, bWave, bSets, bSin, bProf, trace);
+        // per decorated chunk arena of the feature work arrays (wgf_core.cuh ARENA_WORDS)
+        long[] arena = vk.deviceBuffer((long) tileCap * 16384 * 4);
+        // Xoroshiro jump-ahead tables of the lane-parallel count loops (DrawAnalysis / XoroJump)
+        if (!XoroJump.check()) throw new IllegalStateException("XoroJump self test failed");
+        long[] jump = vk.upload(XoroJump.table());
+        kFeat.bind(bTS, bHM, bTB, bBSet, bFT, bFlags, bCfg, bWave, bSets, bSin, bProf, trace, arena, jump);
         kGet.bind(none, none, bTB, none, none, none, none, none, none, none, bBioOut, none, bMap);
     }
 
