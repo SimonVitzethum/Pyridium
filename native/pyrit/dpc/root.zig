@@ -4,7 +4,7 @@
 //! Stage 1 (this file): optimiser passes on the feature record table of the exact feature engine (wgf_*.cuh layout). The table is the IR:
 //!   placed feature  [nMods, featOff, modOff...]            (nMods < 0: not supported)
 //!   modifier        [type, args...]                         (MOD_* below, same ids as wgf_core.cuh / wgf_mods.cuh)
-//!   count modifier  [MOD_COUNT, intNode, steps, plen, psteps]   <- written by the passes
+//!   count modifier  [MOD_COUNT, intNode, steps, plen, psteps, prest]   <- written by the passes
 //!   providers       nodes of 8 ints at table + node * 8     (wgv_provider.cuh)
 //!
 //! Pass "random schedule": for every count loop, prove that each attempt of the chain tail consumes the same number of Xoroshiro steps
@@ -150,8 +150,11 @@ const Table = struct {
     }
 };
 
+// Two-path chains (prefix to the first filter with `psteps`, then a static lane-safe rest with `prest` > 0 steps): the device predicts the
+// pass mask of 32 attempts, derives each lane's stream offset by a prefix sum and iterates to the fixed point (exact).
+
 /// Pass "random schedule" over all placed feature records (offsets in `placed`). Writes words 2..4 of every count record.
-/// stats: [0] count loops, [1] lane-parallel, [2] speculative. Returns 0, or -1 on malformed input.
+/// stats: [0] count loops, [1] lane-parallel, [2] speculative, [3] of those with predicted two-path schedule. Returns 0, or -1 on malformed input.
 export fn pyr_dpc_schedule(table: [*]i32, len: usize, placed: [*]const i32, n_placed: usize, stats: *[4]i32) i32 {
     const t = Table{ .w = table[0..len] };
     stats.* = .{ 0, 0, 0, 0 };
@@ -162,12 +165,13 @@ export fn pyr_dpc_schedule(table: [*]i32, len: usize, placed: [*]const i32, n_pl
         while (i < n) : (i += 1) {
             const m = t.at(@as(i64, pf) + 2 + i) orelse return -1;
             if ((t.at(m) orelse return -1) != MOD_COUNT) continue;
-            if (m + 4 >= len) return -1;
+            if (m + 5 >= len) return -1;
             stats[0] += 1;
             const mi: usize = @intCast(m);
             t.w[mi + 2] = -1;
             t.w[mi + 3] = 0;
             t.w[mi + 4] = 0;
+            t.w[mi + 5] = 0;
             if (t.tailSteps(pf, i + 1, 0)) |s| {
                 t.w[mi + 2] = s;
                 stats[1] += 1;
@@ -175,6 +179,12 @@ export fn pyr_dpc_schedule(table: [*]i32, len: usize, placed: [*]const i32, n_pl
                 t.w[mi + 3] = p[0];
                 t.w[mi + 4] = p[1];
                 stats[2] += 1;
+                if (t.tailSteps(pf, i + 1 + p[0], 0)) |rest| {
+                    if (rest > 0) {
+                        t.w[mi + 5] = rest;
+                        stats[3] += 1;
+                    }
+                }
             }
         }
     }
@@ -190,7 +200,7 @@ test "simple block chain is static, ore chain speculative" {
     w[16] = SP_SIMPLE; w[17] = 7;
     w[18] = FT_SIMPLE_BLOCK; w[19] = 16;
     // modifiers: count at 24, offset at 30, pred filter at 34, square at 36
-    w[24] = MOD_COUNT; w[25] = 0;
+    w[24] = MOD_COUNT; w[25] = 0; // words 26..29 written by the pass
     w[30] = MOD_OFFSET; w[31] = 1; w[32] = 1; w[33] = 1;
     w[34] = MOD_PRED_FILTER;
     w[36] = MOD_SQUARE;

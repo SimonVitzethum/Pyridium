@@ -375,6 +375,54 @@ __device__ __noinline__ bool placeCountSpeculative(FCtx& c, const int* pf, int k
     return any;
 }
 
+// two-path count loop (dpc): prefix of `plen` modifiers to the first filter with `s0` steps, then a static lane-safe rest with `s1` steps.
+// The lanes predict the pass mask of the next 32 attempts, place their stream at offset lane * s0 + (predicted passes before) * s1,
+// evaluate the prefix and repeat with the evaluated mask until it is a fixed point (lane 0 is always right, so the correct prefix grows
+// every round). Then the passing lanes run their rest in parallel and the warp random advances by cnt * s0 + passes * s1. Exact.
+__device__ __noinline__ bool placeCountPredicted(FCtx& c, const int* pf, int k, int n, int plen, int s0, int s1, int x, int y, int z)
+{
+    const int lane = laneId();
+    const unsigned int below = (1u << lane) - 1u;
+    bool anyl = false;
+    unsigned int guess = 0;
+    for (int i = 0; i < n; ) {
+        const int cnt = n - i < 32 ? n - i : 32;
+        const unsigned int valid = cnt == 32 ? 0xffffffffu : (1u << cnt) - 1u;
+        guess &= valid;
+        WRand mine;
+        int px = x, py = y, pz = z;
+        bool pass = false;
+        for (int round = 0; round < 33; round++) {
+            mine = c.r;
+            unsigned int off = (unsigned int)(lane * s0 + __popc(guess & below) * s1);
+            if (off) xoJump(mine, off);
+            pass = false;
+            px = x; py = y; pz = z;
+            if (lane < cnt) {
+                FCtx cl = c;
+                cl.r = mine;
+                cl.par = true;
+                pass = true;
+                for (int j = 0; j < plen && pass; j++) pass = modStep(cl, gFT + pf[2 + k + 1 + j], px, py, pz);
+                mine = cl.r;
+            }
+            unsigned int actual = __ballot_sync(WFULL, pass) & valid;
+            if (actual == guess) break;
+            guess = actual;
+        }
+        if (pass) {
+            FCtx cl = c;
+            cl.r = mine;
+            cl.par = true;
+            anyl |= placeRec(cl, pf, k + 1 + plen, px, py, pz);
+        }
+        __syncwarp();
+        xoJump(c.r, (unsigned int)(cnt * s0 + __popc(guess) * s1));
+        i += cnt;
+    }
+    return __any_sync(WFULL, anyl);
+}
+
 __device__ bool placeRec(FCtx& c, const int* pf, int k, int x, int y, int z)
 {
     if (k == pf[0]) return placeConfigured(c, pf[1], x, y, z);
@@ -389,6 +437,7 @@ __device__ bool placeRec(FCtx& c, const int* pf, int k, int x, int y, int z)
     case MOD_COUNT: {
         int n = pvInt(gFT, m[1], c.r);
         if (m[2] >= 0 && n > 1 && !c.par) { any = placeCountParallel(c, pf, k, n, m[2], x, y, z); break; }
+        if (m[5] > 0 && m[3] > 0 && n > 1 && !c.par) { any = placeCountPredicted(c, pf, k, n, m[3], m[4], m[5], x, y, z); break; }
         if (m[3] > 0 && n > 1 && !c.par) { any = placeCountSpeculative(c, pf, k, n, m[3], m[4], x, y, z); break; }
         for (int i = 0; i < n; i++) any |= placeRec(c, pf, k + 1, x, y, z);
         break;

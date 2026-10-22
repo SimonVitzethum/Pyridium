@@ -139,7 +139,7 @@ public final class FeatureCompiler {
         int[] t = pt.toArray();
         int[] placed = pfOff.values().stream().mapToInt(Integer::intValue).toArray();
         int[] st = simon.pyridium.worldgen.dpc.Dpc.schedule(t, placed);
-        LOG.info("Datapack-Compiler (Zig): {} count-Schleifen, {} lane-parallel (statische Zufallsfolge), {} spekulativ", st[0], st[1], st[2]);
+        LOG.info("Datapack-Compiler (Zig): {} count-Schleifen, {} lane-parallel (statische Zufallsfolge), {} spekulativ (davon {} mit Vorhersage)", st[0], st[1], st[2], st[3]);
         return t;
     }
 
@@ -216,7 +216,7 @@ public final class FeatureCompiler {
 
     public int[] encodeModifier(PlacementModifier m) {
         if (m instanceof BiomeFilter) return new int[]{MOD_BIOME};
-        if (m instanceof CountPlacement c) return new int[]{MOD_COUNT, pt.intProvider(c.count()), -1, 0, 0};
+        if (m instanceof CountPlacement c) return new int[]{MOD_COUNT, pt.intProvider(c.count()), -1, 0, 0, 0};   // words 2..5: datapack compiler (dpc) schedule
         if (m instanceof InSquarePlacement) return new int[]{MOD_SQUARE};
         if (m instanceof HeightRangePlacement h) return new int[]{MOD_HEIGHTRANGE, pt.heightProvider(h.height())};
         if (m instanceof RarityFilter r) return new int[]{MOD_RARITY, r.chance()};

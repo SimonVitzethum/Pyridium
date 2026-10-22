@@ -140,6 +140,16 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
             int idx = i;
             biomes.biomes.get(i).unwrapKey().ifPresent(k -> biomeByKey.put(k, idx));
         }
+        if (Boolean.getBoolean("pyridium.planDump")) {
+            var log = org.slf4j.LoggerFactory.getLogger("pyridium/plan");
+            for (int[] g : plan.groups) {
+                StringBuilder b = new StringBuilder();
+                java.util.Map<String, Integer> ops = new java.util.TreeMap<>();
+                for (int k = 0; k < g[1]; k++) ops.merge(plan.tasks.get(g[0] + k).what.replaceAll("[0-9.,-]+", "#"), 1, Integer::sum);
+                ops.forEach((w, n) -> b.append(' ').append(n).append('x').append(w));
+                log.info("Gruppe {}x{} n={}:{}", g[0], g[1], plan.groupSize(g), b);
+            }
+        }
         cells = ExactAquifer.cells(minY, height);
         stateWords = ExactAquifer.stateWords(minY, height);
         int[] tasks = plan.encodeTasks(); // setzt Stapel-Offsets (vor Materialien)
