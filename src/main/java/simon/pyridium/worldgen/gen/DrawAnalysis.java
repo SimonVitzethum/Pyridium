@@ -22,7 +22,9 @@ import net.minecraft.world.level.levelgen.placement.HeightRangePlacement;
 import net.minecraft.world.level.levelgen.placement.HeightmapPlacement;
 import net.minecraft.world.level.levelgen.placement.InSquarePlacement;
 import net.minecraft.world.level.levelgen.placement.PlacementModifier;
-import net.minecraft.world.level.levelgen.placement.RandomOffsetPlacement;
+import net.minecraft.world.level.levelgen.placement.RandomChancePlacement;
+import net.minecraft.world.level.levelgen.placement.RarityFilter;
+import net.minecraft.world.level.levelgen.placement.OffsetPlacement;
 import net.minecraft.world.level.levelgen.placement.SurfaceRelativeThresholdFilter;
 import net.minecraft.world.level.levelgen.placement.SurfaceWaterDepthFilter;
 import simon.pyridium.worldgen.exact.ExactPlan;
@@ -50,13 +52,13 @@ public final class DrawAnalysis {
             int s;
             boolean filter = false;
             if (m instanceof InSquarePlacement) s = 2;
-            else if (m instanceof RandomOffsetPlacement o) s = sum(intSteps(o.x()), intSteps(o.y()), intSteps(o.z()));
+            else if (m instanceof OffsetPlacement o) s = sum(intSteps(o.x()), intSteps(o.y()), intSteps(o.z()));
             else if (m instanceof HeightRangePlacement h) s = heightSteps(h.height());
             else if (m instanceof CountPlacement c) {
                 int inner = tailSteps(mods, i + 1, feature);
                 if (!(c.count() instanceof ConstantInt k) || inner < 0) return -1;
-                if (filtered && k.getValue() * inner > 0) return -1;
-                return steps + k.getValue() * inner;
+                if (filtered && k.minInclusive() * inner > 0) return -1;
+                return steps + k.minInclusive() * inner;
             } else if (m instanceof BiomeFilter || m instanceof BlockPredicateFilter || m instanceof HeightmapPlacement || m instanceof EnvironmentScanPlacement
                     || m instanceof SurfaceRelativeThresholdFilter || m instanceof SurfaceWaterDepthFilter) {
                 s = 0;
@@ -70,6 +72,35 @@ public final class DrawAnalysis {
         int f = featureSteps(feature);
         if (f < 0 || (filtered && f > 0)) return -1;
         return steps + f;
+    }
+
+    /**
+     * Speculation prefix of a count tail: the modifiers from `from` up to and including the first filter, all single-output with static
+     * random steps. An attempt that fails at that filter consumed exactly `steps` steps, so the lanes can test 32 attempts at once
+     * assuming every earlier one failed; the first passing attempt is then run normally (exact). Returns {modifier count, steps} or null.
+     */
+    public static int[] specPrefix(List<PlacementModifier> mods, int from) {
+        int steps = 0;
+        for (int i = from; i < mods.size(); i++) {
+            PlacementModifier m = mods.get(i);
+            int s;
+            boolean filter = false;
+            if (m instanceof InSquarePlacement) s = 2;
+            else if (m instanceof OffsetPlacement o) s = sum(intSteps(o.x()), intSteps(o.y()), intSteps(o.z()));
+            else if (m instanceof HeightRangePlacement h) s = heightSteps(h.height());
+            else if (m instanceof RarityFilter || m instanceof RandomChancePlacement) {
+                s = 1;
+                filter = true;
+            } else if (m instanceof BiomeFilter || m instanceof BlockPredicateFilter || m instanceof HeightmapPlacement || m instanceof EnvironmentScanPlacement
+                    || m instanceof SurfaceRelativeThresholdFilter || m instanceof SurfaceWaterDepthFilter) {
+                s = 0;
+                filter = true;
+            } else return null;
+            if (s < 0) return null;
+            steps += s;
+            if (filter) return new int[]{i - from + 1, steps};
+        }
+        return null;
     }
 
     private static int sum(int... v) {

@@ -232,3 +232,51 @@ __device__ bool placeModExtra(FCtx& c, const int* pf, int k, const int* m, int x
 {
     return applyModifier(c, pf, k, m, x, y, z, any);
 }
+
+// single-output modifiers of a speculation prefix (same draws and tests as applyModifier); false = no output
+__device__ bool modStep(FCtx& c, const int* m, int& x, int& y, int& z)
+{
+    switch (m[0]) {
+    case MOD_BIOME: return biomeHasFeature(biomeAt(x, y, z), c.topStep, c.topIdx);
+    case MOD_SQUARE: {
+        int dx = rNextInt(c.r, 16);
+        x += dx;
+        int dz = rNextInt(c.r, 16);
+        z += dz;
+        return true;
+    }
+    case MOD_HEIGHTRANGE: y = pvHeight(gFT, m[1], c.r); return true;
+    case MOD_RARITY: { float f = rNextFloat(c.r); return f < 1.0f / (float)m[1]; }
+    case MODX_OFFSET: {
+        int dx = pvInt(gFT, m[1], c.r);
+        int dy = pvInt(gFT, m[2], c.r);
+        int dz = pvInt(gFT, m[3], c.r);
+        x += dx; y += dy; z += dz;
+        return true;
+    }
+    case MOD_HEIGHTMAP: { int h = getHeight(m[1], x, z); if (h <= gFC[FC_MINY]) return false; y = h; return true; }
+    case MOD_PRED_FILTER: return evalBlockPredicate(c, m[1], x, y, z);
+    case MOD_RANDOM_CHANCE: { float f = rNextFloat(c.r); return f < __int_as_float(m[1]); }
+    case MOD_SURFACE_REL: {
+        jlong surfaceY = (jlong)getHeight(m[1], x, z);
+        return surfaceY + (jlong)m[2] <= (jlong)y && (jlong)y <= surfaceY + (jlong)m[3];
+    }
+    case MOD_SURFACE_WATER: return getHeight(HM_WS, x, z) - getHeight(HM_OF, x, z) <= m[1];
+    case MOD_ENV_SCAN: {
+        int dy = dirDy(m[1]);
+        int py = y;
+        if (!evalBlockPredicate(c, m[3], x, py, z)) return false;
+        bool found = false, done = false;
+        for (int i = 0; i < m[4]; i++) {
+            if (evalBlockPredicate(c, m[2], x, py, z)) { found = true; done = true; break; }
+            py += dy;
+            if (outsideBuildHeight(py)) { done = true; break; }
+            if (!evalBlockPredicate(c, m[3], x, py, z)) break;
+        }
+        if (!done && evalBlockPredicate(c, m[2], x, py, z)) found = true;
+        if (found) y = py;
+        return found;
+    }
+    }
+    return false;
+}

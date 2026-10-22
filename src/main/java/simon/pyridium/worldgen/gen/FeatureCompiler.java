@@ -76,7 +76,7 @@ public final class FeatureCompiler {
     private final Map<PlacedFeature, Integer> pfOff = new IdentityHashMap<>();
     private final Map<String, Integer> setIds = new HashMap<>();
     private final List<int[]> sets = new ArrayList<>();
-    public int placedTotal, placedSupported, parallelCounts;
+    public int placedTotal, placedSupported, parallelCounts, specCounts;
     /** Registered name per step and feature index (profiling). */
     public final String[][] names;
 
@@ -130,8 +130,8 @@ public final class FeatureCompiler {
             stepOffs[s] = pt.appendWords(words);
         }
         this.dirOff = pt.appendWords(stepOffs);
-        LOG.info("Feature-Tabelle: {} Schritte, {} PlacedFeatures, davon exakt portiert {}; {} count-Schleifen lane-parallel (statische Zufallsfolge)",
-                nSteps, placedTotal, placedSupported, parallelCounts);
+        LOG.info("Feature-Tabelle: {} Schritte, {} PlacedFeatures, davon exakt portiert {}; {} count-Schleifen lane-parallel (statische Zufallsfolge), {} spekulativ (Praefix bis zum ersten Filter)",
+                nSteps, placedTotal, placedSupported, parallelCounts, specCounts);
         if (!unsupportedCount.isEmpty()) LOG.info("Noch nicht portiert (Typ -> Anzahl PlacedFeatures): {}", unsupportedCount);
     }
 
@@ -205,8 +205,10 @@ public final class FeatureCompiler {
                 if (m instanceof CountPlacement cp) {
                     // optimiser pass: static random steps per attempt of the chain tail -> lane-parallel count loop (DrawAnalysis)
                     int steps = DrawAnalysis.tailSteps(pf.placement(), i + 1, featObj);
+                    int[] spec = steps < 0 ? DrawAnalysis.specPrefix(pf.placement(), i + 1) : null;
                     if (steps >= 0) parallelCounts++;
-                    words[2 + i] = pt.appendWords(new int[]{MOD_COUNT, pt.intProvider(cp.count()), steps});
+                    if (spec != null) specCounts++;
+                    words[2 + i] = pt.appendWords(new int[]{MOD_COUNT, pt.intProvider(cp.count()), steps, spec != null ? spec[0] : 0, spec != null ? spec[1] : 0});
                 } else words[2 + i] = pt.appendWords(encodeModifier(m));
             }
             off = pt.appendWords(words);
@@ -221,7 +223,7 @@ public final class FeatureCompiler {
 
     public int[] encodeModifier(PlacementModifier m) {
         if (m instanceof BiomeFilter) return new int[]{MOD_BIOME};
-        if (m instanceof CountPlacement c) return new int[]{MOD_COUNT, pt.intProvider(c.count()), -1};
+        if (m instanceof CountPlacement c) return new int[]{MOD_COUNT, pt.intProvider(c.count()), -1, 0, 0};
         if (m instanceof InSquarePlacement) return new int[]{MOD_SQUARE};
         if (m instanceof HeightRangePlacement h) return new int[]{MOD_HEIGHTRANGE, pt.heightProvider(h.height())};
         if (m instanceof RarityFilter r) return new int[]{MOD_RARITY, r.chance()};

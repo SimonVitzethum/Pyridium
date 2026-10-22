@@ -336,6 +336,45 @@ __device__ bool placeCountParallel(FCtx& c, const int* pf, int k, int n, int ste
     return __any_sync(WFULL, anyl);
 }
 
+// one single-output modifier of a speculation prefix (DrawAnalysis.specPrefix): moves the position, false = filtered out. Same draws and
+// tests as placeRec / applyModifier.
+__device__ bool modStep(FCtx& c, const int* m, int& x, int& y, int& z);
+
+// count loop with a speculation prefix (`plen` modifiers ending at the first filter, `psteps` random steps): the lanes test 32 attempts
+// assuming all earlier ones failed at that filter (jump-ahead to offset j * psteps); attempts before the first passing one are exactly
+// that; the first passing attempt then runs normally on the lockstep warp from its true state, and the speculation restarts after it.
+__device__ bool placeCountSpeculative(FCtx& c, const int* pf, int k, int n, int plen, int psteps, int x, int y, int z)
+{
+    const int lane = laneId();
+    bool any = false;
+    int i = 0;
+    while (i < n) {
+        WRand mine = c.r;
+        if (psteps) xoJump(mine, (unsigned int)(lane * psteps));
+        bool pass = false;
+        if (i + lane < n) {
+            FCtx cl = c;
+            cl.r = mine;
+            cl.par = true;
+            int px = x, py = y, pz = z;
+            pass = true;
+            for (int j = 0; j < plen && pass; j++) pass = modStep(cl, gFT + pf[2 + k + 1 + j], px, py, pz);
+        }
+        unsigned int m = __ballot_sync(WFULL, pass);
+        int avail = n - i < 32 ? n - i : 32;
+        if (!m) {
+            if (psteps) xoJump(c.r, (unsigned int)(avail * psteps));
+            i += avail;
+            continue;
+        }
+        int p = __ffs((int)m) - 1;
+        if (psteps && p) xoJump(c.r, (unsigned int)(p * psteps));
+        any |= placeRec(c, pf, k + 1, x, y, z);       // the passing attempt, exact, on the lockstep warp
+        i += p + 1;
+    }
+    return any;
+}
+
 __device__ bool placeRec(FCtx& c, const int* pf, int k, int x, int y, int z)
 {
     if (k == pf[0]) return placeConfigured(c, pf[1], x, y, z);
@@ -350,6 +389,7 @@ __device__ bool placeRec(FCtx& c, const int* pf, int k, int x, int y, int z)
     case MOD_COUNT: {
         int n = pvInt(gFT, m[1], c.r);
         if (m[2] >= 0 && n > 1 && !c.par) { any = placeCountParallel(c, pf, k, n, m[2], x, y, z); break; }
+        if (m[3] > 0 && n > 1 && !c.par) { any = placeCountSpeculative(c, pf, k, n, m[3], m[4], x, y, z); break; }
         for (int i = 0; i < n; i++) any |= placeRec(c, pf, k + 1, x, y, z);
         break;
     }
