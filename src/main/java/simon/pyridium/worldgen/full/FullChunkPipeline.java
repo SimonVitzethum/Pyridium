@@ -427,6 +427,7 @@ public final class FullChunkPipeline implements AutoCloseable {
         copies.add(new long[]{tile.biomeOutBuffer()[0], rbBio[set][0], (long) n * quarts * 4});
         if (light) copies.add(new long[]{bLight[0], rbLight[set][0], (long) n * height * 128});
         if (simon.pyridium.worldgen.gen.TileFeatures.PROFILE) copies.add(tile.profileCopy());
+        if (terrain instanceof ExactTerrainPipeline etp && etp.sfProfileCopy() != null) copies.add(etp.sfProfileCopy());
         featChunks += (long) (l.w - 2) * (l.d - 2);
         long w3 = System.nanoTime();
         ms += vk.run(list, copies);

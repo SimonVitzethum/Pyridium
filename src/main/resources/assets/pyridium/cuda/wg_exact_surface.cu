@@ -182,35 +182,66 @@ __device__ int biomeAtQuart(int qx, int qy, int qz)
     return gWin[gChunkIdx * 36 * qh + cy + (ix + iz * 6) * qh];
 }
 
-// BiomeManager.getBiome(x, y, z) (Zoom mit Seed-Hash)
+// BiomeManager.getBiome(x, y, z) (Zoom mit Seed-Hash). The fiddle offsets of the 8 corner quarts depend only on the corner, so they are
+// cached per thread (a thread walks one column downwards): when py drops by one the upper corners are the previous lower ones and only
+// 4 new corner hashes are computed (exact, same arithmetic as Vanilla).
+// Distances in exact integers: fiddle = (k/1024 - 0.5) * 0.9 = 9 (k - 512) / 10240 and the corner offset is a multiple of 1/4, so
+// distance * 10240^2 = sum (2560 q + 9 (k - 512))^2 (q = quarter steps -4..3) - no FP64; Vanilla's double result differs only where two
+// distances tie within its rounding error.
+int bzPx = 0, bzPy = 0x7fffffff, bzPz = 0;
+int bzF[8][3];       // 9 (k - 512) per corner and axis
+
+__device__ void biomeCorner(jlong seed, int i, int cx, int cy, int cz)
+{
+    jlong r = seed;
+    r = lcgNext(r, jlong(cx));
+    r = lcgNext(r, jlong(cy));
+    r = lcgNext(r, jlong(cz));
+    r = lcgNext(r, jlong(cx));
+    r = lcgNext(r, jlong(cy));
+    r = lcgNext(r, jlong(cz));
+    bzF[i][0] = 9 * (int((r >> 24) & 1023LL) - 512);
+    r = lcgNext(r, seed);
+    bzF[i][1] = 9 * (int((r >> 24) & 1023LL) - 512);
+    r = lcgNext(r, seed);
+    bzF[i][2] = 9 * (int((r >> 24) & 1023LL) - 512);
+}
 
 __device__ int biomeAt(int x, int y, int z)
 {
     jlong seed = jlong(seed64(gSf[SF_ZOOM], gSf[SF_ZOOM + 1]));
     int absX = x - 2, absY = y - 2, absZ = z - 2;
     int px = absX >> 2, py = absY >> 2, pz = absZ >> 2;
-    double fx = double(absX & 3) / 4.0, fy = double(absY & 3) / 4.0, fz = double(absZ & 3) / 4.0;
+    int fx = 2560 * (absX & 3), fy = 2560 * (absY & 3), fz = 2560 * (absZ & 3);
+    if (px != bzPx || pz != bzPz || py != bzPy)
+    {
+        bool shift = px == bzPx && pz == bzPz && py == bzPy - 1;
+        for (int i = 0; i < 8; i++)
+        {
+            bool xe = (i & 4) == 0, ye = (i & 2) == 0, ze = (i & 1) == 0;
+            if (!ye && shift)
+            {
+                // corner y = py + 1 = previous py: the previous lower corner (same x/z bits)
+                int j = i & ~2;
+                bzF[i][0] = bzF[j][0]; bzF[i][1] = bzF[j][1]; bzF[i][2] = bzF[j][2];
+            }
+        }
+        for (int i = 0; i < 8; i++)
+        {
+            bool xe = (i & 4) == 0, ye = (i & 2) == 0, ze = (i & 1) == 0;
+            if (!ye && shift) continue;
+            biomeCorner(seed, i, xe ? px : px + 1, ye ? py : py + 1, ze ? pz : pz + 1);
+        }
+        bzPx = px; bzPy = py; bzPz = pz;
+    }
     int minI = 0;
-    double minD = uintBitsToFloat(0x7f800000u);
+    unsigned int minD = 0xffffffffu;
     for (int i = 0; i < 8; i++)
     {
         bool xe = (i & 4) == 0, ye = (i & 2) == 0, ze = (i & 1) == 0;
-        int cx = xe ? px : px + 1, cy = ye ? py : py + 1, cz = ze ? pz : pz + 1;
-        double dx = xe ? fx : fx - 1.0, dy = ye ? fy : fy - 1.0, dz = ze ? fz : fz - 1.0;
-        jlong r = seed;
-        r = lcgNext(r, jlong(cx));
-        r = lcgNext(r, jlong(cy));
-        r = lcgNext(r, jlong(cz));
-        r = lcgNext(r, jlong(cx));
-        r = lcgNext(r, jlong(cy));
-        r = lcgNext(r, jlong(cz));
-        double fX = fiddle(r);
-        r = lcgNext(r, seed);
-        double fY = fiddle(r);
-        r = lcgNext(r, seed);
-        double fZ = fiddle(r);
-        double a = dz + fZ, b = dy + fY, c = dx + fX;
-        double d = a * a + b * b + c * c;
+        int dx = xe ? fx : fx - 10240, dy = ye ? fy : fy - 10240, dz = ze ? fz : fz - 10240;
+        int a = dz + bzF[i][2], b = dy + bzF[i][1], c = dx + bzF[i][0];
+        unsigned int d = (unsigned int)(a * a) + (unsigned int)(b * b) + (unsigned int)(c * c);
         if (minD > d) { minI = i; minD = d; }
     }
     int bx = (minI & 4) == 0 ? px : px + 1;
@@ -278,6 +309,8 @@ double cSecondary;
 
 
 int cY, cStoneAbove, cStoneBelow, cWaterHeight, cBiome;
+// -Dpyridium.sfProfile: binding 16 = {rule cycles, biome cycles, rule calls, column cycles} (pass 1)
+long long pfRules, pfBiome, pfCalls;
 
 
 __device__ int surfaceDepthAt(int x, int z)
@@ -303,7 +336,7 @@ __device__ double secondary()
 
 __device__ int biomeHere()
 {
-    if (cBiome < 0) cBiome = biomeAt(cX, cY, cZ);
+    if (cBiome < 0) { long long t0 = clock64(); cBiome = biomeAt(cX, cY, cZ); pfBiome += clock64() - t0; }
     return cBiome;
 }
 
@@ -590,7 +623,10 @@ __device__ void processColumn(int gradX, int gradZ, bool haveGrad)
             cBiome = -1;
             if (y >= MINY() && y <= gSf[SF_MAXY])
             {
+                long long t0 = clock64();
                 int st = runRules();
+                pfRules += clock64() - t0;
+                pfCalls++;
                 if (st >= 0)
                 {
                     setState(cLX, y, cLZ, uint(st));
@@ -664,8 +700,15 @@ __device__ void main_()
     int gx = TOP(hx1, cLZ) - TOP(hx0, cLZ);
     int gz = TOP(cLX, hz1) - TOP(cLX, hz0);
     #undef TOP
+    pfRules = 0; pfBiome = 0; pfCalls = 0;
+    long long tc = clock64();
     processColumn(gx, gz, true);
     gCol[cb + 3] = columnTop(cLX, cLZ);
+    if (vf_b[16]) {
+        unsigned long long* pf = (unsigned long long*)vf_b[16];
+        atomicAdd(pf, (unsigned long long)pfRules); atomicAdd(pf + 1, (unsigned long long)pfBiome);
+        atomicAdd(pf + 2, (unsigned long long)pfCalls); atomicAdd(pf + 3, (unsigned long long)(clock64() - tc));
+    }
 }
 #undef VF_SCOPE_MEMBER
 };

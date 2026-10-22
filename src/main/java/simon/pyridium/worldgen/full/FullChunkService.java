@@ -484,6 +484,7 @@ public final class FullChunkService {
         LOG.info("SelfBench GPU-only: {} Chunks in {} ms = {} Chunks/s (Stapel {}, sync+Download inkl.); ms/Chunk je Stufe (separat gemessen):{}", chunks,
                 String.format("%.1f", wall), String.format("%.0f", chunks / (wall / 1000)), n, sb);
         if (pipe.tile() != null) LOG.info("SelfBench {}", pipe.wallReport());
+        if (g.terrain instanceof ExactTerrainPipeline etp && ExactTerrainPipeline.SF_PROFILE) LOG.info("SelfBench {}", etp.sfProfileReport());
         if (pipe.tile() != null && simon.pyridium.worldgen.gen.TileFeatures.PROFILE) pipe.tile().logProfile(LOG, (int) pipe.featChunks);
         pipe.profile = PROFILE;
         java.util.Arrays.fill(pipe.stageMs, 0);

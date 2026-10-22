@@ -71,15 +71,17 @@ __device__ void carveEllipsoid(double x, double y, double z, double hr, double v
     if (ymax > maxYb) ymax = maxYb;
     // quick reject against the batch box
     if (x1 < gCfg[7] || x0 >= gCfg[9] || z1 < gCfg[8] || z0 >= gCfg[10]) return;
-    int lastCx = 0x7fffffff, lastCz = 0x7fffffff, lastIdx = -1;
-    for (int wx = x0; wx <= x1; wx++) {
+    // lockstep warp: the columns of the ellipsoid are split over the lanes (mask bits are ORed, order does not matter)
+    const int nzc = z1 - z0 + 1, ncol = (x1 - x0 + 1) * nzc;
+    for (int col = threadIdx.x & 31; col < ncol; col += 32) {
+        int wx = x0 + col / nzc, wz = z0 + col % nzc;
         double xd = ((double)wx + 0.5 - x) / hr;
-        for (int wz = z0; wz <= z1; wz++) {
+        {
             double zd = ((double)wz + 0.5 - z) / hr;
             if (xd * xd + zd * zd >= 1.0) continue;
             int cx = wx >> 4, cz = wz >> 4;
             if (cx < skip.sx - 8 || cx > skip.sx + 8 || cz < skip.sz - 8 || cz > skip.sz + 8) continue;
-            if (cx != lastCx || cz != lastCz) { lastCx = cx; lastCz = cz; lastIdx = chunkIndex(cx, cz); }
+            int lastIdx = chunkIndex(cx, cz);
             if (lastIdx < 0) continue;
             unsigned int* col = gMask + ((size_t)lastIdx * 256 + ((wx & 15) << 4) + (wz & 15)) * MASK_WORDS;
             int curWord = -1;
@@ -272,9 +274,10 @@ __device__ void canyonCarve(const int* rec, LRand& r, int sx, int sz, int minGen
     }
 }
 
+// one lockstep warp per (source chunk, carver slot): the tunnel simulation runs redundantly on all lanes, carveEllipsoid splits its columns
 extern "C" __global__ void __launch_bounds__(64) wg_carve_exact(ExactPush p)
 {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (i >= p.chunkCount) return;
     int mpb = gCfg[18];
     int src = i / mpb, k = i % mpb;

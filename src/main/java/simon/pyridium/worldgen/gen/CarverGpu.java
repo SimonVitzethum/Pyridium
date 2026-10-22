@@ -178,7 +178,7 @@ public final class CarverGpu {
         list.add(new GpuCompute.Dispatch(zero, new int[]{words, 0, 0, 0, 0, 0, 0, 0}, Math.min(4096, (words + 255) / 256), 1));
         list.addAll(pointBiome.prepareGrid(x0 - RANGE, z0 - RANGE, sw, sd, fill));
         int threads = nSrc * mpb;
-        list.add(new GpuCompute.Dispatch(sim, new int[]{0, threads, 0, 0, 0, 0, 0, 0}, (threads + 63) / 64, 1));
+        list.add(new GpuCompute.Dispatch(sim, new int[]{0, threads, 0, 0, 0, 0, 0, 0}, (threads + 1) / 2, 1));   // warp per (source, carver)
         return list;
     }
 

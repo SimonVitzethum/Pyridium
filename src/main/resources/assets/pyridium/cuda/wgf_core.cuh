@@ -193,23 +193,20 @@ __device__ __forceinline__ jlong lcgNext(jlong seed, jlong inc)
 {
     return jadd64(jmul64(seed, jadd64(jmul64(seed, 6364136223846793005LL), 1442695040888963407LL)), inc);
 }
-__device__ __forceinline__ double fiddle(jlong rval)
-{
-    double uniform = (double)((rval >> 24) & 1023LL) / 1024.0;
-    return (uniform - 0.5) * 0.9;
-}
-__device__ __forceinline__ double fiddledDistance(jlong seed, int xr, int yr, int zr, double dx, double dy, double dz)
+// fiddled distance in exact integers: fiddle = 9 (k - 512) / 10240, corner offsets are quarters -> distance * 10240^2 (no FP64)
+__device__ __forceinline__ int fiddleI(jlong rval) { return 9 * ((int)((rval >> 24) & 1023LL) - 512); }
+__device__ __forceinline__ unsigned int fiddledDistanceI(jlong seed, int xr, int yr, int zr, int dx, int dy, int dz)
 {
     jlong r = seed;
     r = lcgNext(r, xr); r = lcgNext(r, yr); r = lcgNext(r, zr);
     r = lcgNext(r, xr); r = lcgNext(r, yr); r = lcgNext(r, zr);
-    double fx = fiddle(r);
+    int fx = fiddleI(r);
     r = lcgNext(r, seed);
-    double fy = fiddle(r);
+    int fy = fiddleI(r);
     r = lcgNext(r, seed);
-    double fz = fiddle(r);
-    double a = dz + fz, b = dy + fy, c = dx + fx;
-    return a * a + b * b + c * c;
+    int fz = fiddleI(r);
+    int a = dz + fz, b = dy + fy, c = dx + fx;
+    return (unsigned int)(a * a) + (unsigned int)(b * b) + (unsigned int)(c * c);
 }
 // tile biome at a quart position (ChunkAccess.getNoiseBiome with y clamped)
 __device__ __forceinline__ int noiseBiome(int qx, int qy, int qz)
@@ -226,14 +223,14 @@ __device__ int biomeAt(int x, int y, int z)
     jlong seed = (jlong)((julong)(uint)gFC[FC_ZOOMLO] | ((julong)(uint)gFC[FC_ZOOMHI] << 32));
     int ax = x - 2, ay = y - 2, az = z - 2;
     int px = ax >> 2, py = ay >> 2, pz = az >> 2;
-    double fx = (double)(ax & 3) / 4.0, fy = (double)(ay & 3) / 4.0, fz = (double)(az & 3) / 4.0;
+    int fx = 2560 * (ax & 3), fy = 2560 * (ay & 3), fz = 2560 * (az & 3);
     int minI = 0;
-    double minD = 1.0 / 0.0;
+    unsigned int minD = 0xffffffffu;
     for (int i = 0; i < 8; i++) {
         bool xe = (i & 4) == 0, ye = (i & 2) == 0, ze = (i & 1) == 0;
         int cx = xe ? px : px + 1, cy = ye ? py : py + 1, cz = ze ? pz : pz + 1;
-        double dx = xe ? fx : fx - 1.0, dy = ye ? fy : fy - 1.0, dz = ze ? fz : fz - 1.0;
-        double nd = fiddledDistance(seed, cx, cy, cz, dx, dy, dz);
+        int dx = xe ? fx : fx - 10240, dy = ye ? fy : fy - 10240, dz = ze ? fz : fz - 10240;
+        unsigned int nd = fiddledDistanceI(seed, cx, cy, cz, dx, dy, dz);
         if (minD > nd) { minI = i; minD = nd; }
     }
     return noiseBiome((minI & 4) == 0 ? px : px + 1, (minI & 2) == 0 ? py : py + 1, (minI & 1) == 0 ? pz : pz + 1);

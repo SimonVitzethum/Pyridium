@@ -66,7 +66,8 @@ public final class FullStructures implements AutoCloseable {
                     t.sets.set(b + StructureTables.SET_ENV_INTS, 0);
                 }
             }
-            StructureGpu sg = new StructureGpu(gpu, t, ExactTerrainPipeline.JAR, "wg_struct_envfill", 1024, 1 << 14, 1 << 18, 128, 1 << 19, 10_000_000);
+            StructureGpu sg = new StructureGpu(gpu, t, ExactTerrainPipeline.JAR, "wg_struct_envfill", 1024, 1 << 14, 1 << 18,
+                    Integer.getInteger("pyridium.structSlots", 1024), 1 << 19, Integer.getInteger("pyridium.structEnvInts", 40_000_000));
             StructureEnv env = new StructureEnv(sg, ExactTerrainPipeline.JAR, rs, settings, eb, 24L << 20);
             sg.solveRingsAsync(env);
             sg.sync();
@@ -163,10 +164,14 @@ public final class FullStructures implements AutoCloseable {
         }
     }
 
+    private int overflows;
+
     private void generateRect(int cx0, int cz0, int cw, int cd) {
         sg.generateAsync(cx0, cz0, cw, cd, env);
         sg.sync();
         if (env.overflow) {
+            overflows++;
+            if (overflows % 8 == 1) LOG.info("Strukturen: Umgebungspuffer-Ueberlauf bei {}x{} Chunks (bisher {}), teile auf", cw, cd, overflows);
             if (cw <= 4 && cd <= 4) {
                 LOG.warn("GPU-Vollchunk: Umgebungspuffer der Strukturen zu klein bei {} {}", cx0, cz0);
                 return;

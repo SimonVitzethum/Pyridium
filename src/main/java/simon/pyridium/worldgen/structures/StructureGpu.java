@@ -254,13 +254,33 @@ public final class StructureGpu implements AutoCloseable {
         int[] indexPush = {0, 0, 0, 0, capNodes, hashCap - 1, capPieces, 0};
         List<long[]> up = new ArrayList<>(viewUpload());
         up.add(new long[]{bEnv[0], bEnvHdr[1], 16});        // Kachel-Puffer leeren: belegt 0, Kapazitaet, Ueberlauf 0
+        long t0 = System.nanoTime();
         gpu.runAsync(List.of(new GpuCompute.Dispatch(place, push, (maxCells + 63) / 64, tables.numSets())), up);
+        if (PROFILE) gpu.sync();
+        long t1 = System.nanoTime();
         if (env != null) env.fillTiles(this);
+        if (PROFILE) gpu.sync();
+        long t2 = System.nanoTime();
+        gpu.runAsync(List.of(new GpuCompute.Dispatch(gen, push, slots, 1)), List.of());
+        if (PROFILE) gpu.sync();
+        long t3 = System.nanoTime();
         gpu.runAsync(List.of(
-                new GpuCompute.Dispatch(gen, push, slots, 1),
                 new GpuCompute.Dispatch(index, indexPush, (capPieces + 63) / 64, 1),
                 new GpuCompute.Dispatch(indexCommit, indexPush, 1, 1)), List.of());
+        if (PROFILE) {
+            gpu.sync();
+            long t4 = System.nanoTime();
+            profMs[0] += (t1 - t0) / 1e6; profMs[1] += (t2 - t1) / 1e6; profMs[2] += (t3 - t2) / 1e6; profMs[3] += (t4 - t3) / 1e6;
+            if (++profRuns % 4 == 0) org.slf4j.LoggerFactory.getLogger("pyridium/structures").info(String.format(
+                    "Struktur-Profil (%d Laeufe, %dx%d Chunks): place %.1f, Umgebung %.1f, gen %.1f, index %.1f ms je Lauf", profRuns, cw, cd,
+                    profMs[0] / profRuns, profMs[1] / profRuns, profMs[2] / profRuns, profMs[3] / profRuns));
+        }
     }
+
+    /** -Dpyridium.structProfile=true: synchronises after every phase of {@link #generateAsync} and logs the phase times. */
+    private static final boolean PROFILE = Boolean.getBoolean("pyridium.structProfile");
+    private final double[] profMs = new double[4];
+    private int profRuns;
 
     /** Wie {@link #generateAsync}, wartet und misst (Test). */
     public void generateSync(int cx0, int cz0, int cw, int cd) {

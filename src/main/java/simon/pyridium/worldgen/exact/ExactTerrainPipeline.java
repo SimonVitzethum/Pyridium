@@ -54,6 +54,23 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
     private final List<GpuCompute.Kernel> groupPipes;
     private final simon.pyridium.worldgen.gen.CarverGpu carver;
     private long[] bRect;
+    /** -Dpyridium.sfProfile=true: clock64 counters of the surface rule pass (rules, biome lookups, rule calls, whole column). */
+    public static final boolean SF_PROFILE = Boolean.getBoolean("pyridium.sfProfile");
+    private long[] bSfProf, rbSfProf;
+
+    /** Copy of the surface profile counters (add to a run's downloads), null without profiling. */
+    public long[] sfProfileCopy() {
+        return SF_PROFILE ? new long[]{bSfProf[0], rbSfProf[0], 32} : null;
+    }
+
+    public String sfProfileReport() {
+        if (!SF_PROFILE) return "";
+        var m = mem(rbSfProf[1], 32);
+        long rules = m.get(java.lang.foreign.ValueLayout.JAVA_LONG, 0), bio = m.get(java.lang.foreign.ValueLayout.JAVA_LONG, 8),
+                calls = m.get(java.lang.foreign.ValueLayout.JAVA_LONG, 16), col = m.get(java.lang.foreign.ValueLayout.JAVA_LONG, 24);
+        return String.format("Surface-Profil: Spalte %.0f Mcyc, Regeln %.0f Mcyc (%.1f %%), davon Biom %.0f Mcyc, %d Regelaufrufe (%.0f cyc/Aufruf)",
+                col / 1e6, rules / 1e6, 100.0 * rules / Math.max(1, col), bio / 1e6, calls, (double) rules / Math.max(1, calls));
+    }
     private GpuCompute.Kernel fillKernel;
     private final List<GpuCompute.Kernel> pipes = new ArrayList<>();
     /** GPU-Wandzeit des letzten Stapels (ms). */
@@ -163,7 +180,7 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
         fillKernel = pipe(spv, "wg_grid_fill", 1, 256);
         fillKernel.bind(bChunk);
         bRect = vk.buffer(64);
-        sfPipe = pipe(spv, "wg_exact_surface", 16, 64);
+        sfPipe = pipe(spv, "wg_exact_surface", 17, 64);
         long[][] base = {bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bBeard};
         coords.bind(java.util.Arrays.copyOf(base, 10));
         taskPipe.bind(base);
@@ -171,8 +188,12 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
         aqPipe.bind(bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bAq, bAqState, bSubst,
                 bSurfIdx, bSurfVal, bSurfPos, carver != null ? carver.maskBuffer() : bAq, bState, carver != null ? carver.flagsBuffer() : bAq,
                 bAq, bRect);
+        if (SF_PROFILE) {
+            bSfProf = vk.deviceBuffer(64);
+            rbSfProf = vk.readbackBuffer(64);
+        }
         sfPipe.bind(bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bSf, bSubst, bWin, bState,
-                bStateTmp, bCol);
+                bStateTmp, bCol, SF_PROFILE ? bSfProf : new long[]{0, 0, 0});
         groupPipes = codegen ? vk.groupKernels(plan, false, 11)
                 : new ArrayList<>(java.util.Collections.nCopies(plan.groups.size(), null));
         for (GpuCompute.Kernel p : groupPipes) {
