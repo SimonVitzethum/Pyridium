@@ -21,7 +21,7 @@ import java.util.Locale;
 public final class Dpc {
     private static final boolean WINDOWS = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     private static final Linker LINKER = Linker.nativeLinker();
-    private static MethodHandle schedule;
+    private static MethodHandle schedule, inventory;
 
     private Dpc() {
     }
@@ -32,6 +32,24 @@ public final class Dpc {
         schedule = LINKER.downcallHandle(lib.find("pyr_dpc_schedule").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                         ValueLayout.ADDRESS));
+        inventory = LINKER.downcallHandle(lib.find("pyr_dpc_inventory").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+    }
+
+    /** Registry export (DpcExport) -> inventory report of the Zig frontend. */
+    public static String inventory(byte[] json) {
+        load();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment j = a.allocateFrom(ValueLayout.JAVA_BYTE, json);
+            MemorySegment out = a.allocate(1 << 16);
+            long n = (long) inventory.invoke(j, (long) json.length, out, (long) (1 << 16));
+            if (n < 0) throw new IllegalStateException("pyr_dpc_inventory: " + n);
+            return new String(out.asSlice(0, n).toArray(ValueLayout.JAVA_BYTE), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Throwable e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /** Development: -Dpyridium.nativeDir; otherwise extracted from the jar. */

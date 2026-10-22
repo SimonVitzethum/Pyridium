@@ -306,6 +306,11 @@ bool cSecondaryValid;
 
 
 double cSecondary;
+// per-column cache of y-independent noise conditions (C_NOISE without y)
+#define NC_CAP 8
+int ncKey[NC_CAP];
+float ncVal[NC_CAP];
+int ncN = 0;
 
 
 int cY, cStoneAbove, cStoneBelow, cWaterHeight, cBiome;
@@ -380,8 +385,8 @@ __device__ bool evalCond(int c)
             if (range != 0)
             {
                 // (int) Mth.map(secondary, -1, 1, 0, range) = (int)(0 + ((s + 1) / 2) * (range - 0))
-                double t = (secondary() - -1.0) / (1.0 - -1.0);
-                double m = 0.0 + t * (double(range) - 0.0);
+                float t = (float(secondary()) + 1.0f) / 2.0f;
+                float m = t * float(range);
                 sec = int(m);
             }
             res = stoneDepth <= 1 + gSf[b + 1] + sd + sec;
@@ -396,8 +401,21 @@ __device__ bool evalCond(int c)
         case C_NOISE:
         {
             int so = gSf[b + 1];
-            double v = double(stackPoint(so, double(cX), gSf[b + 2] != 0 ? double(cY) : 0.0, double(cZ)));
-            double mn = loadD(uint(gSf[b + 3]), uint(gSf[b + 4])), mx = loadD(uint(gSf[b + 5]), uint(gSf[b + 6]));
+            float v;
+            if (gSf[b + 2] != 0) v = stackPoint(so, double(cX), double(cY), double(cZ));
+            else
+            {
+                // y-independent noise: identical for every block of the column -> per-column cache (exact)
+                int hit = -1;
+                for (int k = 0; k < ncN; k++) if (ncKey[k] == so) { hit = k; break; }
+                if (hit >= 0) v = ncVal[hit];
+                else
+                {
+                    v = stackPoint(so, double(cX), 0.0, double(cZ));
+                    if (ncN < NC_CAP) { ncKey[ncN] = so; ncVal[ncN] = v; ncN++; }
+                }
+            }
+            float mn = float(loadD(uint(gSf[b + 3]), uint(gSf[b + 4]))), mx = float(loadD(uint(gSf[b + 5]), uint(gSf[b + 6])));
             res = v >= mn && v <= mx;
             break;
         }
@@ -409,10 +427,10 @@ __device__ bool evalCond(int c)
             else
             {
                 // Mth.map(y, t, f, 1, 0) = 1 + ((y - t) / (f - t)) * (0 - 1)
-                double p = dDiv(double(cY) - double(t), double(f) - double(t));
-                double prob = 1.0 + p * (0.0 - 1.0);
+                float p = float(cY - t) / float(f - t);
+                float prob = 1.0f - p;
                 Xo r = xoAt(seed64(gSf[b + 3], gSf[b + 4]), seed64(gSf[b + 5], gSf[b + 6]), cX, cY, cZ);
-                res = double(xoNextFloat(r)) < prob;
+                res = xoNextFloat(r) < prob;
             }
             break;
         }
@@ -591,6 +609,7 @@ __device__ void processColumn(int gradX, int gradZ, bool haveGrad)
     cGradZ = haveGrad ? gradZ : 0;
     cSurfaceDepth = surfaceDepthAt(cX, cZ);
     cSecondaryValid = false;
+    ncN = 0;
     // getMinSurfaceLevel: gl_floor(chunkSurfaceLevel) + surfaceDepth - 8
     float prelim = gScratch[gChunkIdx * gP.scratchFloats + gSf[SF_PRELIM] + (cLX + cLZ * 16)];
     cMinSurface = jFloorF(prelim) + cSurfaceDepth - 8;

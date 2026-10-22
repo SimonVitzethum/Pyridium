@@ -51,7 +51,7 @@ struct VfKernel
 // je Stapel (gP.task): 0 Oberflaechentabelle (Quart-Raster), 1 Aquifer-Zellen + Obergrenze,
 // 2 computeSubstance je Block (Dichte aus dem Chunk-Scratch). Ergebnis je Block:
 // 0 fest (Standardblock), 1 Luft, 2 Wasser, 3 Lava; Bit 7 = shouldScheduleFluidUpdate.
-// double nur, wo Vanilla double rechnet (Flutung, Druck/Barriere) – mit korrekt gerundeter Division.
+// Flutung, Druck/Barriere: Vanilla rechnet double; hier FP32 (lokale Groessen, Regel: FP64 nur fuer Weltkoordinaten).
 
 #include "wg_exact_common.cuh"
 #include "wg_exact_point.cuh"
@@ -153,37 +153,37 @@ __device__ Fluid computeFluid(int chunk, ivec2 cm, int x, int y, int z)
         lowest = gl_min(lowest, surf);
     }
     // computeSurfaceLevel
-    double partially, fully;
+    float partially, fully;
     if (evalFn(4, ivec3(x, y, z)) > 0.0f)
     {
-        partially = -1.0;
-        fully = -1.0;
+        partially = -1.0f;
+        fully = -1.0f;
     }
     else
     {
         int dist = (lowest + 8) - y;
-        double factor = 0.0;
+        float factor = 0.0f;
         if (centerUnder)
         {
-            double f = double(dist) / 64.0;       // inverseLerp(v, 0, 64): exakt
-            factor = f < 0.0 ? 1.0 : (f > 1.0 ? 0.0 : 1.0 + f * (0.0 - 1.0));
+            float f = float(dist) / 64.0f;       // inverseLerp(v, 0, 64): exakt
+            factor = f < 0.0f ? 1.0f : (f > 1.0f ? 0.0f : 1.0f + f * (0.0f - 1.0f));
         }
-        double noise = double(evalFn(1, ivec3(x, y, z)));
-        noise = noise < -1.0 ? -1.0 : gl_min(noise, 1.0);
-        double t = (factor - 1.0) / (0.0 - 1.0); // exakt (/ -1)
-        double fullT = -0.3 + t * (0.8 - -0.3);
-        double partT = -0.8 + t * (0.4 - -0.8);
+        float noise = float(evalFn(1, ivec3(x, y, z)));
+        noise = noise < -1.0f ? -1.0f : gl_min(noise, 1.0f);
+        float t = (factor - 1.0f) / (0.0f - 1.0f); // exakt (/ -1)
+        float fullT = -0.3f + t * (0.8f - -0.3f);
+        float partT = -0.8f + t * (0.4f - -0.8f);
         partially = noise - partT;
         fully = noise - fullT;
     }
     int level;
-    if (fully > 0.0) level = global.level;
-    else if (partially > 0.0)
+    if (fully > 0.0f) level = global.level;
+    else if (partially > 0.0f)
     {
         int cx = jFloorDiv(x, 16), cy = jFloorDiv(y, 40), cz = jFloorDiv(z, 16);
         int middle = cy * 40 + 20;
         float sp = evalFn(2, ivec3(cx, cy, cz)) * 10.0f;
-        double q = dDiv(double(sp), 3.0);
+        float q = (float(sp) / 3.0f);
         int quant = int(gl_floor(q)) * 3;                      // Mth.quantize
         level = gl_min(lowest, middle + quant);
     }
@@ -193,55 +193,55 @@ __device__ Fluid computeFluid(int chunk, ivec2 cm, int x, int y, int z)
     res.type = global.type;
     if (level <= -10 && level != gAq[13] && global.type != SUBST_LAVA)
     {
-        double lv = double(evalFn(3, ivec3(jFloorDiv(x, 64), jFloorDiv(y, 40), jFloorDiv(z, 64))));
-        if (gl_abs(lv) > 0.3) res.type = SUBST_LAVA;
+        float lv = float(evalFn(3, ivec3(jFloorDiv(x, 64), jFloorDiv(y, 40), jFloorDiv(z, 64))));
+        if (gl_abs(lv) > 0.3f) res.type = SUBST_LAVA;
     }
     return res;
 }
 
 // ---------- Druck zwischen zwei Aquiferen (calculatePressure) ----------
 
-__device__ double pressure(int x, int y, int z, double& barrier, Fluid s1, Fluid s2)
+__device__ float pressure(int x, int y, int z, float& barrier, Fluid s1, Fluid s2)
 {
     int t1 = fluidAt(s1, y), t2 = fluidAt(s2, y);
     if ((t1 != SUBST_LAVA || t2 != SUBST_WATER) && (t1 != SUBST_WATER || t2 != SUBST_LAVA))
     {
         int diff = gl_abs(s1.level - s2.level);
-        if (diff == 0) return 0.0;
-        double avg = 0.5 * double(s1.level + s2.level);
-        double above = double(y) + 0.5 - avg;
-        double base = double(diff) / 2.0;
-        double toMiddle = base - gl_abs(above);
-        double gradient;
-        if (above > 0.0)
+        if (diff == 0) return 0.0f;
+        float avg = 0.5f * float(s1.level + s2.level);
+        float above = float(y) + 0.5f - avg;
+        float base = float(diff) / 2.0f;
+        float toMiddle = base - gl_abs(above);
+        float gradient;
+        if (above > 0.0f)
         {
-            double center = 0.0 + toMiddle;
-            gradient = center > 0.0 ? dDiv(center, 1.5) : dDiv(center, 2.5);
+            float center = 0.0f + toMiddle;
+            gradient = center > 0.0f ? (center / 1.5f) : (center / 2.5f);
         }
         else
         {
-            double center = 3.0 + toMiddle;
-            gradient = center > 0.0 ? dDiv(center, 3.0) : dDiv(center, 10.0);
+            float center = 3.0f + toMiddle;
+            gradient = center > 0.0f ? (center / 3.0f) : (center / 10.0f);
         }
-        double nv;
-        if (!(gradient < -2.0) && !(gradient > 2.0))
+        float nv;
+        if (!(gradient < -2.0f) && !(gradient > 2.0f))
         {
-            if (gl_isnan(barrier)) barrier = double(evalFn(0, ivec3(x, y, z)));
+            if (gl_isnan(barrier)) barrier = float(evalFn(0, ivec3(x, y, z)));
             nv = barrier;
         }
-        else nv = 0.0;
-        double s = nv + gradient;
-        double r = 2.0 * s;
+        else nv = 0.0f;
+        float s = nv + gradient;
+        float r = 2.0f * s;
         return r;
     }
-    return 2.0;
+    return 2.0f;
 }
 
 
-__device__ double similarity(int d1, int d2)
+__device__ float similarity(int d1, int d2)
 {
-    double q = dDiv(double(d2 - d1), 25.0);
-    double r = 1.0 - q;
+    float q = (float(d2 - d1) / 25.0f);
+    float r = 1.0f - q;
     return r;
 }
 
@@ -288,10 +288,10 @@ __device__ uint substanceAt(int chunk, ivec2 cm, ivec3 gmin, ivec3 gsz, int x, i
                 else if (d4 >= nd) { c4 = index; d4 = nd; }
             }
     Fluid s1 = cellStatus(chunk, c1);
-    double sim12 = similarity(d1, d2);
+    float sim12 = similarity(d1, d2);
     int fluidState = fluidAt(s1, y);
-    double FLOWING = similarity(100, 144); // FLOWING_UPDATE_SIMULARITY, gleich gerechnet wie Vanilla
-    if (sim12 <= 0.0)
+    float FLOWING = similarity(100, 144); // FLOWING_UPDATE_SIMULARITY, gleich gerechnet wie Vanilla
+    if (sim12 <= 0.0f)
     {
         bool sched = false;
         if (sim12 >= FLOWING)
@@ -305,24 +305,24 @@ __device__ uint substanceAt(int chunk, ivec2 cm, ivec3 gmin, ivec3 gsz, int x, i
     {
         return uint(fluidState) | 128u;
     }
-    double barrier = double(uintBitsToFloat(0x7fc00000u));
+    float barrier = float(uintBitsToFloat(0x7fc00000u));
     Fluid s2 = cellStatus(chunk, c2);
-    double b12 = sim12 * pressure(x, y, z, barrier, s1, s2);
-    if (double(density) + b12 > 0.0) { return uint(SUBST_SOLID); }
+    float b12 = sim12 * pressure(x, y, z, barrier, s1, s2);
+    if (float(density) + b12 > 0.0f) { return uint(SUBST_SOLID); }
     Fluid s3 = cellStatus(chunk, c3);
-    double sim13 = similarity(d1, d3);
-    if (sim13 > 0.0)
+    float sim13 = similarity(d1, d3);
+    if (sim13 > 0.0f)
     {
-        double s1213 = sim12 * sim13;
-        double b13 = s1213 * pressure(x, y, z, barrier, s1, s3);
-        if (double(density) + b13 > 0.0) { return uint(SUBST_SOLID); }
+        float s1213 = sim12 * sim13;
+        float b13 = s1213 * pressure(x, y, z, barrier, s1, s3);
+        if (float(density) + b13 > 0.0f) { return uint(SUBST_SOLID); }
     }
-    double sim23 = similarity(d2, d3);
-    if (sim23 > 0.0)
+    float sim23 = similarity(d2, d3);
+    if (sim23 > 0.0f)
     {
-        double s1223 = sim12 * sim23;
-        double b23 = s1223 * pressure(x, y, z, barrier, s2, s3);
-        if (double(density) + b23 > 0.0) { return uint(SUBST_SOLID); }
+        float s1223 = sim12 * sim23;
+        float b23 = s1223 * pressure(x, y, z, barrier, s2, s3);
+        if (float(density) + b23 > 0.0f) { return uint(SUBST_SOLID); }
     }
     bool eq12 = s1.level == s2.level && s1.type == s2.type;
     bool eq23 = s2.level == s3.level && s2.type == s3.type;

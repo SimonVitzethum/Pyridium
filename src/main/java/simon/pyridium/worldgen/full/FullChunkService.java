@@ -586,6 +586,15 @@ public final class FullChunkService {
         pipe.setCarver(g.carver);
         if (EXACT_FEATURES && !g.fast && g.carver != null) {
             simon.pyridium.worldgen.gen.MiscEncoder.bindServer(server);
+            try {
+                // datapack compiler frontend (Zig): registry export of the hook
+                byte[] export = simon.pyridium.worldgen.dpc.DpcExport.export(server.registryAccess());
+                String dump = System.getProperty("pyridium.dpcDump");
+                if (dump != null) java.nio.file.Files.write(java.nio.file.Path.of(dump), export);
+                LOG.info("Datapack-Compiler: Export {} KiB, Inventur: {}", export.length >> 10, simon.pyridium.worldgen.dpc.Dpc.inventory(export));
+            } catch (Throwable e) {
+                LOG.warn("Datapack-Compiler: Export/Inventur fehlgeschlagen", e);
+            }
             var fcomp = new simon.pyridium.worldgen.gen.FeatureCompiler(g.chunkGen, biome.biomes.biomes, g.ctx);
             int[] sin = new int[65536];
             for (int i = 0; i < sin.length; i++) sin[i] = Float.floatToRawIntBits((float) Math.sin(i / 10430.378350470453));
