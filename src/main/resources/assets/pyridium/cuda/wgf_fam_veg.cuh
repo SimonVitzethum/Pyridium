@@ -426,18 +426,107 @@ __device__ void vegHashOrder(const unsigned* pk, int n, int ox, int oy, int oz, 
         order[j + 1] = v;
     }
 }
-__device__ bool vegPlaceGround(FCtx& c, const int* f, int bx, int by, int bz, int depth)
+__device__ bool vegPlaceGround(FCtx& c, const int* f, int bx, int by, int bz, int depth, bool write = true)
 {
     for (int i = 0; i < depth; i++) {
         int stateToPlace = evalStateProvider(c, f[3], bx, by, bz);
         int belowState = getBlock(bx, by, bz);
         if (gFT[f[12] + stateToPlace] != gFT[f[12] + belowState]) {      // !stateToPlace.is(belowState.getBlock())
             if (!inSet(f[2], belowState)) return i != 0;
-            setBlock(c, bx, by, bz, stateToPlace);
+            if (write) setBlock(c, bx, by, bz, stateToPlace);
             by += f[5];
         }
     }
     return true;
+}
+
+// one column of VegetationPatchFeature.placeGroundPatch (column index col of the (2xr+1) x (2zr+1) area, Vanilla order dx outer, dz inner);
+// write = false: dry run (same reads and draws, no writes). Returns true and the surface position if the column joined the surface set.
+__device__ bool vegPatchColumn(FCtx& c, const int* f, int ox, int oy, int oz, int xr, int zr, int col, bool write, unsigned& packed)
+{
+    const int sdy = f[5];
+    const float extraEdge = fbits(f[11]);
+    const float extraBottom = fbits(f[7]);
+    const int vr = f[8];
+    const int sturdySetIdx = f[15 + (sdy < 0 ? 1 : 0)];
+    const int nz = 2 * zr + 1;
+    const int dx = col / nz - xr, dz = col % nz - zr;
+    bool isXEdge = dx == -xr || dx == xr, isZEdge = dz == -zr || dz == zr;
+    bool isEdge = isXEdge || isZEdge, isCorner = isXEdge && isZEdge;
+    if (isCorner) return false;
+    if (isEdge) {
+        if (extraEdge == 0.0f) return false;
+        float rr = rNextFloat(c.r);
+        if (rr > extraEdge) return false;
+    }
+    int px = ox + dx, py = oy, pz = oz + dz;
+    for (int off = 0; vegIsAir(px, py, pz) && off < vr; off++) py += sdy;
+    for (int o2 = 0; !vegIsAir(px, py, pz) && o2 < vr; o2++) py -= sdy;
+    int bx = px, by = py + sdy, bz = pz;
+    int belowState = getBlock(bx, by, bz);
+    if (!(vegIsAir(px, py, pz) && inSet(sturdySetIdx, belowState))) return false;
+    int depth = pvInt(gFT, f[6], c.r);
+    if (extraBottom > 0.0f) {
+        float rr = rNextFloat(c.r);
+        if (rr < extraBottom) depth += 1;
+    }
+    if (!vegPlaceGround(c, f, bx, by, bz, depth, write)) return false;
+    packed = vegPack(bx - ox, by - oy, bz - oz);
+    return true;
+}
+
+// placeGroundPatch on the lockstep warp: the columns are independent in the world but share the random stream. Lanes take 32 columns,
+// guess the random steps of the columns before them (exclusive prefix sum), dry-run their column from that offset (jump-ahead) and
+// measure its real consumption; repeat until guesses and measurements agree (the first lane is always right, so the correct prefix grows
+// each round), then run the columns for real in parallel and append the surface positions in column order. Exact.
+__device__ __noinline__ int vegPatchColumnsParallel(FCtx& c, const int* f, int ox, int oy, int oz, int xr, int zr, unsigned* sp)
+{
+    const int lane = laneId();
+    const int ncol = (2 * xr + 1) * (2 * zr + 1);
+    int ns = 0;
+    unsigned int guess = 0;
+    for (int b = 0; b < ncol; b += 32) {
+        const int col = b + lane;
+        unsigned int cost = guess;
+        WRand mine;
+        for (int round = 0; round < 33; round++) {
+            unsigned int off = cost;
+            for (int d = 1; d < 32; d <<= 1) { unsigned int v = __shfl_up_sync(WFULL, off, d); if (lane >= d) off += v; }
+            off -= cost;                                   // exclusive prefix
+            mine = c.r;
+            if (off) xoJump(mine, off);
+            unsigned int real = 0;
+            if (col < ncol) {
+                FCtx cl = c;
+                cl.r = mine;
+                cl.r.steps = 0;
+                cl.par = true;
+                unsigned p;
+                vegPatchColumn(cl, f, ox, oy, oz, xr, zr, col, false, p);
+                real = cl.r.steps;
+            }
+            if (__all_sync(WFULL, real == cost)) break;
+            cost = real;
+        }
+        bool joined = false;
+        unsigned packed = 0;
+        if (col < ncol) {
+            FCtx cl = c;
+            cl.r = mine;
+            cl.par = true;
+            joined = vegPatchColumn(cl, f, ox, oy, oz, xr, zr, col, true, packed);
+        }
+        unsigned int m = __ballot_sync(WFULL, joined);
+        int at = ns + __popc(m & ((1u << lane) - 1u));
+        if (joined && at < PATCH_CAP) sp[at] = packed;
+        ns += __popc(m);
+        unsigned int total = cost;
+        for (int d = 16; d; d >>= 1) total += __shfl_xor_sync(WFULL, total, d);
+        if (total) xoJump(c.r, total);
+        guess = cost;
+        __syncwarp();
+    }
+    return ns < PATCH_CAP ? ns : PATCH_CAP;
 }
 __device__ __noinline__ bool vegPatch(FCtx& c, const int* f, int ox, int oy, int oz)
 {
@@ -451,7 +540,8 @@ __device__ __noinline__ bool vegPatch(FCtx& c, const int* f, int ox, int oy, int
     ArenaScope as(c);
     unsigned* sp = aAlloc(c, PATCH_CAP);
     int ns = 0;
-    for (int dx = -xr; dx <= xr; dx++) {
+    if (!c.par) ns = vegPatchColumnsParallel(c, f, ox, oy, oz, xr, zr, sp);
+    else for (int dx = -xr; dx <= xr; dx++) {
         bool isXEdge = dx == -xr || dx == xr;
         for (int dz = -zr; dz <= zr; dz++) {
             bool isZEdge = dz == -zr || dz == zr;

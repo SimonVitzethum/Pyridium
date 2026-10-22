@@ -204,7 +204,7 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
         }
         sfPipe.bind(bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bSf, bSubst, bWin, bState,
                 bStateTmp, bCol, SF_PROFILE ? bSfProf : new long[]{0, 0, 0});
-        groupPipes = codegen ? vk.groupKernels(plan, false, 11)
+        groupPipes = codegen ? vk.groupKernels(plan, Boolean.parseBoolean(System.getProperty("pyridium.codegenAll", "true")), 11)
                 : new ArrayList<>(java.util.Collections.nCopies(plan.groups.size(), null));
         for (GpuCompute.Kernel p : groupPipes) {
             if (p != null) {

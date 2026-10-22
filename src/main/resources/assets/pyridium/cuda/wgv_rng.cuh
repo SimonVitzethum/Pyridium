@@ -33,8 +33,10 @@ struct WRand {
     julong lo, hi;
     double nextNextGaussian;
     bool haveNextNextGaussian;
+    unsigned int steps;          // Xoroshiro steps taken (dry-run fixed points measure the consumption of an iteration)
     __device__ __forceinline__ julong nextLong64()
     {
+        steps++;
         julong s0 = lo, s1 = hi;
         julong res = xrotl(s0 + s1, 17) + s0;
         s1 ^= s0;
@@ -54,7 +56,7 @@ __device__ __forceinline__ void wSeed(WRand& r, jlong seed)
     r.hi = mixStafford13(hi);
     if ((r.lo | r.hi) == 0ULL) { r.lo = 0x9E3779B97F4A7C15ULL; r.hi = 0x6A09E667F3BCC909ULL; }   // Xoroshiro128PlusPlus ctor guard
 }
-__device__ __forceinline__ void wInit(WRand& r) { r.haveNextNextGaussian = false; r.nextNextGaussian = 0.0; }
+__device__ __forceinline__ void wInit(WRand& r) { r.haveNextNextGaussian = false; r.nextNextGaussian = 0.0; r.steps = 0; }
 
 // ---- BitRandomSource defaults ----
 template <class R> __device__ __forceinline__ int rNextInt(R& r) { return r.next(32); }
