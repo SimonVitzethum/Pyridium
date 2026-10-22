@@ -66,6 +66,7 @@ __device__ bool placeFallenTree(FCtx& c, const int* f, int ox, int oy, int oz)
         cz += trHz(dir);
     }
     // placeFallenLog
+    FGUARD(ll <= 16, "FallenTree log length > 16");
     unsigned int rel[16];
     int n = 0;
     int axis = trHaxis(dir);

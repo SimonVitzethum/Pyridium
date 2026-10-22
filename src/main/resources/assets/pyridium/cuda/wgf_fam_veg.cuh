@@ -99,6 +99,7 @@ __device__ bool vegBlockColumn(FCtx& c, const int* f, int ox, int oy, int oz)
 {
     int nl = f[1];
     int dx = f[2], dy = f[3], dz = f[4];
+    FGUARD(nl <= 8, "BlockColumn layers > 8");
     int heights[8];
     int total = 0;
     for (int i = 0; i < nl; i++) {

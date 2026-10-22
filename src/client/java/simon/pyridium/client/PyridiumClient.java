@@ -53,8 +53,11 @@ public class PyridiumClient implements ClientModInitializer {
 		ClientChunkEvents.CHUNK_UNLOAD.register(SectionSync::chunkUnloaded);
 		if (Boolean.getBoolean("pyridium.testAutoConfirm")) {
 			// headless test worlds (datapack worlds trigger the experimental/backup confirmation): answer "load" automatically
+			// every dialog is answered once (it stays open for a few ticks; answering again opens the world twice -> session lock lost)
+			java.util.Set<Object> answered = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
 			net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK.register(mc -> {
 				var screen = mc.gui.screen();
+				if (screen == null || !answered.add(screen)) return;
 				try {
 					if (screen instanceof net.minecraft.client.gui.screens.BackupConfirmScreen b) {
 						var f = net.minecraft.client.gui.screens.BackupConfirmScreen.class.getDeclaredField("onProceed");

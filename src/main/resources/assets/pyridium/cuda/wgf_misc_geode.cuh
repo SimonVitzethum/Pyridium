@@ -126,6 +126,7 @@ __device__ bool placeGeodeSerial(FCtx& c, const int* f, int ox, int oy, int oz)
     const int tail = 38 + nOct * 6;
     int px[20], py[20], pz[20], poff[20];
     int numPoints = pvInt(gFT, f[30], c.r);
+    FGUARD(numPoints <= 20, "geode points > 20");
     MGeodeNoise noise;
     mgNoiseInit(noise, f);
     int crackX[3], crackY[3], crackZ[3];
@@ -165,6 +166,7 @@ __device__ bool placeGeodeSerial(FCtx& c, const int* f, int ox, int oy, int oz)
         crackX[2] = ox + ax; crackY[2] = oy + 1; crackZ[2] = oz + az;
         nCrack = 3;
     }
+    FGUARD(((f[33] - f[32] + 1) * (f[33] - f[32] + 1) * (f[33] - f[32] + 1) + 31) / 32 <= MG_BOX_WORDS, "geode box > MG_BOX_WORDS");
     unsigned int potential[MG_BOX_WORDS];
     for (int i = 0; i < MG_BOX_WORDS; i++) potential[i] = 0;
     const int mn = f[32], mx = f[33];
@@ -258,6 +260,7 @@ __device__ bool placeGeode(FCtx& c, const int* f, int ox, int oy, int oz)
     const int tail = 38 + nOct * 6;
     int px[20], py[20], pz[20], poff[20];
     int numPoints = pvInt(gFT, f[30], c.r);
+    FGUARD(numPoints <= 20, "geode points > 20");
     MGeodeNoise noise;
     mgNoiseInit(noise, f);
     int crackX[3], crackY[3], crackZ[3];

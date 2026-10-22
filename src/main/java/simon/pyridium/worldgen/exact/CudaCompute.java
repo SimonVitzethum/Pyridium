@@ -168,7 +168,7 @@ public final class CudaCompute implements GpuCompute {
                 MemorySegment ctx = c.get(ValueLayout.ADDRESS, 0);
                 check(cu, (int) cu.ctxSetCurrent.invoke(ctx), "cuCtxSetCurrent");
                 // the exact carvers/feature interpreters keep sizeable per-thread state (CU_LIMIT_STACK_SIZE = 0)
-                check(cu, (int) cu.ctxSetLimit.invoke(0, 16384L), "cuCtxSetLimit(stack)");
+                check(cu, (int) cu.ctxSetLimit.invoke(0, (long) Integer.getInteger("pyridium.cudaStack", 16384)), "cuCtxSetLimit(stack)");
                 MemorySegment s = a.allocate(PTR);
                 // Pyridium: niedrigste Prioritaet (Zahl 0), das Rendern verdraengt die Generierung
                 check(cu, (int) cu.streamCreate.invoke(s, 1, 0), "cuStreamCreate"); // CU_STREAM_NON_BLOCKING
@@ -364,6 +364,7 @@ public final class CudaCompute implements GpuCompute {
         final CudaModule module;
         final MemorySegment function;
         final int block, bindings;
+        final String entry;
         long[] bound;
         /** Ring gepinnter Bindungs-Staging-Puffer: jede neue Bindung bekommt einen eigenen Platz, damit keine Stream-Synchronisation noetig ist */
         long bindingRing, bindingHost;
@@ -374,6 +375,7 @@ public final class CudaCompute implements GpuCompute {
         static final boolean NO_RING = Boolean.getBoolean("pyridium.noBindRing");
 
         CudaKernel(byte[] ptx, String entry, int bindings, int block) {
+            this.entry = entry;
             this.block = block;
             this.bindings = bindings;
             ByteBuffer key = ByteBuffer.wrap(ptx).asReadOnlyBuffer();
@@ -501,6 +503,7 @@ public final class CudaCompute implements GpuCompute {
                 MemorySegment params = a.allocate(PTR);
                 params.set(ValueLayout.ADDRESS, 0, push);
                 call(cu.launchKernel, "cuLaunchKernel", k.function, d.gx(), d.gy(), 1, k.block, 1, 1, 0, stream, params, MemorySegment.NULL);
+                if (DEBUG_SYNC) debugSync(k, d);
             }
             if (events != null) events.add(event(a));
         }
@@ -532,6 +535,7 @@ public final class CudaCompute implements GpuCompute {
                     MemorySegment params = a.allocate(PTR);
                     params.set(ValueLayout.ADDRESS, 0, push);
                     call(cu.launchKernel, "cuLaunchKernel", k.function, d.gx(), d.gy(), 1, k.block, 1, 1, 0, stream, params, MemorySegment.NULL);
+                if (DEBUG_SYNC) debugSync(k, d);
                 }
             }
         }
@@ -586,6 +590,23 @@ public final class CudaCompute implements GpuCompute {
     public void downloadAsync(long host, long dev, long bytes) {
         current();
         if (bytes > 0) call(cu.memcpyDtoHAsync, "Download", MemorySegment.ofAddress(host), dev, bytes, stream);
+    }
+
+    /** -Dpyridium.cudaDebugSync=true: synchronise after every kernel and name the kernel that faulted (sticky errors otherwise surface later). */
+    public static final boolean DEBUG_SYNC = Boolean.getBoolean("pyridium.cudaDebugSync");
+    /** Called (debug sync only) when a kernel faulted, e.g. to dump traces kept in pinned host memory. */
+    public static final List<Runnable> FAULT_HOOKS = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    private void debugSync(CudaKernel k, Dispatch d) {
+        try {
+            int r = (int) cu.streamSynchronize.invoke(stream);
+            if (r != 0) for (Runnable h : FAULT_HOOKS) h.run();
+            if (r != 0) throw new IllegalStateException("Kernel " + k.entry + " (grid " + d.gx() + "x" + d.gy() + ", push " + Arrays.toString(d.push()) + "): CUDA-Fehler " + r);
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IllegalStateException(t);
+        }
     }
 
     /** zaehlt Synchronisationen: danach darf der Bindungs-Ring von vorn belegt werden */

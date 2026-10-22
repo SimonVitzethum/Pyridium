@@ -71,6 +71,7 @@ __device__ bool tplPlace(FCtx& c, const int* g, int tplOff, int procOff, int px,
     const int* p = gFT + t[4 + pal];
     const int n = p[0];
     if (n == 0 || t[0] < 1 || t[1] < 1 || t[2] < 1) return false;
+    FGUARD(n <= TPL_MAXB, "template blocks > TPL_MAXB");
     int pst[TPL_MAXB];
     const int* proc = gFT + procOff;
     const int nOps = proc[0];

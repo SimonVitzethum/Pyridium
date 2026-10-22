@@ -51,6 +51,7 @@ __device__ bool placeOre(FCtx& c, const int* f, int ox, int oy, int oz)
     unsigned int* tested = warpScratch();
     const int lane = laneId();
     const int size = f[1];
+    FGUARD(size <= 64, "ore size > 64");
     const float discard = fbits(f[2]);
     const int nt = f[3];
     float dir = rNextFloat(c.r) * 3.1415927f;

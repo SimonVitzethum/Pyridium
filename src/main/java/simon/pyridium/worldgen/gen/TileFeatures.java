@@ -74,12 +74,32 @@ public final class TileFeatures implements AutoCloseable {
         long[] none = {0, 0, 0};
         kPut = vk.kernel(spv, "wg_tile_put", 13, 256);
         kHm = vk.kernel(spv, "wg_tile_hm", 8, 256);
-        kFeat = vk.kernel(spv, "wg_feat", 11, 64);
+        kFeat = vk.kernel(spv, "wg_feat", 12, 64);
         kGet = vk.kernel(spv, "wg_tile_get", 13, 256);
         kZero = vk.kernel(spv, "wg_full_zero", 1, 256);
         kZero.bind(bBSet);
         kHm.bind(bTS, bHM, bTB, bBSet, none, bFlags, bCfg, bWave);
-        kFeat.bind(bTS, bHM, bTB, bBSet, bFT, bFlags, bCfg, bWave, bSets, bSin, bProf);
+        // debug sync: per decorated chunk the placed feature being placed (pinned host memory, readable after a fault)
+        long[] trace = CudaCompute.DEBUG_SYNC ? vk.readbackBuffer((long) tileCap * 4) : new long[]{0, 0, 0};
+        if (CudaCompute.DEBUG_SYNC) {
+            final long th = trace[1];
+            CudaCompute.FAULT_HOOKS.add(() -> {
+                var m = ExactTerrainPipeline.mem(th, (long) tileCap * 4);
+                java.util.Map<Integer, Integer> cnt = new java.util.TreeMap<>();
+                for (int i = 0; i < tileCap; i++) {
+                    int v = m.get(java.lang.foreign.ValueLayout.JAVA_INT, i * 4L);
+                    if (v != 0) cnt.merge(v, 1, Integer::sum);
+                }
+                StringBuilder b = new StringBuilder();
+                for (var e : cnt.entrySet()) {
+                    int s = (e.getKey() >> 16) - 1, idx = e.getKey() & 0xffff;
+                    String nm = s >= 0 && s < fc.names.length && idx < fc.names[s].length ? fc.names[s][idx] : "?";
+                    b.append(String.format(" [s%d #%d %s: %d]", s, idx, nm, e.getValue()));
+                }
+                org.slf4j.LoggerFactory.getLogger("pyridium/full-gpu").error("wg_feat-Fehler: zuletzt begonnene Features (Chunks):{}", b);
+            });
+        }
+        kFeat.bind(bTS, bHM, bTB, bBSet, bFT, bFlags, bCfg, bWave, bSets, bSin, bProf, trace);
         kGet.bind(none, none, bTB, none, none, none, none, none, none, none, bBioOut, none, bMap);
     }
 

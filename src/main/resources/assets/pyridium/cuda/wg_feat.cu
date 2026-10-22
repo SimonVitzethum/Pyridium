@@ -73,6 +73,7 @@ extern "C" __global__ void __launch_bounds__(64) wg_feat(ExactPush p)
                 const int* pf = gFT + st[2 + idx];
                 if (pf[0] < 0) continue;
                 wFeatureSeed(c.r, deco, idx, step);
+                if (vf_b[11] && laneId() == 0) { ((volatile int*)vf_b[11])[i] = ((step + 1) << 16) | idx; __threadfence_system(); }
                 c.topStep = step; c.topIdx = idx;
                 if (gFC[FC_PROF]) {
                     long long t0 = clock64();

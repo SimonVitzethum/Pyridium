@@ -315,5 +315,8 @@ __device__ bool placeRec(FCtx& c, const int* pf, int k, int x, int y, int z)
     return any;
 }
 
+// ---- fixed device buffers: configurations beyond them (datapacks) are skipped and reported once per launch block ----
+#define FGUARD(cond, what) do { if (!(cond)) { if ((threadIdx.x & 31) == 0) printf("pyridium FGUARD %s (%s:%d)\n", what, __FILE__, __LINE__); return false; } } while (0)
+
 // ---- tables for ore etc. ----
 __device__ __forceinline__ float fbits(int v) { return __int_as_float(v); }
