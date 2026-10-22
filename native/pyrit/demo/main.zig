@@ -86,7 +86,7 @@ const Win = struct {
     configured: bool = false,
     running: bool = true,
 
-    keys: [256]bool = .{false} ** 256,
+    keys: [256]bool = @splat(false),
     dragging: bool = false,
     mouse: [2]f32 = .{ 0, 0 },
     have_mouse: bool = false,
@@ -107,7 +107,7 @@ const Win = struct {
     /// Tasten 1–5: Bildaufbau (Mode) wählen
     mode_key: ?u8 = null,
     /// Umschalter für die Bildeffekte (Tasten B, T, U, N, G)
-    toggle: [10]bool = .{false} ** 10,
+    toggle: [10]bool = @splat(false),
 
     fn marshal(self: *Win, p: *wl.Proxy, op: u32, iface: ?*const wl.Interface, args: anytype) ?*wl.Proxy {
         const ver = self.c.proxy_get_version(p);
@@ -267,7 +267,7 @@ fn onKeymap(_: ?*anyopaque, _: *wl.Proxy, _: u32, fd: i32, _: u32) callconv(.c) 
 fn onKbdEnter(_: ?*anyopaque, _: *wl.Proxy, _: u32, _: *wl.Proxy, _: *anyopaque) callconv(.c) void {}
 
 fn onKbdLeave(_: ?*anyopaque, _: *wl.Proxy, _: u32, _: *wl.Proxy) callconv(.c) void {
-    W.keys = .{false} ** 256;
+    W.keys = @splat(false);
 }
 
 fn onKey(_: ?*anyopaque, _: *wl.Proxy, _: u32, _: u32, key: u32, state: u32) callconv(.c) void {
@@ -464,7 +464,7 @@ const Targets = struct {
     tg: api.Targets = std.mem.zeroes(api.Targets),
     ldr: u64 = 0,
     /// Zwischenbilder (bis zu fünf je Frame: DLSS Multi Frame Generation 6x)
-    ldr_fg: [max_gens]u64 = .{0} ** max_gens,
+    ldr_fg: [max_gens]u64 = @splat(0),
     coverage: u32 = 4,
 
     fn free(self: *Targets) void {
@@ -525,7 +525,7 @@ fn sleepUntil(init: std.process.Init, t: f64) void {
 /// Angehefteter Zwischenspeicher eines Frames: die Zwischenbilder
 /// (host[0..max_gens]) und das gerenderte Bild (host[max_gens])
 const Stage = struct {
-    host: [max_gens + 1][]u8 = .{&.{}} ** (max_gens + 1),
+    host: [max_gens + 1][]u8 = @splat(&.{}),
     bytes: usize = 0,
     gens: u32 = 0,
     w: u32 = 0,
@@ -1882,7 +1882,7 @@ pub fn main(init: std.process.Init) !void {
             var st: api.WorldStats = undefined;
             req(pyrit.pyr_world_stats(@ptrCast(app.world), &st));
             var buf: [256]u8 = undefined;
-            const title = try std.fmt.bufPrintZ(&buf, "Pyrit-Demo – {s} – {d:.1} ms je Frame, {d:.0} Bilder/s{s} · {d}x{d} · {d} Chunks, {d:.0} MiB · x {d:.0} y {d:.0} z {d:.0}", .{
+            const title = try std.mem.printSentinel(&buf, "Pyrit-Demo – {s} – {d:.1} ms je Frame, {d:.0} Bilder/s{s} · {d}x{d} · {d} Chunks, {d:.0} MiB · x {d:.0} y {d:.0} z {d:.0}", .{
                 mode.name(),        frame_ms,
                 shown_fps,
                 if (fg != .off and mode == .native) " (FG braucht TAAU/DLSS)" else fg.label(), rw,
@@ -1890,7 +1890,7 @@ pub fn main(init: std.process.Init) !void {
                 @as(f64, @floatFromInt(st.bytes)) / (1 << 20),
                 sp.pos[0],          sp.pos[1],
                 sp.pos[2],
-            });
+            }, 0);
             _ = W.marshal(W.toplevel.?, wl.toplevel_set_title, null, .{title.ptr});
         }
 

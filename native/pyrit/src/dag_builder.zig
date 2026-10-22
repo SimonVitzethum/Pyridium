@@ -175,7 +175,7 @@ pub const Builder = struct {
     attributes: std.ArrayList(u32) = .empty,
     node_table: NodeTable = .{},
     leaf_table: std.AutoHashMapUnmanaged(u64, u32) = .empty,
-    pending: [max_log2]Pending = [_]Pending{.{}} ** max_log2,
+    pending: [max_log2]Pending = @as([max_log2]Pending, @splat(.{})),
     last_brick: ?u64 = null,
     voxel_count: u64 = 0,
 

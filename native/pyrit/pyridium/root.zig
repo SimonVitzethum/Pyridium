@@ -99,9 +99,9 @@ fn loadExtra() !Extra {
     var lib = oslib.DynLib.open(cudaLibName()) catch return error.NotFound;
     var e: Extra = undefined;
     e.lib = lib;
-    inline for (std.meta.fields(Extra)) |f| {
-        if (comptime std.mem.eql(u8, f.name, "lib")) continue;
-        @field(e, f.name) = lib.lookup(f.type, f.name) orelse return error.NotFound;
+    inline for (@typeInfo(Extra).@"struct".field_names, @typeInfo(Extra).@"struct".field_types) |name, T| {
+        if (comptime std.mem.eql(u8, name, "lib")) continue;
+        @field(e, name) = lib.lookup(T, name) orelse return error.NotFound;
     }
     return e;
 }
@@ -342,8 +342,8 @@ const Out = struct {
     surface_wrap: ?*wl.Proxy = null,
     shm: ?*wl.Proxy = null,
     pool: ?*wl.Proxy = null,
-    bufs: [nbuf]?*wl.Proxy = .{null} ** nbuf,
-    busy: [nbuf]bool = .{false} ** nbuf,
+    bufs: [nbuf]?*wl.Proxy = @splat(null),
+    busy: [nbuf]bool = @splat(false),
     mem: []align(std.heap.page_size_min) u8 = &.{},
     mem_dev: u64 = 0,
     registered: bool = false,

@@ -11,7 +11,7 @@ const testing = std.testing;
 fn expectSameLayout(comptime Z: type, comptime C: type) !void {
     try testing.expectEqual(@sizeOf(Z), @sizeOf(C));
     try testing.expectEqual(@alignOf(Z), @alignOf(C));
-    inline for (std.meta.fields(Z)) |f| {
+    inline for (fields(Z)) |f| {
         if (!@hasField(C, f.name)) {
             std.debug.print("Feld {s}.{s} fehlt im C-Header\n", .{ @typeName(Z), f.name });
             return error.FeldFehlt;
@@ -19,7 +19,7 @@ fn expectSameLayout(comptime Z: type, comptime C: type) !void {
         try testing.expectEqual(@offsetOf(Z, f.name), @offsetOf(C, f.name));
         try testing.expectEqual(@sizeOf(f.type), @sizeOf(@FieldType(C, f.name)));
     }
-    try testing.expectEqual(std.meta.fields(Z).len, std.meta.fields(C).len);
+    try testing.expectEqual(fields(Z).len, fields(C).len);
 }
 
 test "Strukturlayouts" {
@@ -118,20 +118,29 @@ test "Konstanten" {
 test "Funktionssignaturen" {
     @setEvalBranchQuota(100_000);
     var count: usize = 0;
-    inline for (@typeInfo(c).@"struct".decls) |d| {
-        if (comptime !std.mem.startsWith(u8, d.name, "pyr_")) continue;
-        const CF = @TypeOf(@field(c, d.name));
+    inline for (@typeInfo(c).@"struct".decl_names) |dn| {
+        if (comptime !std.mem.startsWith(u8, dn, "pyr_")) continue;
+        const CF = @TypeOf(@field(c, dn));
         if (@typeInfo(CF) != .@"fn") continue;
-        if (!@hasDecl(pyrit, d.name)) {
-            std.debug.print("{s} ist im Header deklariert, aber nicht implementiert\n", .{d.name});
+        if (!@hasDecl(pyrit, dn)) {
+            std.debug.print("{s} ist im Header deklariert, aber nicht implementiert\n", .{dn});
             return error.FunktionFehlt;
         }
         const cf = @typeInfo(CF).@"fn";
-        const zf = @typeInfo(@TypeOf(@field(pyrit, d.name))).@"fn";
-        try testing.expectEqual(cf.params.len, zf.params.len);
-        inline for (cf.params, zf.params) |a, b| try testing.expectEqual(@sizeOf(a.type.?), @sizeOf(b.type.?));
+        const zf = @typeInfo(@TypeOf(@field(pyrit, dn))).@"fn";
+        try testing.expectEqual(cf.param_types.len, zf.param_types.len);
+        inline for (cf.param_types, zf.param_types) |a, b| try testing.expectEqual(@sizeOf(a.?), @sizeOf(b.?));
         try testing.expectEqual(@sizeOf(cf.return_type.?), @sizeOf(zf.return_type.?));
         count += 1;
     }
     try testing.expectEqual(@as(usize, 72), count);
+}
+
+/// Field name/type list (std.meta.fields was removed in Zig 0.17)
+const Field = struct { name: [:0]const u8, type: type };
+fn fields(comptime T: type) [@typeInfo(T).@"struct".field_names.len]Field {
+    const s = @typeInfo(T).@"struct";
+    var out: [s.field_names.len]Field = undefined;
+    for (s.field_names, s.field_types, 0..) |n, t, i| out[i] = .{ .name = n, .type = t };
+    return out;
 }

@@ -193,12 +193,12 @@ pub fn build(b: *std.Build) void {
     const render_exe = b.addExecutable(.{ .name = "pyrit-render", .root_module = demoUserModule(b, "tools/pyrit_render.zig", target, optimize, ptx_files, demo_ptx) });
     b.installArtifact(render_exe);
     const run_render = b.addRunArtifact(render_exe);
-    if (b.args) |a| run_render.addArgs(a);
+    run_render.addPassthruArgs();
     b.step("render", "Bild rendern (GPU): zig build render -- --out bild.ppm").dependOn(&run_render.step);
 
     const crowd = b.addExecutable(.{ .name = "pyrit-entity-bench", .root_module = demoUserModule(b, "tools/entity_bench.zig", target, optimize, ptx_files, demo_ptx) });
     const run_crowd = b.addRunArtifact(crowd);
-    if (b.args) |a| run_crowd.addArgs(a);
+    run_crowd.addPassthruArgs();
     b.step("entity-bench", "Windowless shared HashDAG crowd, GPU animation and frame/CPU timings").dependOn(&run_crowd.step);
     b.step("entity-bench-build", "Build the windowless crowd benchmark").dependOn(&b.addInstallArtifact(crowd, .{}).step);
 
@@ -222,7 +222,7 @@ pub fn build(b: *std.Build) void {
     const demo_exe = b.addExecutable(.{ .name = "pyrit-demo", .root_module = demo_mod });
     b.installArtifact(demo_exe);
     const run_demo = b.addRunArtifact(demo_exe);
-    if (b.args) |a| run_demo.addArgs(a);
+    run_demo.addPassthruArgs();
     b.step("demo", "Demo starten: zig build demo -- --size 1280x720").dependOn(&run_demo.step);
 
     // GPU-Test: nur auf ausdrücklichen Aufruf
@@ -239,8 +239,8 @@ fn cpuModel(comptime arch: std.Target.Cpu.Arch, name: []const u8) *const std.Tar
         .amdgcn => std.Target.amdgcn.cpu,
         else => unreachable,
     };
-    inline for (@typeInfo(cpus).@"struct".decls) |d| {
-        if (std.mem.eql(u8, d.name, name)) return &@field(cpus, d.name);
+    inline for (@typeInfo(cpus).@"struct".decl_names) |d| {
+        if (std.mem.eql(u8, d, name)) return &@field(cpus, d);
     }
     std.debug.panic("unbekannte GPU-Architektur: {s}", .{name});
 }

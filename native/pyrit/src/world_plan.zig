@@ -195,7 +195,7 @@ pub const Plan = struct {
         // Bildschirmmaß: verfeinern, solange ein Voxel zu groß erschiene
         const refine = k.lod > 0 and dist < self.cfg.refine_k * @as(f64, @floatFromInt(@as(u64, 1) << @intCast(k.lod)));
         if (refine and (state == .ready or state == .empty)) {
-            var child_state: [8]?State = .{null} ** 8;
+            var child_state: [8]?State = @splat(null);
             var all_ready = true;
             var i: u32 = 0;
             while (i < 8) : (i += 1) {

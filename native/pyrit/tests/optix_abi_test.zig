@@ -15,7 +15,7 @@ fn expectSameLayout(comptime Z: type, comptime C: type) !void {
         std.debug.print("{s}: Größe {d}/{d}, Ausrichtung {d}/{d}\n", .{ @typeName(Z), @sizeOf(Z), @sizeOf(C), @alignOf(Z), @alignOf(C) });
         return error.LayoutAbweichung;
     }
-    inline for (std.meta.fields(Z)) |f| {
+    inline for (fields(Z)) |f| {
         if (@hasField(C, f.name)) {
             if (@offsetOf(Z, f.name) != @offsetOf(C, f.name)) {
                 std.debug.print("{s}.{s}: Offset {d}/{d}\n", .{ @typeName(Z), f.name, @offsetOf(Z, f.name), @offsetOf(C, f.name) });
@@ -57,7 +57,7 @@ test "OptiX-Strukturen" {
 test "OptiX-Funktionstabelle" {
     @setEvalBranchQuota(100_000);
     try testing.expectEqual(@sizeOf(c.OptixFunctionTable), @sizeOf(optix.FunctionTable));
-    inline for (std.meta.fields(optix.FunctionTable)) |f| {
+    inline for (fields(optix.FunctionTable)) |f| {
         try testing.expectEqual(@offsetOf(c.OptixFunctionTable, f.name), @offsetOf(optix.FunctionTable, f.name));
     }
     try testing.expectEqual(@as(c_int, c.OPTIX_ABI_VERSION), optix.abi_version);
@@ -86,4 +86,13 @@ test "OptiX-Konstanten" {
         .{ pyrit.optix_device.ray_flag_terminate_on_first_hit, c.OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT },
     };
     inline for (pairs) |p| try testing.expectEqual(@as(i64, p[1]), @as(i64, p[0]));
+}
+
+/// Field name/type list (std.meta.fields was removed in Zig 0.17)
+const Field = struct { name: [:0]const u8, type: type };
+fn fields(comptime T: type) [@typeInfo(T).@"struct".field_names.len]Field {
+    const s = @typeInfo(T).@"struct";
+    var out: [s.field_names.len]Field = undefined;
+    for (s.field_names, s.field_types, 0..) |n, t, i| out[i] = .{ .name = n, .type = t };
+    return out;
 }

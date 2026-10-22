@@ -102,9 +102,9 @@ const ViewSlot = struct {
     /// Belichtungszustand (bleibt über Frames stehen)
     fx_buf: [2]cuda.CUdeviceptr = .{ 0, 0 },
     fx_mvd: cuda.CUdeviceptr = 0,
-    fx_bloom: [8]cuda.CUdeviceptr = .{0} ** 8,
-    fx_bloom_w: [8]u32 = .{0} ** 8,
-    fx_bloom_h: [8]u32 = .{0} ** 8,
+    fx_bloom: [8]cuda.CUdeviceptr = @splat(0),
+    fx_bloom_w: [8]u32 = @splat(0),
+    fx_bloom_h: [8]u32 = @splat(0),
     fx_levels: u32 = 0,
     fx_expose: cuda.CUdeviceptr = 0,
     fx_w: u32 = 0,
@@ -630,10 +630,10 @@ pub const Context = struct {
         try self.check(self.drv.cuModuleGetFunction(&self.fn_edit_compact, self.module, "pyr_k_edit_compact"), "cuModuleGetFunction");
         try self.check(self.drv.cuModuleGetFunction(&self.fn_edit_append, self.module, "pyr_k_edit_append"), "cuModuleGetFunction");
         if (self.drv.cuFuncLoad) |load| {
-            inline for (std.meta.fields(Context)) |field| {
-                if (comptime std.mem.startsWith(u8, field.name, "fn_") and field.type == cuda.CUfunction) {
-                    if (@field(self, field.name) != null)
-                        try self.check(load(@field(self, field.name)), "cuFuncLoad");
+            inline for (@typeInfo(Context).@"struct".field_names, @typeInfo(Context).@"struct".field_types) |name, F| {
+                if (comptime std.mem.startsWith(u8, name, "fn_") and F == cuda.CUfunction) {
+                    if (@field(self, name) != null)
+                        try self.check(load(@field(self, name)), "cuFuncLoad");
                 }
             }
         }
@@ -783,7 +783,7 @@ pub const Context = struct {
     pub fn logf(self: *Context, level: i32, comptime fmt: []const u8, args: anytype) void {
         const f = self.log_fn orelse return;
         var buf: [512]u8 = undefined;
-        const s = std.fmt.bufPrintZ(&buf, fmt, args) catch return;
+        const s = std.mem.printSentinel(&buf, fmt, args, 0) catch return;
         f(self.log_user, level, s.ptr);
     }
 
@@ -2305,7 +2305,7 @@ pub const Context = struct {
     }
 
     fn materialsWith(self: *const Context, flag: u32) types.MaterialMask {
-        var m = [_]u64{0} ** (types.max_materials / 64);
+        var m = @as([(types.max_materials / 64)]u64, @splat(0));
         for (self.materials, 0..) |mat, i| {
             if (mat.flags & flag != 0) m[i >> 6] |= @as(u64, 1) << @intCast(i & 63);
         }
@@ -3434,13 +3434,13 @@ pub const Context = struct {
         defer self.gpa.free(attrs);
         _ = self.drv.cuMemcpyDtoH_v2(attrs.ptr, self.attr_pool, attr_hi * 4);
         inline for (.{ .{ ".nodes", std.mem.sliceAsBytes(nodes) }, .{ ".leaves", std.mem.sliceAsBytes(leaves) }, .{ ".attrs", std.mem.sliceAsBytes(attrs) } }) |f| {
-            const path = std.fmt.bufPrintZ(&buf, "{s}{s}", .{ prefix, f[0] }) catch return;
+            const path = std.mem.printSentinel(&buf, "{s}{s}", .{ prefix, f[0] }, 0) catch return;
             if (std.c.fopen(path, "wb")) |fp| {
                 _ = std.c.fwrite(f[1].ptr, 1, f[1].len, fp);
                 _ = std.c.fclose(fp);
             }
         }
-        const path = std.fmt.bufPrintZ(&buf, "{s}.geos", .{prefix}) catch return;
+        const path = std.mem.printSentinel(&buf, "{s}.geos", .{prefix}, 0) catch return;
         if (std.c.fopen(path, "wb")) |fp| {
             const bytes = std.mem.sliceAsBytes(geos.items);
             _ = std.c.fwrite(bytes.ptr, 1, bytes.len, fp);
@@ -3484,12 +3484,12 @@ pub const Context = struct {
 };
 
 pub const GpuTiming = struct {
-    ev: [512]cuda.CUevent = .{null} ** 512,
+    ev: [512]cuda.CUevent = @splat(null),
     names: [512][]const u8 = undefined,
     n: usize = 0,
     frames: u32 = 0,
     sum_names: [32][]const u8 = undefined,
-    sum_ms: [32]f64 = .{0} ** 32,
+    sum_ms: [32]f64 = @splat(0),
     sums: usize = 0,
 
     fn add(t: *GpuTiming, name: []const u8, ms: f32) void {
@@ -3591,7 +3591,7 @@ test "geometry memory groups isolate worlds without double-counting shared DAG b
     // No driver calls: only CPU bookkeeping is used by this query.
     var ctx: Context = undefined;
     ctx.geometries = &slots;
-    ctx.batches = .{ .items = &batches, .capacity = batches.len };
+    ctx.batches = .{ .items = &batches, .capacity = batches.len, .pointer_stability = .{} };
     const a = try ctx.geometryMemory(encodeHandle(0, 1));
     const b = try ctx.geometryMemory(encodeHandle(1, 1));
     const other = try ctx.geometryMemory(encodeHandle(2, 1));

@@ -143,8 +143,8 @@ pub const Feature = struct {
     out_w: u32,
     out_h: u32,
     handle: ?*Handle = null,
-    arrays: [slot_count]cuda.CUarray = .{null} ** slot_count,
-    tex: [slot_count]cuda.CUtexObject = .{0} ** slot_count,
+    arrays: [slot_count]cuda.CUarray = @splat(null),
+    tex: [slot_count]cuda.CUtexObject = @splat(0),
     /// Ausgang zusätzlich als Surface (NGX schreibt dorthin)
     out_surf: u64 = 0,
     /// Ergebnis linear (Ausgabeauflösung, [4]f32)

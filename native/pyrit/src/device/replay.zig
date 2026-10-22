@@ -137,8 +137,8 @@ pub fn primaryPass(p: *const types.RenderParams, rp: *const types.ReplayParams, 
 }
 
 inline fn same(a: types.ReplayRay, b: types.ReplayRay) bool {
-    const x: [10]u32 = @bitCast(a);
-    const y: [10]u32 = @bitCast(b);
+    const x: *const [10]u32 = @ptrCast(&a);
+    const y: *const [10]u32 = @ptrCast(&b);
     inline for (0..10) |q| if (x[q] != y[q]) return false;
     return true;
 }

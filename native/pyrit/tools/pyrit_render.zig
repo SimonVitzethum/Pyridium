@@ -1007,7 +1007,7 @@ fn renderWorld(init: std.process.Init, ctx: ?*anyopaque, o: WorldOptions) !void 
                 // Kanten betrifft nur wenige Prozent der Pixel und geht im
                 // Mittelwert unter. Deshalb zusätzlich zählen, wie viele
                 // Pixel sich deutlich ändern, und wie stark die stärksten.
-                var hist = [_]u32{0} ** 256;
+                var hist = @as([256]u32, @splat(0));
                 for (cur_px, prev_px) |a, b| {
                     var pmax: u32 = 0;
                     inline for (0..3) |k| {

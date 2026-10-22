@@ -26,7 +26,7 @@ pub const Config = struct {
     fallback_len: usize = 0,
     cache: [1024]u8 = undefined,
     cache_len: usize = 0,
-    options: [max_options]f32 = .{0} ** max_options,
+    options: [max_options]f32 = @splat(0),
     /// Meldung des letzten Baus (Fehler oder Hinweis), für Java/Log
     message: [4096]u8 = undefined,
     message_len: usize = 0,
@@ -78,7 +78,7 @@ fn setActive(name: []const u8) void {
 
 fn readFile(gpa: std.mem.Allocator, path: []const u8) ?[]u8 {
     var zbuf: [1100]u8 = undefined;
-    const z = std.fmt.bufPrintZ(&zbuf, "{s}", .{path}) catch return null;
+    const z = std.mem.printSentinel(&zbuf, "{s}", .{path}, 0) catch return null;
     const f = std.c.fopen(z.ptr, "rb") orelse return null;
     defer _ = std.c.fclose(f);
     var list: std.ArrayList(u8) = .empty;
@@ -96,7 +96,7 @@ fn readFile(gpa: std.mem.Allocator, path: []const u8) ?[]u8 {
 
 fn writeFile(path: []const u8, data: []const u8) void {
     var zbuf: [1100]u8 = undefined;
-    const z = std.fmt.bufPrintZ(&zbuf, "{s}", .{path}) catch return;
+    const z = std.mem.printSentinel(&zbuf, "{s}", .{path}, 0) catch return;
     const f = std.c.fopen(z.ptr, "wb") orelse return;
     defer _ = std.c.fclose(f);
     _ = std.c.fwrite(data.ptr, 1, data.len, f);
@@ -219,7 +219,7 @@ fn compileSource(gpa: std.mem.Allocator, name: []const u8, body: []const u8, sca
     defer gpa.free(src);
     var prog: NvrtcProgram = null;
     var name_z: [300]u8 = undefined;
-    const nz = std.fmt.bufPrintZ(&name_z, "{s}.cu", .{name}) catch return null;
+    const nz = std.mem.printSentinel(&name_z, "{s}.cu", .{name}, 0) catch return null;
     if (nv.create(&prog, src.ptr, nz.ptr, 0, null, null) != 0) {
         setMessage("nvrtcCreateProgram fehlgeschlagen", .{});
         return null;
@@ -237,7 +237,7 @@ fn compileSource(gpa: std.mem.Allocator, name: []const u8, body: []const u8, sca
     opts[n_opts] = "--use_fast_math";
     n_opts += 1;
     if (dir) |d| {
-        const inc = std.fmt.bufPrintZ(&inc_buf, "--include-path={s}/stages", .{d}) catch return null;
+        const inc = std.mem.printSentinel(&inc_buf, "--include-path={s}/stages", .{d}, 0) catch return null;
         opts[n_opts] = inc.ptr;
         n_opts += 1;
     }

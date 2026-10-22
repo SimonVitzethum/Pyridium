@@ -63,14 +63,14 @@ pub const CUDA_EXTERNAL_MEMORY_HANDLE_DESC = extern struct {
     },
     size: u64,
     flags: c_uint,
-    reserved: [16]c_uint = .{0} ** 16,
+    reserved: [16]c_uint = @splat(0),
 };
 
 pub const CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC = extern struct {
     offset: u64,
     arrayDesc: CUDA_ARRAY3D_DESCRIPTOR,
     numLevels: c_uint,
-    reserved: [16]c_uint = .{0} ** 16,
+    reserved: [16]c_uint = @splat(0),
 };
 
 pub const CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC = extern struct {
@@ -80,7 +80,7 @@ pub const CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC = extern struct {
         win32: extern struct { handle: ?*anyopaque, name: ?*const anyopaque },
     },
     flags: c_uint,
-    reserved: [16]c_uint = .{0} ** 16,
+    reserved: [16]c_uint = @splat(0),
 };
 
 /// Signal- und Warteparameter: nur der Zähler der Timeline-Semaphore zählt
@@ -89,9 +89,9 @@ pub const CUDA_EXTERNAL_SEMAPHORE_PARAMS = extern struct {
     nv_sci_sync: u64 = 0,
     keyed_mutex_key: u64 = 0,
     keyed_mutex_timeout: c_uint = 0,
-    reserved_params: [11]c_uint = .{0} ** 11,
+    reserved_params: [11]c_uint = @splat(0),
     flags: c_uint = 0,
-    reserved: [16]c_uint = .{0} ** 16,
+    reserved: [16]c_uint = @splat(0),
 };
 
 pub const CUDA_RESOURCE_DESC = extern struct {
@@ -253,12 +253,12 @@ fn openFirst(names: []const []const u8, root: ?[]const u8) ?oslib.DynLib {
 fn resolve(comptime T: type, lib: *oslib.DynLib) error{NotFound}!T {
     var out: T = undefined;
     out.lib = lib.*;
-    inline for (std.meta.fields(T)) |f| {
-        if (comptime std.mem.eql(u8, f.name, "lib")) continue;
-        if (comptime @typeInfo(f.type) == .optional) {
-            @field(out, f.name) = out.lib.lookup(@typeInfo(f.type).optional.child, f.name);
+    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |name, F| {
+        if (comptime std.mem.eql(u8, name, "lib")) continue;
+        if (comptime @typeInfo(F) == .optional) {
+            @field(out, name) = out.lib.lookup(@typeInfo(F).optional.child, name);
         } else {
-            @field(out, f.name) = out.lib.lookup(f.type, f.name) orelse return error.NotFound;
+            @field(out, name) = out.lib.lookup(F, name) orelse return error.NotFound;
         }
     }
     return out;

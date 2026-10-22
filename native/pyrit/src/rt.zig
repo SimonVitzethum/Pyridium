@@ -212,7 +212,7 @@ pub const Rt = struct {
         for (self.groups) |g| {
             var s = optix.StackSizes{};
             try self.check(ft.optixProgramGroupGetStackSize(g, &s, self.pipeline), "optixProgramGroupGetStackSize");
-            inline for (std.meta.fields(optix.StackSizes)) |f| @field(m, f.name) = @max(@field(m, f.name), @field(s, f.name));
+            inline for (@typeInfo(optix.StackSizes).@"struct".field_names) |name| @field(m, name) = @max(@field(m, name), @field(s, name));
         }
         const continuation = m.cssRG + @max(@max(m.cssCH, m.cssMS), m.cssIS + m.cssAH);
         try self.check(ft.optixPipelineSetStackSize(self.pipeline, 0, 0, continuation, 2), "optixPipelineSetStackSize");
@@ -551,10 +551,10 @@ pub const Rt = struct {
         params.render = p.*;
         const fn_pass = if (gi) c.fn_replay_gi else c.fn_replay_render;
         const stats = std.c.getenv("PYRIT_REPLAY_STATS") != null;
-        var per_pass = [_]u64{0} ** 16;
-        var re_req = [_]u64{0} ** 16;
-        var over = [_]u64{0} ** 16;
-        var by_slot = [_]u64{0} ** types.replay_slots;
+        var per_pass = @as([16]u64, @splat(0));
+        var re_req = @as([16]u64, @splat(0));
+        var over = @as([16]u64, @splat(0));
+        var by_slot = @as([types.replay_slots]u64, @splat(0));
         const primary_pre = std.c.getenv("PYRIT_REPLAY_NOPRIMARY") == null;
         const per_pass_timing = std.c.getenv("PYRIT_GPU_TIMING_PASSES") != null;
         const pass_names = [_][]const u8{ "Bild D0", "Bild D1", "Bild D2", "Bild D3", "Bild D4" };

@@ -148,8 +148,8 @@ const DlssGVk = struct {
     /// Ring aus Befehlspuffern: mehr als Zwischenbilder je Frame (6x = 5),
     /// sonst wartete der Host beim dritten Aufruf auf den ersten – und der
     /// läuft erst nach dem ganzen Frame auf der GPU
-    cmds: [ring_size]c.VkCommandBuffer = .{null} ** ring_size,
-    fences: [ring_size]c.VkFence = .{null} ** ring_size,
+    cmds: [ring_size]c.VkCommandBuffer = @splat(null),
+    fences: [ring_size]c.VkFence = @splat(null),
     ring: u32 = 0,
     sem: c.VkSemaphore = null,
     sem_cuda: cuda.CUexternalSemaphore = null,
@@ -281,9 +281,9 @@ const DlssGVk = struct {
             .ppEnabledExtensionNames = &names,
         };
         try vkCheck(self.vk.vkCreateDevice.?(self.pd, &dci, null, &self.device), "vkCreateDevice");
-        inline for (std.meta.fields(Vk)) |f| {
-            if (@field(self.vk, f.name) == null) {
-                @field(self.vk, f.name) = @ptrCast(self.vk.vkGetDeviceProcAddr.?(self.device, f.name ++ ""));
+        inline for (@typeInfo(Vk).@"struct".field_names) |name| {
+            if (@field(self.vk, name) == null) {
+                @field(self.vk, name) = @ptrCast(self.vk.vkGetDeviceProcAddr.?(self.device, name ++ ""));
             }
         }
         self.vk.vkGetDeviceQueue.?(self.device, self.qfi, 0, &self.queue);

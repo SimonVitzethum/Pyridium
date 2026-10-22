@@ -90,10 +90,10 @@ test "replay writes only resolved/final output and diagnostics are opt-in" {
     p.hits = @intFromPtr(&output);
     var rays = std.mem.zeroes([types.replay_slots]types.ReplayRay);
     var hits = std.mem.zeroes([types.replay_slots]types.ReplayHit);
-    var states = [_]u32{0} ** types.replay_slots;
+    var states = @as([types.replay_slots]u32, @splat(0));
     var done = [_]u32{0};
-    var list = [_]u32{0} ** types.replay_slots;
-    var count = [_]u32{0} ** (4 + types.replay_slots);
+    var list = @as([types.replay_slots]u32, @splat(0));
+    var count = @as([(4 + types.replay_slots)]u32, @splat(0));
     var rp = std.mem.zeroes(types.ReplayParams);
     rp.rays = @intFromPtr(&rays);
     rp.hits = @intFromPtr(&hits);
@@ -498,7 +498,7 @@ test "Strahl-Flags: any_hit, no_attribute, Masken, tmax" {
 
 test "DAG-Bau über die C-API" {
     const n = 16;
-    var dense = [_]u32{0} ** (n * n * n);
+    var dense = @as([(n * n * n)]u32, @splat(0));
     var pts: std.ArrayList(common.api.Voxel) = .empty;
     defer pts.deinit(gpa);
     for (0..n) |z| for (0..n) |y| for (0..n) |x| {
@@ -693,7 +693,7 @@ test "Minecraft texturing: flat relief and side-specific mip footprint" {
     // Independent expected result: one world unit/pixel covers a whole side
     // tile, so its 1x1 mip (blue), not its red base level, must be used.
     const red = [4]u8{ 255, 0, 0, 255 };
-    var side = [_][4]u8{red} ** 85;
+    var side = @as([85][4]u8, @splat(red));
     side[84] = .{ 0, 0, 255, 255 };
     textures[1] = .{ .data = @intFromPtr(&red), .width = 1, .height = 1, .levels = 1, .reserved_tex_data = 0 };
     textures[2] = .{ .data = @intFromPtr(&side), .width = 8, .height = 8, .levels = 4, .reserved_tex_data = 0 };
@@ -711,11 +711,11 @@ test "Minecraft face atlases: six directions, tint, LabPBR F0/metal/emission/AO"
     m.normal_texture = 2;
     m.side_texture = 3;
     // One texel per face deliberately tests the coarsest legal tile mip.
-    var colors = [_][4]u8{.{ 0, 0, 0, 255 }} ** 12;
+    var colors = @as([12][4]u8, @splat(.{ 0, 0, 0, 255 }));
     for (0..6) |f| colors[f][0] = @intCast(20 + f * 20);
     colors[9] = .{ 0, 255, 0, 255 }; // only UP has a biome-tinted contribution
-    const normals = [_][4]u8{.{ 128, 128, 128, 255 }} ** 6;
-    var specs = [_][4]u8{.{ 128, 51, 160, 0 }} ** 6;
+    const normals = @as([6][4]u8, @splat(.{ 128, 128, 128, 255 }));
+    var specs = @as([6][4]u8, @splat(.{ 128, 51, 160, 0 }));
     specs[1] = .{ 255, 255, 0, 254 }; // metallic/emissive EAST
     const textures = [_]types.TextureData{
         std.mem.zeroes(types.TextureData),
@@ -748,12 +748,12 @@ test "Minecraft face atlases: six directions, tint, LabPBR F0/metal/emission/AO"
 test "Minecraft leaf alpha: DAG and RT subtree use the identical real texel mask" {
     var h = try common.buildSceneDag(gpa, 3);
     defer h.deinit(gpa);
-    var m = [_]types.Material{pyrit.context.Context.defaultMaterial()} ** 256;
+    var m = @as([256]types.Material, @splat(pyrit.context.Context.defaultMaterial()));
     for (&m) |*mat| {
         mat.flags = types.material_cutout | types.material_face_atlas;
         mat.texture = 1;
     }
-    var rgba = [_][4]u8{.{ 255, 255, 255, 255 }} ** (2 * 2 * 12);
+    var rgba = @as([(2 * 2 * 12)][4]u8, @splat(.{ 255, 255, 255, 255 }));
     // Entire WEST tile transparent, all other faces opaque. No procedural
     // hash, voxel coordinate, RGB565 tint or RT-subtree base may alter this.
     for (rgba[0..4]) |*p| p[3] = 0;
@@ -765,7 +765,7 @@ test "Minecraft leaf alpha: DAG and RT subtree use the identical real texel mask
     scene.materials = @intFromPtr(&m);
     scene.textures = @intFromPtr(&textures);
     scene.texture_count = textures.len;
-    var mask = [_]u64{std.math.maxInt(u64)} ** (types.max_materials / 64);
+    var mask = @as([(types.max_materials / 64)]u64, @splat(std.math.maxInt(u64)));
     var g = h.device();
     g.cut_scene = &scene;
     const o = vec.Vec3{ -1, 2.25, 2.75 };
@@ -817,8 +817,8 @@ test "Nachbearbeitung: temporale Akkumulation, À-trous, Tonemapping" {
     var color: [n]V4 = undefined;
     var normal: [n]V4 = undefined;
     var albedo: [n]V4 = undefined;
-    var motion = [_][2]f32{.{ 0, 0 }} ** n;
-    var hits = [_]types.Hit{.{ .t = 1, .instance = 0, .attribute = 1, .meta = 0 }} ** n;
+    var motion = @as([n][2]f32, @splat(.{ 0, 0 }));
+    var hits = @as([n]types.Hit, @splat(.{ .t = 1, .instance = 0, .attribute = 1, .meta = 0 }));
     // interne Puffer der Nachbearbeitung liegen halbgenau
     const H4 = [4]f16;
     var hist = [2][n]H4{ undefined, undefined };
@@ -926,8 +926,8 @@ test "Nachbearbeitung: varianzgeführter Filter entrauscht dunkle Flächen" {
     // Bewegung um genau ein Pixel senkrecht: der Verlauf bleibt kurz wie bei
     // bewegter Kamera (steht das Bild, darf er länger werden), und das
     // Muster (links dunkel, rechts hell) verschiebt sich dabei nicht.
-    var motion = [_][2]f32{.{ 0, 1 }} ** n;
-    var hits = [_]types.Hit{.{ .t = 1, .instance = 0, .attribute = 1, .meta = 0 }} ** n;
+    var motion = @as([n][2]f32, @splat(.{ 0, 1 }));
+    var hits = @as([n]types.Hit, @splat(.{ .t = 1, .instance = 0, .attribute = 1, .meta = 0 }));
     var hist = [2][n]H4{ undefined, undefined };
     var hist_n = [2][n]H4{ undefined, undefined };
     var tmp = [2][n]H4{ undefined, undefined };
@@ -1320,7 +1320,7 @@ test "GPU-Bau im Chunk-Batch = Einzelbau je Chunk" {
     // Segmente: Chunk c enthält eine Kugel mit anderem Radius; Chunk 3 bleibt leer
     const vox = try gpa.alloc([4]u32, k * cap);
     defer gpa.free(vox);
-    var cnt = [_]u32{0} ** k;
+    var cnt = @as([k]u32, @splat(0));
     for (0..k) |c| {
         if (c == 3) continue;
         const r: f32 = 6 + 2 * @as(f32, @floatFromInt(c));
@@ -1339,7 +1339,7 @@ test "GPU-Bau im Chunk-Batch = Einzelbau je Chunk" {
     var roots: [k]u32 = undefined;
     var first: [k]u32 = undefined;
     var prim: [k]u32 = undefined;
-    var offs = [_]u32{0} ** (k + 1);
+    var offs = @as([(k + 1)]u32, @splat(0));
     for (0..k) |c| offs[c + 1] = offs[c] + cnt[c];
     var b = try gpu_build.buildChunks(e, log2, 4, .{ .count = k, .capacity = cap, .voxels = @intFromPtr(vox.ptr), .offsets = @intFromPtr(&offs), .total = offs[k] }, .{ .roots = &roots, .first_voxel = &first, .first_prim = &prim });
     defer b.free(e);

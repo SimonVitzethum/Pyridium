@@ -122,7 +122,7 @@ fn texture(ctx: ?*anyopaque, rgba: []const u8, w: u32, h: u32) u32 {
 /// Flip EACH face, not the atlas: face indices must stay unchanged.
 fn faceTexture(ctx: ?*anyopaque, src: [*]const u8, size: u32, count: u32, linear_color: bool) !u32 {
     const bytes = @as(usize, size) * size * 4;
-    var indices = [_]u32{0} ** 12;
+    var indices = @as([12]u32, @splat(0));
     for (0..count) |face| {
         const tile = try flipped(src + face * bytes, size, size);
         defer gpa.free(tile);

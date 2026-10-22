@@ -216,7 +216,7 @@ test "MagicaVoxel-Import" {
     try d.appendSlice(gpa, "RGBA");
     try w.u32le(&d, gpa, 1024);
     try w.u32le(&d, gpa, 0);
-    var pal = [_]u8{0} ** 1024;
+    var pal = @as([1024]u8, @splat(0));
     pal[0..4].* = .{ 255, 0, 0, 255 }; // Index 1
     try d.appendSlice(gpa, &pal);
 
