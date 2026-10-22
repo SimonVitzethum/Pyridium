@@ -59,9 +59,61 @@ __device__ int findOnGroundY(int x, int yStart, int z, int layerToPlaceOn, int e
     return 0x7fffffff;
 }
 
+// lockstep warp, constant count: every layer round draws exactly 2 steps per column (in_square-like ox, oz), so lane i of a round starts at
+// stream offset 2 i (jump-ahead); the column scans run in parallel and the outputs are appended in Vanilla's order (ballot prefix).
+__device__ __noinline__ int modEveryLayerCollect(FCtx& c, const int* m, int x, int z, unsigned int* out)
+{
+    const int lane = laneId();
+    const int n = gFT[m[1] * PV_NODE + 1];
+    int nOut = 0;
+    int layer = 0;
+    bool foundAny;
+    do {
+        foundAny = false;
+        for (int b = 0; b < n; b += 32) {
+            WRand mine = c.r;
+            xoJump(mine, (unsigned int)(2 * lane));
+            bool found = false;
+            unsigned int e = 0;
+            if (b + lane < n) {
+                int ox = rNextInt(mine, 16);
+                int oz = rNextInt(mine, 16);
+                int px = ox + x, pz = oz + z;
+                int py = findOnGroundY(px, getHeight(HM_MB, px, pz), pz, layer, m[2], m[3]);
+                if (py != 0x7fffffff) {
+                    found = true;
+                    e = (unsigned int)(ox | (oz << 4)) | ((unsigned int)(py - gFC[FC_MINY]) << 8);
+                }
+            }
+            unsigned int mk = __ballot_sync(WFULL, found);
+            int at = nOut + __popc(mk & ((1u << lane) - 1u));
+            if (found && at < EVERY_LAYER_CAP) out[at] = e;
+            nOut += __popc(mk);
+            if (nOut > EVERY_LAYER_CAP) nOut = EVERY_LAYER_CAP;
+            foundAny |= mk != 0;
+            int cnt = n - b < 32 ? n - b : 32;
+            xoJump(c.r, (unsigned int)(2 * cnt));
+            __syncwarp();
+        }
+        layer++;
+    } while (foundAny);
+    return nOut;
+}
+
 // out of line: the collection buffer must only occupy stack while this modifier runs
 __device__ __noinline__ bool modEveryLayer(FCtx& c, const int* pf, int k, const int* m, int x, int y, int z)
 {
+    if (!c.par && gFT[m[1] * PV_NODE] == 0) {
+        ArenaScope as(c);
+        unsigned int* out = aAlloc(c, EVERY_LAYER_CAP);
+        int nOut = modEveryLayerCollect(c, m, x, z, out);
+        bool any = false;
+        for (int i = 0; i < nOut; i++) {
+            unsigned int e = out[i];
+            any |= placeRec(c, pf, k + 1, x + (int)(e & 15), (int)(e >> 8) + gFC[FC_MINY], z + (int)((e >> 4) & 15));
+        }
+        return any;
+    }
     // collect every output first (Vanilla's modifier computes them all before any is placed); packed: dx(4) dz(4) y-minY(24)
     ArenaScope as(c);
     unsigned int* out = aAlloc(c, EVERY_LAYER_CAP);

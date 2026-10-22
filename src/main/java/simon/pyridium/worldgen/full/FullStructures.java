@@ -66,7 +66,9 @@ public final class FullStructures implements AutoCloseable {
                     t.sets.set(b + StructureTables.SET_ENV_INTS, 0);
                 }
             }
-            StructureGpu sg = new StructureGpu(gpu, t, ExactTerrainPipeline.JAR, "wg_struct_envfill", 1024, 1 << 14, 1 << 18,
+            // own CudaCompute (own non-blocking stream in the same context): structure regions are generated ahead, overlapping the tile work
+            CudaCompute sgpu = Boolean.parseBoolean(System.getProperty("pyridium.structStream", "true")) ? CudaCompute.create() : null;
+            StructureGpu sg = new StructureGpu(sgpu != null ? sgpu : gpu, t, ExactTerrainPipeline.JAR, "wg_struct_envfill", 1024, 1 << 14, 1 << 18,
                     Integer.getInteger("pyridium.structSlots", 1024), 1 << 19, Integer.getInteger("pyridium.structEnvInts", 40_000_000));
             StructureEnv env = new StructureEnv(sg, ExactTerrainPipeline.JAR, rs, settings, eb, 24L << 20);
             sg.solveRingsAsync(env);
@@ -88,9 +90,73 @@ public final class FullStructures implements AutoCloseable {
         return ((long) rx << 32) ^ (rz & 0xffffffffL);
     }
 
+    /** Region being generated ahead on the structure stream (Long.MIN_VALUE: none), see {@link #prefetch}. */
+    private long pending = Long.MIN_VALUE;
+
+    /** Waits for the region generated ahead and accounts for it (call before anything reads the arena). */
+    private void finishPending() {
+        if (pending == Long.MIN_VALUE) return;
+        long k = pending;
+        pending = Long.MIN_VALUE;
+        sg.sync();
+        if (env.overflow) {
+            int cx0 = (int) (k >> 32) * SBC, cz0 = (int) k * SBC, h = SBC / 2;
+            generateRect(cx0, cz0, h, h);
+            generateRect(cx0 + h, cz0, SBC - h, h);
+            generateRect(cx0, cz0 + h, h, SBC - h);
+            generateRect(cx0 + h, cz0 + h, SBC - h, SBC - h);
+        }
+        done.add(k);
+        checkArena();
+    }
+
+    /**
+     * Starts generating, on the structure stream (own CudaCompute, same context), one not yet generated region the chunk rectangle
+     * (cx0, cz0, w x d chunks, widened by its own size: the neighbouring tiles) will need. Call when nothing reads the arena until the next
+     * {@link #prepare} (after the terrain of a tile: features and output do not read structures); the structure kernels then overlap with them.
+     */
+    public void prefetch(int cx0, int cz0, int w, int d) {
+        try {
+            finishPending();
+            long span = SBC * 16L;
+            int bx0 = (cx0 - w) * 16 - reach, bx1 = (cx0 + 2 * w) * 16 + reach, bz0 = (cz0 - d) * 16 - reach, bz1 = (cz0 + 2 * d) * 16 + reach;
+            int cxm = cx0 + w / 2, czm = cz0 + d / 2;
+            long best = Long.MIN_VALUE;
+            long bestDist = Long.MAX_VALUE;
+            for (int rz = (int) Math.floorDiv(bz0, span); rz <= (int) Math.floorDiv(bz1, span); rz++)
+                for (int rx = (int) Math.floorDiv(bx0, span); rx <= (int) Math.floorDiv(bx1, span); rx++) {
+                    long k = key(rx, rz);
+                    if (done.contains(k)) continue;
+                    long dx = (long) rx * SBC + SBC / 2 - cxm, dz = (long) rz * SBC + SBC / 2 - czm;
+                    if (dx * dx + dz * dz < bestDist) {
+                        bestDist = dx * dx + dz * dz;
+                        best = k;
+                    }
+                }
+            if (best == Long.MIN_VALUE || needReset) return;
+            sg.generateAsync((int) (best >> 32) * SBC, (int) best * SBC, SBC, SBC, env);
+            pending = best;
+        } catch (Throwable e) {
+            LOG.error("GPU-Vollchunk: Strukturregion vorausberechnen", e);
+            pending = Long.MIN_VALUE;
+        }
+    }
+
+    private void checkArena() {
+        int[] st = sg.arenaState();
+        if (st[2] != 0 || st[4] != 0 || st[0] >= sg.capStart || st[1] >= sg.capPieces) {
+            LOG.warn("GPU-Vollchunk: Strukturarena voll, geleert");
+            sg.reset();
+            done.clear();
+        } else if (st[1] > sg.capPieces * 0.8 || st[0] > sg.capStart * 0.8) {
+            needReset = true;
+        }
+    }
+
     /** Regionen fuer die Chunks (Block-Minima chunkXZ, n Chunks) bereitstellen; synchron, im Stream der Pipeline */
     public void prepare(int n, int[] chunkXZ) {
         try {
+            finishPending();
             LongOpenHashSet need = new LongOpenHashSet();
             long span = SBC * 16L;
             for (int c = 0; c < n; c++) {
@@ -111,16 +177,7 @@ public final class FullStructures implements AutoCloseable {
                 any = true;
             }
             if (any && Boolean.getBoolean("pyridium.structLog")) logStarts();
-            if (any) {
-                int[] st = sg.arenaState();
-                if (st[2] != 0 || st[4] != 0 || st[0] >= sg.capStart || st[1] >= sg.capPieces) {
-                    LOG.warn("GPU-Vollchunk: Strukturarena voll, geleert");
-                    sg.reset();
-                    done.clear();
-                } else if (st[1] > sg.capPieces * 0.8 || st[0] > sg.capStart * 0.8) {
-                    needReset = true;
-                }
-            }
+            if (any) checkArena();
         } catch (Throwable e) {
             LOG.error("GPU-Vollchunk: Strukturregionen", e);
         }
@@ -186,6 +243,10 @@ public final class FullStructures implements AutoCloseable {
 
     @Override
     public void close() {
+        try {
+            finishPending();
+        } catch (Throwable ignored) {
+        }
         env.close();
         sg.close();
     }

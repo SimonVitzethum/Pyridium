@@ -29,6 +29,8 @@ const MOD_ENV_SCAN = 25;
 const FT_SIMPLE_BLOCK = 0x110;
 const SP_SIMPLE = 0;
 const SP_WEIGHTED = 1;
+const SP_NOISE = 5;
+const SP_DUAL = 7;
 const PV_NODE = 8;
 
 const Table = struct {
@@ -79,7 +81,7 @@ const Table = struct {
         if (ty != FT_SIMPLE_BLOCK) return null;
         const prov = t.at(@as(i64, feat) + 1) orelse return null;
         return switch (t.at(prov) orelse return null) {
-            SP_SIMPLE => 0,
+            SP_SIMPLE, SP_NOISE, SP_DUAL => 0,      // noise providers read noise only, no random draws
             SP_WEIGHTED => 1,
             else => null,
         };

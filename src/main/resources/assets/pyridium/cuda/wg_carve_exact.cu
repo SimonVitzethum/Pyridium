@@ -38,25 +38,24 @@ __device__ __forceinline__ int chunkIndex(int cx, int cz)
 struct Skip {
     int mode;
     double floorLevel;
+    float floorLevelF;
     const float* width;     // canyon: per y index (local memory)
     int minGenY;
     int sx, sz;             // source chunk: Vanilla only lets sources within 8 chunks of the target chunk carve into it
 };
 
-__device__ __forceinline__ bool shouldSkip(const Skip& s, double xd, double yd, double zd, int y)
+// FP32 (Vanilla: double; the coordinates are relative to the ellipsoid, so only blocks within float rounding of the surface can differ)
+__device__ __forceinline__ bool shouldSkip(const Skip& s, float xd, float yd, float zd, int y)
 {
     if (s.mode == 0) {
-        if (yd <= s.floorLevel) return true;
-        double a = xd * xd;
-        double b = yd * yd;
-        double c = zd * zd;
-        return a + b + c >= 1.0;
+        if (yd <= s.floorLevelF) return true;
+        return xd * xd + yd * yd + zd * zd >= 1.0f;
     }
     int yIndex = y - s.minGenY;
-    double w = (double)s.width[yIndex - 1];
-    double q = xd * xd + zd * zd;
-    double r = yd * yd / 6.0;
-    return q * w + r >= 1.0;
+    float w = s.width[yIndex - 1];
+    float q = xd * xd + zd * zd;
+    float r = yd * yd / 6.0f;
+    return q * w + r >= 1.0f;
 }
 
 // WorldCarver.carveEllipsoid, scattered into every batch chunk the ellipsoid touches
@@ -73,12 +72,14 @@ __device__ void carveEllipsoid(double x, double y, double z, double hr, double v
     if (x1 < gCfg[7] || x0 >= gCfg[9] || z1 < gCfg[8] || z0 >= gCfg[10]) return;
     // lockstep warp: the columns of the ellipsoid are split over the lanes (mask bits are ORed, order does not matter)
     const int nzc = z1 - z0 + 1, ncol = (x1 - x0 + 1) * nzc;
+    const float hrf = (float)hr, vrf = (float)vr;
+    const float bx = (float)((double)x0 + 0.5 - x), bz = (float)((double)z0 + 0.5 - z), by = (float)((double)ymax - 0.5 - y);
     for (int col = threadIdx.x & 31; col < ncol; col += 32) {
         int wx = x0 + col / nzc, wz = z0 + col % nzc;
-        double xd = ((double)wx + 0.5 - x) / hr;
+        float xd = (bx + (float)(wx - x0)) / hrf;
         {
-            double zd = ((double)wz + 0.5 - z) / hr;
-            if (xd * xd + zd * zd >= 1.0) continue;
+            float zd = (bz + (float)(wz - z0)) / hrf;
+            if (xd * xd + zd * zd >= 1.0f) continue;
             int cx = wx >> 4, cz = wz >> 4;
             if (cx < skip.sx - 8 || cx > skip.sx + 8 || cz < skip.sz - 8 || cz > skip.sz + 8) continue;
             int lastIdx = chunkIndex(cx, cz);
@@ -87,7 +88,7 @@ __device__ void carveEllipsoid(double x, double y, double z, double hr, double v
             int curWord = -1;
             unsigned int bits = 0;
             for (int wy = ymax; wy > ymin; wy--) {
-                double yd = ((double)wy - 0.5 - y) / vr;
+                float yd = (by - (float)(ymax - wy)) / vrf;
                 if (shouldSkip(skip, xd, yd, zd, wy)) continue;
                 int b = wy - baseY;
                 int w = b >> 5;
@@ -182,7 +183,7 @@ __device__ void caveCarve(const int* rec, LRand& r, int sx, int sz, int minGenY,
         double vrm = (double)pvFloat(t, rec[8], r);
         double startVrm = (double)pvFloat(t, rec[9], r);
         double floorLevel = (double)pvFloat(t, rec[10], r);
-        Skip skip; skip.mode = 0; skip.floorLevel = floorLevel; skip.width = nullptr; skip.minGenY = minGenY; skip.sx = sx; skip.sz = sz;
+        Skip skip; skip.mode = 0; skip.floorLevel = floorLevel; skip.floorLevelF = (float)floorLevel; skip.width = nullptr; skip.minGenY = minGenY; skip.sx = sx; skip.sz = sz;
         int tunnels = 1;
         if (rNextInt(r, 4) == 0) {
             double yScale = (double)pvFloat(t, rec[6], r);
@@ -239,7 +240,7 @@ __device__ void canyonCarve(const int* rec, LRand& r, int sx, int sz, int minGen
         }
         width[yIndex] = wf * wf;
     }
-    Skip skip; skip.mode = 1; skip.floorLevel = 0; skip.width = width; skip.minGenY = minGenY; skip.sx = sx; skip.sz = sz;
+    Skip skip; skip.mode = 1; skip.floorLevel = 0; skip.floorLevelF = 0.0f; skip.width = width; skip.minGenY = minGenY; skip.sx = sx; skip.sz = sz;
     float yRota = 0.0f, xRota = 0.0f;
     float vrDefault = pvF(rec[8]), vrCenter = pvF(rec[9]);
     for (int step = 0; step < distance; step++) {

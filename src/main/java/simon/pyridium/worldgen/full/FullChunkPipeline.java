@@ -203,6 +203,9 @@ public final class FullChunkPipeline implements AutoCloseable {
     /** Hook vor jedem Stapel (Strukturregionen bereitstellen), siehe FullStructures */
     public java.util.function.BiConsumer<Integer, int[]> beforeRun;
 
+    /** Tile mode: after the terrain of a tile ({x0, z0, w, d} in chunks), when nothing reads the structure arena until the next tile. */
+    public java.util.function.Consumer<int[]> afterTerrain;
+
     /**
      * Strukturen als Stufe (wg_full_struct.cu): Bloecke aus der Arena von FullStructures.
      * @param dirtId Zustands-Id von Erde (Fundament unter Gras/Schnee)
@@ -212,6 +215,7 @@ public final class FullChunkPipeline implements AutoCloseable {
         k.bind(terrain.chunkBuffer(), terrain.stateBuffer(), bFlags, bCarve, bOre, bCfg, fs.sg.viewBuffer());
         addStage(new GpuCompute.Dispatch(k, new int[]{0, dirtId, 0, 0, 0, 0, 0, 0}, 1, 0));
         beforeRun = (n, xz) -> fs.prepare(n, xz);
+        afterTerrain = r -> fs.prefetch(r[0], r[1], r[2], r[3]);
         if (terrain instanceof ExactTerrainPipeline etp && Boolean.parseBoolean(System.getProperty("pyridium.structBeard", "true")))
             beardHook = fs.beardHook(etp.beardBuffer(), terrain.chunkBuffer(), etp.beardBodyBase(), ExactTerrainPipeline.beardSlotWords, src);
     }
@@ -413,6 +417,7 @@ public final class FullChunkPipeline implements AutoCloseable {
                     for (String line : terrain.profileLast()) log.info("  {}", line);
                 }
             }
+        if (afterTerrain != null && (stageMask & 4) != 0) afterTerrain.accept(new int[]{l.x0, l.z0, l.w, l.d});
         int set = ring;
         ring = (ring + 1) % RING;
         free[set].acquire();
