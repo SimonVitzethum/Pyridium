@@ -296,7 +296,7 @@ __device__ __forceinline__ bool placeNested(FCtx& c, int pfOff, int x, int y, in
 
 // ---- Xoroshiro jump-ahead (gen/XoroJump.java): T^(2^b) as 32 nibble tables of 16 {lo, hi} entries, binding 13 ----
 #define gJump ((const julong*)vf_b[13])
-__device__ void xoJump(WRand& r, unsigned int steps)
+__device__ __noinline__ void xoJump(WRand& r, unsigned int steps)
 {
     for (int b = 0; steps; b++, steps >>= 1) {
         if (!(steps & 1u)) continue;
@@ -316,7 +316,7 @@ __device__ void xoJump(WRand& r, unsigned int steps)
 // count loop whose attempts all consume `steps` random steps (DrawAnalysis): attempt a starts at stream offset a * steps, so the lanes run
 // attempts a = lane, lane + 32, ... concurrently (each with its own copy of the random); afterwards the warp's random is advanced by n * steps.
 // Attempts of one batch that read/write overlapping blocks race (accepted: chunk-crossing feature parallelism).
-__device__ bool placeCountParallel(FCtx& c, const int* pf, int k, int n, int steps, int x, int y, int z)
+__device__ __noinline__ bool placeCountParallel(FCtx& c, const int* pf, int k, int n, int steps, int x, int y, int z)
 {
     const int lane = laneId();
     WRand mine = c.r;
@@ -343,7 +343,7 @@ __device__ bool modStep(FCtx& c, const int* m, int& x, int& y, int& z);
 // count loop with a speculation prefix (`plen` modifiers ending at the first filter, `psteps` random steps): the lanes test 32 attempts
 // assuming all earlier ones failed at that filter (jump-ahead to offset j * psteps); attempts before the first passing one are exactly
 // that; the first passing attempt then runs normally on the lockstep warp from its true state, and the speculation restarts after it.
-__device__ bool placeCountSpeculative(FCtx& c, const int* pf, int k, int n, int plen, int psteps, int x, int y, int z)
+__device__ __noinline__ bool placeCountSpeculative(FCtx& c, const int* pf, int k, int n, int plen, int psteps, int x, int y, int z)
 {
     const int lane = laneId();
     bool any = false;

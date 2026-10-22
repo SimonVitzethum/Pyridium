@@ -234,7 +234,7 @@ __device__ bool placeModExtra(FCtx& c, const int* pf, int k, const int* m, int x
 }
 
 // single-output modifiers of a speculation prefix (same draws and tests as applyModifier); false = no output
-__device__ bool modStep(FCtx& c, const int* m, int& x, int& y, int& z)
+__device__ __noinline__ bool modStep(FCtx& c, const int* m, int& x, int& y, int& z)
 {
     switch (m[0]) {
     case MOD_BIOME: return biomeHasFeature(biomeAt(x, y, z), c.topStep, c.topIdx);
