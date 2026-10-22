@@ -220,3 +220,10 @@ test "simple block chain is static, ore chain speculative" {
     try std.testing.expectEqual(@as(i32, 2), p[0]);
     try std.testing.expectEqual(@as(i32, 2), p[1]);
 }
+
+comptime {
+    _ = @import("ingest.zig");
+}
+comptime {
+    _ = @import("density.zig");
+}

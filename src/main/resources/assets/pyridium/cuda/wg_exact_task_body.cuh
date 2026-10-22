@@ -38,7 +38,12 @@
     OP_ROUND = 38, OP_FINDTOP = 39, OP_BEARD = 40;
 
 
+#ifdef WG_CG_TASKS
+// datapack compiler codegen (native/pyrit/dpc/density.zig): the task table is a constexpr array, every parameter folds at compile time
+__device__ __forceinline__ int T(int task, int w) { return CG_TASKS[task * TASK_WORDS + w]; }
+#else
 __device__ int T(int task, int w) { return gTask[task * TASK_WORDS + w]; }
+#endif
 
 
 __device__ float kf(int bits) { return intBitsToFloat(bits); }

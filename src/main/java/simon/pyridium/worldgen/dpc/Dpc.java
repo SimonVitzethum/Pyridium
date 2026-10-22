@@ -21,7 +21,7 @@ import java.util.Locale;
 public final class Dpc {
     private static final boolean WINDOWS = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     private static final Linker LINKER = Linker.nativeLinker();
-    private static MethodHandle schedule, inventory;
+    private static MethodHandle schedule, inventory, densitySource;
 
     private Dpc() {
     }
@@ -32,8 +32,39 @@ public final class Dpc {
         schedule = LINKER.downcallHandle(lib.find("pyr_dpc_schedule").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                         ValueLayout.ADDRESS));
+        densitySource = LINKER.downcallHandle(lib.find("pyr_dpc_density_source").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
         inventory = LINKER.downcallHandle(lib.find("pyr_dpc_inventory").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+    }
+
+    /**
+     * CUDA source of the fused density task groups (Zig backend, constants of the task table folded). groups: {start, count} per group,
+     * points: point kernel per group; templates: wg_exact_task.cu / wg_exact_task_pt.cu from the jar.
+     */
+    public static String densitySource(int[] tasks, java.util.List<int[]> groups, java.util.List<Boolean> points, String tplTask, String tplPt) {
+        load();
+        int[] g = new int[groups.size() * 3];
+        for (int i = 0; i < groups.size(); i++) {
+            g[i * 3] = groups.get(i)[0];
+            g[i * 3 + 1] = groups.get(i)[1];
+            g[i * 3 + 2] = points.get(i) ? 1 : 0;
+        }
+        byte[] tt = tplTask.getBytes(java.nio.charset.StandardCharsets.UTF_8), tp = tplPt.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        for (long cap = 1L << 22; ; cap <<= 1) {
+            try (Arena a = Arena.ofConfined()) {
+                MemorySegment out = a.allocate(cap);
+                long n = (long) densitySource.invoke(a.allocateFrom(ValueLayout.JAVA_INT, tasks), (long) tasks.length, a.allocateFrom(ValueLayout.JAVA_INT, g),
+                        (long) groups.size(), a.allocateFrom(ValueLayout.JAVA_BYTE, tt), (long) tt.length, a.allocateFrom(ValueLayout.JAVA_BYTE, tp), (long) tp.length,
+                        out, cap);
+                if (n >= 0) return new String(out.asSlice(0, n).toArray(ValueLayout.JAVA_BYTE), java.nio.charset.StandardCharsets.UTF_8);
+            } catch (RuntimeException e) {
+                throw e;
+            } catch (Throwable e) {
+                throw new IllegalStateException(e);
+            }
+        }
     }
 
     /** Registry export (DpcExport) -> inventory report of the Zig frontend. */

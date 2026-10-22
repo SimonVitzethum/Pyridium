@@ -20,7 +20,7 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Laufzeit-Codegen des CUDA-Pfads: je fusionierter Gruppe ein Kernel aus wg_exact_task(_pt).cu
- * mit WG_CODEGEN, CG_START und CG_BODY ({@link #groupBody}: gleicher Quelltext wie der
+ * mit WG_CODEGEN, CG_START und CG_BODY (Codegen im Datapack-Compiler, native/pyrit/dpc/density.zig: gleicher Quelltext wie der
  * Interpreter, daher bitgleich), uebersetzt mit NVRTC zu PTX. NVRTC gehoert
  * zum CUDA-Toolkit und fehlt auf reinen Treiber-Installationen: dann null, der Interpreter-Kernel
  * rechnet (gleiches Ergebnis, langsamer).
@@ -117,59 +117,14 @@ public final class ExactCudaGen implements AutoCloseable {
         return true;
     }
 
-    /**
-     * Anweisungen einer Gruppe: je Aufgabe ein Aufruf der Opcode-Funktion mit literal aufgeloesten
-     * Eingaengen (lokaler Slot oder Scratch-Offset), Slot- und Scratch-Schreiben. zero = Literal fuer
-     * nicht belegte Eingaenge ("0.0f" in CUDA). Aus dem frueheren GLSL-Codegen von Vulkanfish.
-     */
-    public static String groupBody(int[] tasks, int[] g, String zero) {
-        final int W = ExactPlan.TASK_WORDS;
-        StringBuilder body = new StringBuilder();
-        for (int k = 0; k < g[1]; k++) {
-            int t = g[0] + k, b = t * W, op = tasks[b];
-            boolean pos = op == ExactPlan.OP_INTERP || op == ExactPlan.OP_GATHER || op == ExactPlan.OP_BROADCAST;
-            String[] in = new String[3];
-            for (int i = 0; i < 3; i++) {
-                int src = tasks[b + 13 + i];
-                if (src < 0 || pos) in[i] = zero;
-                else if (tasks[src * W + 21] == g[0] && tasks[src * W + 20] >= 0) in[i] = "gLocal[" + tasks[src * W + 20] + "]";
-                else in[i] = "gScratch[chunkBase + " + tasks[src * W + 1] + " + idx]";
-            }
-            body.append("    { float r = ").append(op == ExactPlan.OP_ROUND ? "evalTask(" + t + ", " + op + ", " : "op" + op + "(" + t + ", ")
-                    .append(in[0]).append(", ").append(in[1]).append(", ").append(in[2])
-                    .append(", chunk, chunkBase, idx, ix, iy, iz);");
-            int slot = tasks[b + 20];
-            if (slot >= 0) body.append(" gLocal[").append(slot).append("] = r;");
-            if ((tasks[b + 12] & ExactPlan.LIVE_OUT) != 0) body.append(" gScratch[chunkBase + ").append(tasks[b + 1]).append(" + idx] = r;");
-            body.append(" }\n");
-        }
-        return body.toString();
-    }
-
     /** Several entry points, one NVRTC program and one shared vf_b table.
      * Member guards are reset per specialization; file-scope declarations are
      * shared. Point and volume kernels remain distinct (no point register
      * array forced into ordinary volume kernels). */
     public static String batchSource(int[] tasks, List<int[]> groups, List<Boolean> points) throws IOException {
         if (groups.isEmpty() || groups.size() != points.size()) throw new IllegalArgumentException("empty/mismatched kernel batch");
-        StringBuilder sb = new StringBuilder();
-        sb.append("#include \"wg_prelude.cuh\"\n#define VF_SCOPE_FILE\n#define WG_TASK_POINT\n")
-            .append("#include \"wg_exact_task_body.cuh\"\n#undef VF_SCOPE_FILE\n#undef WG_TASK_POINT\n");
-        for (int i = 0; i < groups.size(); i++) {
-            int[] g = groups.get(i);
-            boolean point = points.get(i);
-            String entry = "wg_group_" + g[0];
-            sb.append("#undef VF_WG_EXACT_COMMON_MEMBER\n#undef VF_WG_EXACT_POINT_MEMBER\n")
-                .append("#undef VF_WG_EXACT_TASK_BODY_MEMBER\n#undef WG_EXACT_POINT_MEMBER\n")
-                .append("#define WG_CODEGEN 1\n#define CG_START ").append(g[0]).append('\n')
-                .append("#define CG_BODY ").append(groupBody(tasks, g, "0.0f").replace('\n', ' ')).append('\n')
-                .append("#define VfKernel VfGroup_").append(g[0]).append('\n')
-                .append("#define ").append(point ? "wg_exact_task_pt" : "wg_exact_task").append(' ').append(entry).append('\n')
-                .append(resource(point ? "wg_exact_task_pt.cu" : "wg_exact_task.cu"))
-                .append("\n#undef ").append(point ? "wg_exact_task_pt" : "wg_exact_task")
-                .append("\n#undef VfKernel\n#undef CG_BODY\n#undef CG_START\n#undef WG_CODEGEN\n#undef WG_TASK_POINT\n");
-        }
-        return sb.toString();
+        // code generation lives in the datapack compiler (Zig, native/pyrit/dpc/density.zig); the hook only hands over tables and templates
+        return simon.pyridium.worldgen.dpc.Dpc.densitySource(tasks, groups, points, resource("wg_exact_task.cu"), resource("wg_exact_task_pt.cu"));
     }
 
     /** CUDA-Quelle -> PTX mit den Exaktheits-Optionen (wie compileCuda im Build). */
