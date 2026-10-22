@@ -19,24 +19,22 @@ public final class TileFeatures implements AutoCloseable {
     public final int minY, height, qh, quarts, tileCap, biomeWords, nBiomes;
     private final CudaCompute vk;
     private final FeatureCompiler fc;
-    private final long[] bTS, bHM, bTB, bBSet, bFT, bFlags, bCfg, bWave, bSets, bSin, bMap, bBioOut, bRemap, bProf, rbProf;
+    private final long[] bTS, bHM, bTB, bBSet, bFT, bFlags, bCfg, bWave, bSets, bSin, bMap, bBioOut, bRemap, bPutCfg, bProf, rbProf;
     /** Per placed feature clock64 profile (-Dpyridium.featProfile=true): cycles and calls, [step][PROF_IDX]. */
     public static final boolean PROFILE = Boolean.getBoolean("pyridium.featProfile");
     private static final int PROF_IDX = 512;
+    /** -Dpyridium.featWaves=true: 9 non-overlapping launches (cx, cz mod 3) instead of one launch over all chunks (seams race). */
+    private static final boolean WAVES = Boolean.getBoolean("pyridium.featWaves");
     private final GpuCompute.Kernel kPut, kHm, kFeat, kGet, kZero;
     private final int waveCap;
     private final long zoomSeed;
     private final long worldSeed;
     private final int airId, sea;
 
-    /** Layout of the current tile. */
+    /** Layout of the current tile: the dense chunk rectangle (requested chunks + 2-chunk ring); everything else is index arithmetic on the GPU. */
     public static final class Layout {
-        public int x0, z0, w, d, n, nRt, nFeat;
-        public int[] rt;            // tile indices of the terrain chunks (R + 2 ring), cx/cz in rtXZ
-        public int[] rtXZ;          // block minima of the terrain chunks
+        public int x0, z0, w, d, n;
         public int[] reqTile;       // tile index per requested chunk
-        public int[] waveStart = new int[10];
-        public int[] waveList;
     }
 
     public TileFeatures(CudaCompute vk, FeatureCompiler fc, int[] flags, int[] sin, int minY, int height, int tileCap, int nBiomes, long seed,
@@ -68,6 +66,7 @@ public final class TileFeatures implements AutoCloseable {
         bSets = vk.upload(fsets);
         bSin = vk.upload(sin);
         bMap = vk.buffer((long) tileCap * 8);
+        bPutCfg = vk.buffer(64);
         bRemap = vk.buffer((long) tileCap * 4);
         bBioOut = vk.deviceBuffer((long) tileCap * quarts * 4);
         bProf = vk.deviceBuffer((long) fc.nSteps * PROF_IDX * 16);
@@ -117,55 +116,9 @@ public final class TileFeatures implements AutoCloseable {
         if ((long) w * d > tileCap) return null;
         Layout l = new Layout();
         l.n = n; l.x0 = x0; l.z0 = z0; l.w = w; l.d = d;
-        boolean[] need = new boolean[w * d];
-        boolean[] feat = new boolean[w * d];
         l.reqTile = new int[n];
-        for (int c = 0; c < n; c++) {
-            int cx = (reqXZ[c * 2] >> 4) - x0, cz = (reqXZ[c * 2 + 1] >> 4) - z0;
-            l.reqTile[c] = cz * w + cx;
-            for (int dz = -2; dz <= 2; dz++)
-                for (int dx = -2; dx <= 2; dx++) {
-                    need[(cz + dz) * w + cx + dx] = true;
-                    if (Math.abs(dx) <= 1 && Math.abs(dz) <= 1) feat[(cz + dz) * w + cx + dx] = true;
-                }
-        }
-        int m = 0;
-        for (boolean b : need) if (b) m++;
-        l.nRt = m;
-        l.rt = new int[m];
-        l.rtXZ = new int[m * 2];
-        int k = 0;
-        for (int t = 0; t < w * d; t++)
-            if (need[t]) {
-                l.rt[k] = t;
-                l.rtXZ[k * 2] = (x0 + t % w) * 16;
-                l.rtXZ[k * 2 + 1] = (z0 + t / w) * 16;
-                k++;
-            }
-        // waves: chunk colour (cx mod 3, cz mod 3)
-        int[][] byWave = new int[9][];
-        int[] cnt = new int[9];
-        for (int t = 0; t < w * d; t++) if (feat[t]) cnt[wave(x0 + t % w, z0 + t / w)]++;
-        for (int i = 0; i < 9; i++) byWave[i] = new int[cnt[i]];
-        int[] fill = new int[9];
-        for (int t = 0; t < w * d; t++) if (feat[t]) {
-            int wv = wave(x0 + t % w, z0 + t / w);
-            byWave[wv][fill[wv]++] = t;
-            l.nFeat++;
-        }
-        l.waveList = new int[l.nFeat];
-        int p = 0;
-        for (int i = 0; i < 9; i++) {
-            l.waveStart[i] = p;
-            System.arraycopy(byWave[i], 0, l.waveList, p, byWave[i].length);
-            p += byWave[i].length;
-        }
-        l.waveStart[9] = p;
+        for (int c = 0; c < n; c++) l.reqTile[c] = ((reqXZ[c * 2 + 1] >> 4) - z0) * w + (reqXZ[c * 2] >> 4) - x0;
         return l;
-    }
-
-    private static int wave(int cx, int cz) {
-        return Math.floorMod(cx, 3) + 3 * Math.floorMod(cz, 3);
     }
 
     /** Writes the config for a layout (host-visible, uploaded with the next run). */
@@ -176,33 +129,42 @@ public final class TileFeatures implements AutoCloseable {
                 .put(12, fc.dirOff).put(13, (int) zoomSeed).put(14, (int) (zoomSeed >>> 32)).put(15, fc.setWords).put(16, airId).put(17, sea).put(18, PROFILE ? 1 : 0);
     }
 
-    /** Dispatches for one terrain sub-batch: copy states + biomes into the tile. src* = pipeline buffers of the sub-batch. */
-    public GpuCompute.Dispatch put(Layout l, int[] subTile, int[] biomeSlot, int n, long[] srcStates, long[] biomeOut) {
-        IntBuffer m = ExactTerrainPipeline.ints(bMap[1], tileCap * 2);
-        for (int j = 0; j < n; j++) {
-            m.put(j * 2, subTile[j]);
-            m.put(j * 2 + 1, biomeSlot[j]);
-        }
-        kPut.bind(bTS, none, bTB, none, none, none, none, none, none, none, srcStates, biomeOut, bMap);
-        return new GpuCompute.Dispatch(kPut, new int[]{0, n, height, quarts, 0, 0, 0, 0}, n, 1);
-    }
-
     private static final long[] none = {0, 0, 0};
 
-    /** Dispatches of the feature phase: heightmaps + biome sets of all terrain chunks, then the 9 waves. */
+    /** Binds the constant sources of {@link #put}: terrain batch states and the biome grid output. */
+    public void bindSources(long[] srcStates, long[] biomeGridOut) {
+        kPut.bind(bTS, none, bTB, none, none, none, none, none, none, none, srcStates, biomeGridOut, bPutCfg);
+    }
+
+    /**
+     * Copies the terrain batch (chunk rectangle rx, rz, rw x rd) into the tile; the biome grid has origin (gx0, gz0) and width gw.
+     * Chunk and cell indices are computed on the GPU from this rectangle description.
+     */
+    public GpuCompute.Dispatch put(Layout l, int rx, int rz, int rw, int rd, int gx0, int gz0, int gw) {
+        IntBuffer c = ExactTerrainPipeline.ints(bPutCfg[1], 16);
+        c.put(0, rw).put(1, l.w).put(2, rx - l.x0).put(3, rz - l.z0).put(4, gw).put(5, rx - gx0).put(6, rz - gz0);
+        return new GpuCompute.Dispatch(kPut, new int[]{0, rw * rd, height, quarts, 0, 0, 0, 0}, rw * rd, 1);
+    }
+
+    /** Dispatches of the feature phase: heightmaps + biome sets of all tile chunks, then the 9 waves (index arithmetic, no lists). */
     public List<GpuCompute.Dispatch> featurePhase(Layout l) {
-        IntBuffer wv = ExactTerrainPipeline.ints(bWave[1], waveCap);
-        wv.put(0, l.rt, 0, l.nRt);                      // list 0: terrain chunks (heightmaps)
-        wv.put(l.nRt, l.waveList, 0, l.nFeat);          // lists 1..: waves
         List<GpuCompute.Dispatch> list = new ArrayList<>();
         int words = l.w * l.d * biomeWords;
         list.add(new GpuCompute.Dispatch(kZero, new int[]{words, 0, 0, 0, 0, 0, 0, 0}, Math.min(4096, (words + 255) / 256), 1));
-        list.add(new GpuCompute.Dispatch(kHm, new int[]{0, l.nRt, 0, 0, 0, 0, 0, 0}, l.nRt, 1));
-        for (int wave = 0; wave < 9; wave++) {
-            int cnt = l.waveStart[wave + 1] - l.waveStart[wave];
-            if (cnt == 0) continue;
-            list.add(new GpuCompute.Dispatch(kFeat, new int[]{0, cnt, l.nRt + l.waveStart[wave], 0, 0, 0, 0, 0}, (cnt + 63) / 64, 1));
-        }
+        list.add(new GpuCompute.Dispatch(kHm, new int[]{0, l.w * l.d, 0, 0, 0, 0, 0, 0}, l.w * l.d, 1));
+        if (!WAVES) {
+            // all decorated chunks (tile interior: requested chunks + 1-chunk ring) in one launch; overlapping writes at chunk seams race
+            int nx = l.w - 2, nz = l.d - 2;
+            if (nx > 0 && nz > 0) list.add(new GpuCompute.Dispatch(kFeat, new int[]{0, nx * nz, 1, 1, nx, 1, 0, 0}, (nx * nz + 63) / 64, 1));
+        } else
+            for (int a = 0; a < 3; a++)
+                for (int b = 0; b < 3; b++) {
+                    // colour (a, b) = (cx mod 3, cz mod 3): chunks of one launch are 3 apart and never touch each other's write zones
+                    int tx0 = 1 + Math.floorMod(a - (l.x0 + 1), 3), tz0 = 1 + Math.floorMod(b - (l.z0 + 1), 3);
+                    int nx = tx0 <= l.w - 2 ? (l.w - 2 - tx0) / 3 + 1 : 0, nz = tz0 <= l.d - 2 ? (l.d - 2 - tz0) / 3 + 1 : 0;
+                    if (nx == 0 || nz == 0) continue;
+                    list.add(new GpuCompute.Dispatch(kFeat, new int[]{0, nx * nz, tx0, tz0, nx, 3, 0, 0}, (nx * nz + 63) / 64, 1));
+                }
         return list;
     }
 

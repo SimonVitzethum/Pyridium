@@ -36,8 +36,10 @@ extern "C" __global__ void __launch_bounds__(64) wg_feat(ExactPush p)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= p.chunkCount) return;
-    int tile = gWave[p.scratchFloats + i];     // scratchFloats = offset of this wave in the list
+    // decorated chunks of this launch, enumerated by index arithmetic (no chunk lists): scratchFloats / coordEntries = first tile
+    // column / row, coordSegs = chunks per row, pad0 = stride (3: one colour of the 9 waves, 1: all chunks at once)
     int W = gFC[FC_W];
+    int tile = (p.coordEntries + p.pad0 * (i / p.coordSegs)) * W + p.scratchFloats + p.pad0 * (i % p.coordSegs);
     int cx = gFC[FC_X0] + tile % W, cz = gFC[FC_Z0] + tile / W;
     FCtx c;
     wInit(c.r);

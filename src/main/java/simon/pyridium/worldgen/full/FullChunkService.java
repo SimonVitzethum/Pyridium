@@ -456,10 +456,13 @@ public final class FullChunkService {
         long chunks = 0, profChunks = 0;
         double wall = 0;
         double[] stage = new double[pipe.stageMs.length];
+        // tile mode: square requests that fill a tile (side + 4 ring chunks); otherwise 12-wide strips of one terrain batch
+        int sq = pipe.tile() != null ? Math.min((int) Math.sqrt(pipe.tile().tileCap) - 4, (int) Math.sqrt(pipe.capacity)) : 0;   // output buffers hold `capacity` chunks
+        if (sq > 0) n = sq * sq;
         for (int iter = 0; iter < 26; iter++) {
             int[] xz = new int[n * 2];
             for (int i = 0; i < n; i++) {
-                int gx = iter * 40 + 4000 + i % 12, gz = (i / 12) + iter * 11;
+                int gx = sq > 0 ? iter * (sq + 7) + 4000 + i % sq : iter * 40 + 4000 + i % 12, gz = sq > 0 ? i / sq + iter * 3 : (i / 12) + iter * 11;
                 xz[i * 2] = gx * 16;
                 xz[i * 2 + 1] = gz * 16;
             }
@@ -545,6 +548,11 @@ public final class FullChunkService {
         return true;
     }
 
+    /** Chunks of one feature tile (requested chunks + 2-chunk terrain ring); -Dpyridium.tileCap overrides. */
+    private static int tileCap(int cap) {
+        return Integer.getInteger("pyridium.tileCap", Math.min(1024, cap * 4 + 64));
+    }
+
     private void build(Gen g, int cap) throws Exception {
         CudaCompute gvk = CudaCompute.create();
         if (gvk == null) throw new IllegalStateException("CUDA: " + CudaCompute.lastError);
@@ -553,12 +561,13 @@ public final class FullChunkService {
         if (g.fast) terrain = new FastTerrainPipeline(gvk, g.fastModel, g.minY, g.height, g.maxY, g.sea, g.seed, cap, ExactTerrainPipeline.JAR, true);
         else {
             simon.pyridium.worldgen.gen.CarverGpu carver = null;
-            if (EXACT_CARVERS) carver = new simon.pyridium.worldgen.gen.CarverGpu(gvk, g.rs, g.biomeSource, g.settings, g.ctx, g.seed, g.minY, g.height, Math.min(1024, cap * 4 + 64), g.tables.flags, ExactTerrainPipeline.JAR);
+            if (EXACT_CARVERS) carver = new simon.pyridium.worldgen.gen.CarverGpu(gvk, g.rs, g.biomeSource, g.settings, g.ctx, g.seed, g.minY, g.height, tileCap(cap), g.tables.flags, ExactTerrainPipeline.JAR);
             g.carver = carver;
             terrain = new ExactTerrainPipeline(gvk, g.exactModel, g.minY, g.height, g.maxY, g.seed, cap, ExactTerrainPipeline.JAR, true, carver);
         }
         g.terrain = terrain;
-        ExactBiomePipeline biome = new ExactBiomePipeline(gvk, g.biomeModel, g.minY, g.height, Math.min(9 * cap, cap * 3 + 64), ExactTerrainPipeline.JAR, true, BIOME_YS);
+        ExactBiomePipeline biome = new ExactBiomePipeline(gvk, g.biomeModel, g.minY, g.height,
+                Math.max(Math.min(9 * cap, cap * 3 + 64), EXACT_FEATURES && !g.fast ? 3 * tileCap(cap) + 8 : 0), ExactTerrainPipeline.JAR, true, BIOME_YS);
         g.biome = biome;
         int[] map = new int[biome.biomes.biomes.size()];
         for (int i = 0; i < map.length; i++) {
@@ -577,7 +586,7 @@ public final class FullChunkService {
             var fcomp = new simon.pyridium.worldgen.gen.FeatureCompiler(g.chunkGen, biome.biomes.biomes, g.ctx);
             int[] sin = new int[65536];
             for (int i = 0; i < sin.length; i++) sin[i] = Float.floatToRawIntBits((float) Math.sin(i / 10430.378350470453));
-            int tileCap = Math.min(1024, cap * 4 + 64);
+            int tileCap = tileCap(cap);
             g.tileFeatures = new simon.pyridium.worldgen.gen.TileFeatures(gvk, fcomp, g.tables.flags, sin, g.minY, g.height, tileCap, biome.biomes.biomes.size(), g.seed,
                     Block.BLOCK_STATE_REGISTRY.getId(Blocks.AIR.defaultBlockState()), g.sea, ExactTerrainPipeline.JAR);
             pipe.enableTile(g.tileFeatures);

@@ -26,7 +26,12 @@
 #define gCarveMask ((const uint*)vf_b[16])
 #define gCarveStates ((int*)vf_b[17])
 #define gCarveFlags ((const int*)vf_b[18])
-#define gCarveRemap ((const int*)vf_b[19])      // batch chunk -> tile chunk (carving masks are tile indexed)
+// grid mode (no CPU tables): the terrain batch is the chunk rectangle (rx0..rx0+sw-1, rz0..rz0+sd-1); the surface-level blocks cover
+// that rectangle widened by -4..+2 chunks in x and -2..+2 in z. Rect config ints (binding 20, host written per rectangle):
+// 0 surface grid origin chunk x (rx0 - 4), 1 origin chunk z (rz0 - 2), 2 surface grid width (sw + 6), 3 rx0, 4 rz0, 5 sw,
+// 6 tile origin chunk x, 7 tile origin chunk z, 8 tile width (carving masks are indexed by tile chunk), 9 mode (1 = grid mode, 0 = legacy
+// CPU tables gSurfIdx/gSurfPos for the partial-GPU server path)
+#define gRect ((const int*)vf_b[20])
 #define F_UNCARVABLE_BIT 2097152
 
 
@@ -109,8 +114,12 @@ __device__ int stateBase(int chunk) { return chunk * gAq[15]; }
 __device__ int surfaceAt(int chunk, ivec2 cm, int bx, int bz)
 {
     int qx = (bx >> 2) << 2, qz = (bz >> 2) << 2;       // QuartPos quantisiert
-    int cx = (qx >> 4) - (cm.x >> 4) + 4, cz = (qz >> 4) - (cm.y >> 4) + 2;
-    int u = gSurfIdx[chunk * 35 + cz * 7 + cx];
+    int u;
+    if (gRect[9]) u = ((qz >> 4) - gRect[1]) * gRect[2] + ((qx >> 4) - gRect[0]);
+    else {
+        int cx = (qx >> 4) - (cm.x >> 4) + 4, cz = (qz >> 4) - (cm.y >> 4) + 2;
+        u = gSurfIdx[chunk * 35 + cz * 7 + cx];
+    }
     return gSurfVal[u * 16 + ((qx >> 2) & 3) + ((qz >> 2) & 3) * 4];
 }
 
@@ -342,7 +351,7 @@ __device__ void main_()
         // je eindeutigem Block (gP.pad1 Stueck) 16 Quarts
         int u = t >> 4, q = t & 15;
         if (u >= gP.pad1) return;
-        ivec2 bm = gSurfPos[u];
+        ivec2 bm = gRect[9] ? ivec2((gRect[0] + u % gRect[2]) * 16, (gRect[1] + u / gRect[2]) * 16) : gSurfPos[u];
         float v = evalFn(5, ivec3(bm.x + (q & 3) * 4, 0, bm.y + (q >> 2) * 4));
         gSurfVal[t] = jFloorF(v);                                // Mth.floor(sampleValue)
         return;
@@ -392,7 +401,8 @@ __device__ void main_()
         int lx = t >> 4, lz = t & 15;
         int height = gAq[6], minY = gAq[5];
         int maskMaxY = minY + height - 1 - 7;
-        const uint* col = gCarveMask + ((size_t)gCarveRemap[chunk] * 256 + t) * 12;
+        int tileIdx = (gRect[4] + chunk / gRect[5] - gRect[7]) * gRect[8] + (gRect[3] + chunk % gRect[5] - gRect[6]);
+        const uint* col = gCarveMask + ((size_t)tileIdx * 256 + t) * 12;
         int air = gAq[16], water = gAq[17], lava = gAq[18];
         for (int y = maskMaxY; y > minY; y--)
         {

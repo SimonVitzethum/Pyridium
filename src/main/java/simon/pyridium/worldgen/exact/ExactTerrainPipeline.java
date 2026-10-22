@@ -53,6 +53,8 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
     private final GpuCompute.Kernel coords, taskPipe, taskPt, aqPipe, sfPipe;
     private final List<GpuCompute.Kernel> groupPipes;
     private final simon.pyridium.worldgen.gen.CarverGpu carver;
+    private long[] bRect;
+    private GpuCompute.Kernel fillKernel;
     private final List<GpuCompute.Kernel> pipes = new ArrayList<>();
     /** GPU-Wandzeit des letzten Stapels (ms). */
     public double lastMs;
@@ -157,7 +159,10 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
         coords = pipe(spv, "wg_exact_coords", 10, 64);
         taskPipe = pipe(spv, "wg_exact_task", 11, 128);
         taskPt = pipe(spv, "wg_exact_task_pt", 11, 128);
-        aqPipe = pipe(spv, "wg_exact_aquifer", 20, 64);
+        aqPipe = pipe(spv, "wg_exact_aquifer", 21, 64);
+        fillKernel = pipe(spv, "wg_grid_fill", 1, 256);
+        fillKernel.bind(bChunk);
+        bRect = vk.buffer(64);
         sfPipe = pipe(spv, "wg_exact_surface", 16, 64);
         long[][] base = {bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bBeard};
         coords.bind(java.util.Arrays.copyOf(base, 10));
@@ -165,7 +170,7 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
         taskPt.bind(base);
         aqPipe.bind(bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bAq, bAqState, bSubst,
                 bSurfIdx, bSurfVal, bSurfPos, carver != null ? carver.maskBuffer() : bAq, bState, carver != null ? carver.flagsBuffer() : bAq,
-                carver != null ? carver.remapBuffer() : bAq);
+                bAq, bRect);
         sfPipe.bind(bTask, bParam, bLayer, bStack, bSeg, bChunk, bCoord, bScratch, bCode, bPParam, bSf, bSubst, bWin, bState,
                 bStateTmp, bCol);
         groupPipes = codegen ? vk.groupKernels(plan, false, 11)
@@ -260,6 +265,7 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
      */
     public List<GpuCompute.Dispatch> prepare(int n, int[] chunkXZ) {
         if (n <= 0 || n > capacity) throw new IllegalArgumentException("Stapel " + n + " / " + capacity);
+        ints(bRect[1], 16).put(9, 0);                       // legacy mode: CPU surface tables (partial-GPU server path)
         ints(bChunk[1], n * 2).put(0, chunkXZ, 0, n * 2);
         ExactAquifer.SurfTable st = ExactAquifer.surfaceTable(chunkXZ, n);
         ints(bSurfIdx[1], n * 35).put(0, st.idx(), 0, n * 35);
@@ -272,6 +278,45 @@ public final class ExactTerrainPipeline implements simon.pyridium.worldgen.full.
         a0[0] = 0;
         a0[7] = st.count();
         list.add(new GpuCompute.Dispatch(aqPipe, a0, (st.count() * 16 + 63) / 64, 1));
+        int[] a1 = push.clone();
+        a1[0] = 1;
+        list.add(new GpuCompute.Dispatch(aqPipe, a1, (cells + 64) / 64, n));
+        int[] a2 = push.clone();
+        a2[0] = 2;
+        list.add(new GpuCompute.Dispatch(aqPipe, a2, (256 * height + 63) / 64, n));
+        for (int pass : new int[]{2, 0, 1, 3}) {
+            int[] p = push.clone();
+            p[0] = pass;
+            list.add(new GpuCompute.Dispatch(sfPipe, p, 4, n));
+        }
+        if (carver != null) {
+            int[] a4 = push.clone();
+            a4[0] = 4;
+            list.add(new GpuCompute.Dispatch(aqPipe, a4, 4, n));
+        }
+        lastList = list;
+        return list;
+    }
+
+    /**
+     * Grid mode (nothing is computed on the CPU): the batch is the chunk rectangle (rx0, rz0, sw x sd); chunk minima and the
+     * surface-level block grid come from index arithmetic on the GPU. (tx0, tz0, tw) = tile origin/width for the carving masks.
+     */
+    public List<GpuCompute.Dispatch> prepareRect(int rx0, int rz0, int sw, int sd, int tx0, int tz0, int tw) {
+        int n = sw * sd;
+        if (n <= 0 || n > capacity) throw new IllegalArgumentException("Rechteck " + n + " / " + capacity);
+        IntBuffer r = ints(bRect[1], 16);
+        r.put(0, rx0 - 4).put(1, rz0 - 2).put(2, sw + 6).put(3, rx0).put(4, rz0).put(5, sw).put(6, tx0).put(7, tz0).put(8, tw).put(9, 1);
+        int nu = (sw + 6) * (sd + 4);
+        List<GpuCompute.Dispatch> list = new ArrayList<>();
+        list.add(new GpuCompute.Dispatch(fillKernel, new int[]{n, sw, rx0, rz0, 0, 0, 0, 0}, (n + 255) / 256, 1));
+        int[] push = {0, n, plan.scratchFloats, plan.coordEntries, plan.coordSegs.size(), 0, 0, 0};
+        if (plan.coordEntries > 0) list.add(new GpuCompute.Dispatch(coords, push.clone(), (plan.coordEntries + 63) / 64, n));
+        GpuCompute.addGroups(list, plan, groupPipes, taskPipe, taskPt, push, n);
+        int[] a0 = push.clone();
+        a0[0] = 0;
+        a0[7] = nu;
+        list.add(new GpuCompute.Dispatch(aqPipe, a0, (nu * 16 + 63) / 64, 1));
         int[] a1 = push.clone();
         a1[0] = 1;
         list.add(new GpuCompute.Dispatch(aqPipe, a1, (cells + 64) / 64, n));

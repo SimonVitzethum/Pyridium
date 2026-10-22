@@ -1,13 +1,13 @@
 // wg_tile_hm.cu - heightmaps (6 types, WG types frozen from here on) and per-chunk biome sets of tile chunks.
 // One block (256 threads = columns) per listed chunk. Bindings as wgf_core.cuh (0 states, 1 heightmaps, 2 biomes, 3 biome sets,
-// 5 flags, 6 config, 7 chunk list). Push: a0 = chunk count.
+// 5 flags, 6 config). Push: a0 = chunk count, a2 = first tile chunk.
 #include "wgf_core.cuh"
 struct ExactPush { int task; int chunkCount; int a2; int a3; int a4; int a5; int a6; int a7; };
 extern "C" __global__ void __launch_bounds__(256) wg_tile_hm(ExactPush p)
 {
     int k = blockIdx.x;
     if (k >= p.chunkCount) return;
-    int tile = gWave[p.a2 + k];     // a2 = offset in the chunk list
+    int tile = p.a2 + k;            // a2 = first tile chunk (all tile chunks are processed in index order)
     int tid = threadIdx.x;
     int H = gFC[FC_H];
     int z = tid & 15, x = tid >> 4;

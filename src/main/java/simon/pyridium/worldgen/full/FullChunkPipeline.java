@@ -34,7 +34,7 @@ public final class FullChunkPipeline implements AutoCloseable {
     private final CudaCompute vk;
     private final TerrainSource terrain;
     private final ExactBiomePipeline biome;
-    private final GpuCompute.Kernel kWin, kCarve, kOre, kPack, kHeight, kZero, kDecor;
+    private final GpuCompute.Kernel kWin, kWing, kBioFill, kCarve, kOre, kPack, kHeight, kZero, kDecor;
     private final long[] bFlags, bCarve, bOre, bCfg, bSlots, bMap, bPack, bHeight, bLight;
     private final long[][] rbPack = new long[RING][], rbHeight = new long[RING][], rbBio = new long[RING][], rbLight = new long[RING][];
     private final Semaphore[] free = new Semaphore[RING];
@@ -156,6 +156,8 @@ public final class FullChunkPipeline implements AutoCloseable {
             free[i] = new Semaphore(1);
         }
         kWin = kernel(src, "wg_full_win", 4, 128);
+        kWing = kernel(src, "wg_full_wing", 4, 128);
+        kBioFill = kernel(src, "wg_grid_fill", 1, 256);
         kCarve = kernel(src, "wg_full_carve", 6, 256);
         kOre = kernel(src, "wg_full_ore", 6, 256);
         kPack = kernel(src, "wg_full_pack", 7, 256);
@@ -165,6 +167,8 @@ public final class FullChunkPipeline implements AutoCloseable {
         long[] bDecor = vk.upload(decorTable);
         long[] st = terrain.stateBuffer(), ch = terrain.chunkBuffer();
         kWin.bind(biome.outBuffer(), bSlots, bMap, terrain.windowBuffer());
+        kWing.bind(biome.outBuffer(), NONE, bMap, terrain.windowBuffer());
+        kBioFill.bind(biome.chunkBuffer());
         kCarve.bind(ch, st, bFlags, bCarve, bOre, bCfg);
         kOre.bind(ch, st, bFlags, bCarve, bOre, bCfg);
         kPack.bind(ch, st, bPack, bFlags, bOre, bCfg, NONE);
@@ -347,40 +351,57 @@ public final class FullChunkPipeline implements AutoCloseable {
         return new Out(n, set, cxz, own);
     }
 
-    /** Tile mode (exact features): terrain for requested chunks + 2-chunk ring, decoration across borders, output of the requested chunks. */
+    /**
+     * Tile mode (exact features), driven on the GPU: terrain for the requested chunks + 2-chunk ring as chunk rectangles, decoration
+     * across borders, output of the requested chunks. All chunk indices and tables are computed on the device from the rectangle
+     * description; the CPU only issues the kernel chain.
+     */
     private Out runTiled(int nReq, int[] reqXZ) throws InterruptedException {
         simon.pyridium.worldgen.gen.TileFeatures.Layout l = tile.layout(nReq, reqXZ);
         int n = l.n;
         tile.configure(l);
         double ms = 0;
         if (carver != null) ms += vk.run(carver.prepareTile(l.x0, l.z0, l.w, l.d));
-        for (int off = 0; off < l.nRt; ) {
-            int k = Math.min(capacity, l.nRt - off);
-            int[] xz = java.util.Arrays.copyOfRange(l.rtXZ, off * 2, (off + k) * 2);
-            if (beforeRun != null && (stageMask & 4) != 0) beforeRun.accept(k, xz);
-            Sub sb = prepareTerrain(k, xz);
-            if (sb == null) throw new IllegalStateException("biome capacity too small for one chunk");
-            List<GpuCompute.Dispatch> list = sb.list;
-            if ((stageMask & 4) != 0) for (GpuCompute.Dispatch d : extraStages) {
-                int[] p = d.push().clone();
-                p[0] = sb.n;
-                list.add(new GpuCompute.Dispatch(d.kernel(), p, d.gx(), sb.n));
+        // biome grid: the tile plus a 1-chunk ring (the terrain windows read the neighbours)
+        int gx0 = l.x0 - 1, gz0 = l.z0 - 1, gw = l.w + 2, gd = l.d + 2;
+        if (gw * gd > biome.capacity) throw new IllegalStateException("biome grid " + gw * gd + " > " + biome.capacity);
+        ms += vk.run(biome.prepareGrid(gx0, gz0, gw, gd, kBioFill));
+        tile.bindSources(terrain.stateBuffer(), biome.outBuffer());
+        // terrain rectangles of up to `capacity` chunks (8 columns wide)
+        int rwMax = Math.min(l.w, 8), rdMax = Math.max(1, capacity / rwMax);
+        ExactTerrainPipeline et = (ExactTerrainPipeline) terrain;
+        for (int sz = 0; sz < l.d; sz += rdMax)
+            for (int sx = 0; sx < l.w; sx += rwMax) {
+                int rw = Math.min(rwMax, l.w - sx), rd = Math.min(rdMax, l.d - sz);
+                int rx = l.x0 + sx, rz = l.z0 + sz, k = rw * rd;
+                if (beforeRun != null && (stageMask & 4) != 0) {
+                    int[] xz = new int[k * 2];
+                    for (int j = 0; j < k; j++) {
+                        xz[j * 2] = (rx + j % rw) * 16;
+                        xz[j * 2 + 1] = (rz + j / rw) * 16;
+                    }
+                    beforeRun.accept(k, xz);
+                }
+                List<GpuCompute.Dispatch> list = new ArrayList<>();
+                list.add(new GpuCompute.Dispatch(kWing, new int[]{k, qh, quarts, ys, qhb, rw, gw, ((rz - gz0) << 16) | (rx - gx0)}, (36 * qh + 127) / 128, k));
+                if (beardHook != null) list.add(beardHook.apply(k));
+                list.addAll(et.prepareRect(rx, rz, rw, rd, l.x0, l.z0, l.w));
+                if ((stageMask & 4) != 0) for (GpuCompute.Dispatch d : extraStages) {
+                    int[] p = d.push().clone();
+                    p[0] = k;
+                    list.add(new GpuCompute.Dispatch(d.kernel(), p, d.gx(), k));
+                }
+                list.add(tile.put(l, rx, rz, rw, rd, gx0, gz0, gw));
+                ms += vk.run(list);
+                if (profile && k >= 32 && profLogged < 2) {
+                    var log = org.slf4j.LoggerFactory.getLogger("pyridium/full-gpu");
+                    double[] t = vk.runTimed(list);
+                    double tot = 0;
+                    for (double v : t) tot += v;
+                    log.info("Tile-Profil Terrain-Rechteck {}x{} Chunks: {} ms gesamt", rw, rd, String.format("%.2f", tot));
+                    for (String line : terrain.profileLast()) log.info("  {}", line);
+                }
             }
-            int[] subTile = new int[sb.n];
-            System.arraycopy(l.rt, off, subTile, 0, sb.n);
-            if (carver != null) carver.setBatch(subTile, sb.n);
-            list.add(tile.put(l, subTile, sb.own, sb.n, terrain.stateBuffer(), biome.outBuffer()));
-            ms += vk.run(list);
-            if (profile && sb.n >= 32 && profLogged < 2) {
-                var log = org.slf4j.LoggerFactory.getLogger("pyridium/full-gpu");
-                double[] t = vk.runTimed(list);
-                double tot = 0;
-                for (double v : t) tot += v;
-                log.info("Tile-Profil Terrain-Teilstapel {} Chunks: {} ms gesamt", sb.n, String.format("%.2f", tot));
-                for (String line : terrain.profileLast()) log.info("  {}", line);
-            }
-            off += sb.n;
-        }
         int set = ring;
         ring = (ring + 1) % RING;
         free[set].acquire();
@@ -395,16 +416,18 @@ public final class FullChunkPipeline implements AutoCloseable {
         copies.add(new long[]{tile.biomeOutBuffer()[0], rbBio[set][0], (long) n * quarts * 4});
         if (light) copies.add(new long[]{bLight[0], rbLight[set][0], (long) n * height * 128});
         if (simon.pyridium.worldgen.gen.TileFeatures.PROFILE) copies.add(tile.profileCopy());
-        featChunks += l.nFeat;
+        featChunks += (long) (l.w - 2) * (l.d - 2);
         ms += vk.run(list, copies);
         if (profile && n >= 16 && profLogged++ < 2) {
             var log = org.slf4j.LoggerFactory.getLogger("pyridium/full-gpu");
             double[] t = vk.runTimed(list);
             double tot = 0;
-            for (double v : t) tot += v;
             StringBuilder sb2 = new StringBuilder();
-            for (int i = 0; i < t.length; i++) sb2.append(String.format(" [%d]%.2f", i, t[i]));
-            log.info("Tile-Profil Feature-Phase {} Chunks (Region {}x{}, {} Terrain-Chunks, {} dekoriert): {} ms gesamt;{}", n, l.w, l.d, l.nRt, l.nFeat, String.format("%.2f", tot), sb2);
+            for (int i = 0; i < t.length; i++) {
+                tot += t[i];
+                sb2.append(String.format(" [%d]%.2f", i, t[i]));
+            }
+            log.info("Tile-Profil Feature-Phase {} Chunks (Region {}x{}): {} ms gesamt;{}", n, l.w, l.d, String.format("%.2f", tot), sb2);
         }
         lastMs = ms;
         int[] own = new int[n];
