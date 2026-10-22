@@ -1,4 +1,5 @@
-// wg_feat.cu - exact feature decoration of one wave of tile chunks (see wgf_core.cuh). One thread per chunk.
+// wg_feat.cu - exact feature decoration of tile chunks (see wgf_core.cuh). One warp per chunk in lockstep: all 32 lanes run the
+// (serial) Vanilla logic redundantly with identical state and results; hot loops (ore blobs, ...) split their iterations over the lanes.
 //
 // Extension layout (each owner edits only its own files):
 //   wgf_pred.cuh   BlockPredicate evaluation              evalBlockPredicate
@@ -34,7 +35,7 @@ __device__ bool placeConfigured(FCtx& c, int featOff, int x, int y, int z)
 
 extern "C" __global__ void __launch_bounds__(64) wg_feat(ExactPush p)
 {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;      // one warp per chunk
     if (i >= p.chunkCount) return;
     // decorated chunks of this launch, enumerated by index arithmetic (no chunk lists): scratchFloats / coordEntries = first tile
     // column / row, coordSegs = chunks per row, pad0 = stride (3: one colour of the 9 waves, 1: all chunks at once)
@@ -77,8 +78,10 @@ extern "C" __global__ void __launch_bounds__(64) wg_feat(ExactPush p)
                     long long t0 = clock64();
                     placeRec(c, pf, 0, cx * 16, minY, cz * 16);
                     unsigned long long* pr = (unsigned long long*)vf_b[10] + ((size_t)step * FPROF_IDX + (idx < FPROF_IDX ? idx : FPROF_IDX - 1)) * 2;
-                    atomicAdd(pr, (unsigned long long)(clock64() - t0));
-                    atomicAdd(pr + 1, 1ull);
+                    if (laneId() == 0) {
+                        atomicAdd(pr, (unsigned long long)(clock64() - t0));
+                        atomicAdd(pr + 1, 1ull);
+                    }
                 } else
                     placeRec(c, pf, 0, cx * 16, minY, cz * 16);
             }

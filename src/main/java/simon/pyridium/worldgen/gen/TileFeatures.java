@@ -155,7 +155,7 @@ public final class TileFeatures implements AutoCloseable {
         if (!WAVES) {
             // all decorated chunks (tile interior: requested chunks + 1-chunk ring) in one launch; overlapping writes at chunk seams race
             int nx = l.w - 2, nz = l.d - 2;
-            if (nx > 0 && nz > 0) list.add(new GpuCompute.Dispatch(kFeat, new int[]{0, nx * nz, 1, 1, nx, 1, 0, 0}, (nx * nz + 63) / 64, 1));
+            if (nx > 0 && nz > 0) list.add(new GpuCompute.Dispatch(kFeat, new int[]{0, nx * nz, 1, 1, nx, 1, 0, 0}, (nx * nz + 1) / 2, 1));   // warp per chunk
         } else
             for (int a = 0; a < 3; a++)
                 for (int b = 0; b < 3; b++) {
@@ -163,7 +163,7 @@ public final class TileFeatures implements AutoCloseable {
                     int tx0 = 1 + Math.floorMod(a - (l.x0 + 1), 3), tz0 = 1 + Math.floorMod(b - (l.z0 + 1), 3);
                     int nx = tx0 <= l.w - 2 ? (l.w - 2 - tx0) / 3 + 1 : 0, nz = tz0 <= l.d - 2 ? (l.d - 2 - tz0) / 3 + 1 : 0;
                     if (nx == 0 || nz == 0) continue;
-                    list.add(new GpuCompute.Dispatch(kFeat, new int[]{0, nx * nz, tx0, tz0, nx, 3, 0, 0}, (nx * nz + 63) / 64, 1));
+                    list.add(new GpuCompute.Dispatch(kFeat, new int[]{0, nx * nz, tx0, tz0, nx, 3, 0, 0}, (nx * nz + 1) / 2, 1));
                 }
         return list;
     }

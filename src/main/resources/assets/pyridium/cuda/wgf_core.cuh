@@ -59,6 +59,16 @@
 #define HM_MB 4
 #define HM_NL 5
 
+// lockstep warp (one chunk per warp, see wg_feat.cu)
+#define WFULL 0xffffffffu
+__device__ __forceinline__ int laneId() { return threadIdx.x & 31; }
+__device__ __forceinline__ int warpInBlock() { return threadIdx.x >> 5; }
+#define FEAT_WARPS 2         // warps per block of wg_feat (64 threads)
+// per-warp shared scratch of the lane-parallel features (ore tested bits, geode crystal candidates, ...)
+#define WSCRATCH_WORDS 1536
+__shared__ unsigned int gWarpScratch[FEAT_WARPS][WSCRATCH_WORDS];
+__device__ __forceinline__ unsigned int* warpScratch() { return gWarpScratch[warpInBlock()]; }
+
 struct FCtx {
     WRand r;
     int cx0, cz0;          // generating chunk
