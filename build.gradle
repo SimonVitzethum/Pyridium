@@ -40,6 +40,8 @@ def isWindows = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT)
 def nativeLib = isWindows ? "pyridium.dll" : "libpyridium.so"
 def nativesDir = isWindows ? "natives/windows-x86_64" : "natives/linux-x86_64"
 def nativeSrc = file("native/pyrit")
+// build.zig targets Zig 0.16; -PzigExe=/path/to/zig selects a different compiler than the one on PATH
+def zigExe = project.findProperty("zigExe") ?: "zig"
 def nativeOut = file("$buildDir/native")
 def dlssSdk = project.findProperty("dlssSdk")
 tasks.register("buildNative", Exec) {
@@ -48,7 +50,7 @@ tasks.register("buildNative", Exec) {
 	inputs.files(fileTree(nativeSrc) { exclude '.zig-cache/**', 'zig-out/**' }).withPropertyName("src").skipWhenEmpty(false)
 	outputs.file(isWindows ? "$nativeOut/bin/$nativeLib" : "$nativeOut/$nativeLib")
 	workingDir nativeSrc
-	def cmd = ["zig", "build", "pyridium", "--release=fast", "--prefix", nativeOut.absolutePath, "--prefix-lib-dir", nativeOut.absolutePath]
+	def cmd = [zigExe, "build", "pyridium", "--release=fast", "--prefix", nativeOut.absolutePath, "--prefix-lib-dir", nativeOut.absolutePath]
 	if (isWindows) cmd.add("-Dtarget=x86_64-windows-gnu")
 	if (dlssSdk != null) cmd.add("-Ddlss-sdk=" + dlssSdk)
 	commandLine cmd
@@ -65,7 +67,7 @@ tasks.register("buildNativeCross", Exec) {
 	inputs.files(fileTree(nativeSrc) { exclude '.zig-cache/**', 'zig-out/**' }).withPropertyName("src").skipWhenEmpty(false)
 	outputs.file(crossIsWindows ? "$crossOut/bin/$crossLib" : "$crossOut/$crossLib")
 	workingDir nativeSrc
-	def cmd = ["zig", "build", "pyridium", "--release=fast", "--prefix", crossOut.absolutePath, "--prefix-lib-dir", crossOut.absolutePath,
+	def cmd = [zigExe, "build", "pyridium", "--release=fast", "--prefix", crossOut.absolutePath, "--prefix-lib-dir", crossOut.absolutePath,
 		"-Dtarget=" + (crossIsWindows ? "x86_64-windows-gnu" : "x86_64-linux-gnu")]
 	if (dlssSdk != null) cmd.add("-Ddlss-sdk=" + dlssSdk)
 	commandLine cmd

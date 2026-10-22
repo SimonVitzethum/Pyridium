@@ -41,6 +41,8 @@
 #define FC_SETW 15       // words per state set
 #define FC_AIR 16        // air state id
 #define FC_SEA 17
+#define FC_PROF 18       // 1: per placed feature clock64 sums into binding 10 ([step][FPROF_IDX] x {cycles, calls})
+#define FPROF_IDX 512
 
 // state flags (FullTables)
 #define F_AIR 1

@@ -77,6 +77,8 @@ public final class FeatureCompiler {
     private final Map<String, Integer> setIds = new HashMap<>();
     private final List<int[]> sets = new ArrayList<>();
     public int placedTotal, placedSupported;
+    /** Registered name per step and feature index (profiling). */
+    public final String[][] names;
 
     public FeatureCompiler(ChunkGenerator gen, List<Holder<Biome>> biomes, WorldGenerationContext ctx) {
         this.pt = new ProviderTable(ctx);
@@ -101,9 +103,11 @@ public final class FeatureCompiler {
         this.nSteps = steps.size();
         int[] dir = new int[nSteps];
         int[] stepOffs = new int[nSteps];
+        this.names = new String[nSteps][];
         for (int s = 0; s < nSteps; s++) {
             FeatureSorter.StepFeatureData sd = steps.get(s);
             int nf = sd.features().size();
+            names[s] = new String[nf];
             int mw = Math.max(1, (nf + 31) / 32);
             int[] words = new int[2 + nf + biomes.size() * mw];
             words[0] = nf;
@@ -119,6 +123,7 @@ public final class FeatureCompiler {
                 if (s >= perStep.size()) continue;
                 for (Holder<PlacedFeature> h : perStep.get(s)) {
                     int idx = sd.indexMapping().applyAsInt(h.value());
+                    names[s][idx] = h.getRegisteredName();
                     words[2 + nf + b * mw + (idx >> 5)] |= 1 << (idx & 31);
                 }
             }

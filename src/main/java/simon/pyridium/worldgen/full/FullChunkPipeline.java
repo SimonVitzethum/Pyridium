@@ -394,6 +394,8 @@ public final class FullChunkPipeline implements AutoCloseable {
         copies.add(new long[]{bHeight[0], rbHeight[set][0], (long) n * 4 * HSTRIDE * 8});
         copies.add(new long[]{tile.biomeOutBuffer()[0], rbBio[set][0], (long) n * quarts * 4});
         if (light) copies.add(new long[]{bLight[0], rbLight[set][0], (long) n * height * 128});
+        if (simon.pyridium.worldgen.gen.TileFeatures.PROFILE) copies.add(tile.profileCopy());
+        featChunks += l.nFeat;
         ms += vk.run(list, copies);
         if (profile && n >= 16 && profLogged++ < 2) {
             var log = org.slf4j.LoggerFactory.getLogger("pyridium/full-gpu");
@@ -411,6 +413,13 @@ public final class FullChunkPipeline implements AutoCloseable {
     }
 
     /** Switches to tile mode: exact feature decoration on a tile (approximate ore/decor stages are skipped). */
+    /** Chunks decorated so far (tile mode, including the 1-chunk ring of each tile). */
+    public long featChunks;
+
+    public simon.pyridium.worldgen.gen.TileFeatures tile() {
+        return tile;
+    }
+
     public void enableTile(simon.pyridium.worldgen.gen.TileFeatures t) {
         this.tile = t;
         kPack.bind(terrainTileBuffers(t, true));

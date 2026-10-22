@@ -71,7 +71,14 @@ extern "C" __global__ void __launch_bounds__(64) wg_feat(ExactPush p)
                 if (pf[0] < 0) continue;
                 wFeatureSeed(c.r, deco, idx, step);
                 c.topStep = step; c.topIdx = idx;
-                placeRec(c, pf, 0, cx * 16, minY, cz * 16);
+                if (gFC[FC_PROF]) {
+                    long long t0 = clock64();
+                    placeRec(c, pf, 0, cx * 16, minY, cz * 16);
+                    unsigned long long* pr = (unsigned long long*)vf_b[10] + ((size_t)step * FPROF_IDX + (idx < FPROF_IDX ? idx : FPROF_IDX - 1)) * 2;
+                    atomicAdd(pr, (unsigned long long)(clock64() - t0));
+                    atomicAdd(pr + 1, 1ull);
+                } else
+                    placeRec(c, pf, 0, cx * 16, minY, cz * 16);
             }
         }
     }

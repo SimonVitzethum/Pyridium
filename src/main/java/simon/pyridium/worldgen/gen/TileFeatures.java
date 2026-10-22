@@ -19,7 +19,10 @@ public final class TileFeatures implements AutoCloseable {
     public final int minY, height, qh, quarts, tileCap, biomeWords, nBiomes;
     private final CudaCompute vk;
     private final FeatureCompiler fc;
-    private final long[] bTS, bHM, bTB, bBSet, bFT, bFlags, bCfg, bWave, bSets, bSin, bMap, bBioOut, bRemap;
+    private final long[] bTS, bHM, bTB, bBSet, bFT, bFlags, bCfg, bWave, bSets, bSin, bMap, bBioOut, bRemap, bProf, rbProf;
+    /** Per placed feature clock64 profile (-Dpyridium.featProfile=true): cycles and calls, [step][PROF_IDX]. */
+    public static final boolean PROFILE = Boolean.getBoolean("pyridium.featProfile");
+    private static final int PROF_IDX = 512;
     private final GpuCompute.Kernel kPut, kHm, kFeat, kGet, kZero;
     private final int waveCap;
     private final long zoomSeed;
@@ -67,15 +70,17 @@ public final class TileFeatures implements AutoCloseable {
         bMap = vk.buffer((long) tileCap * 8);
         bRemap = vk.buffer((long) tileCap * 4);
         bBioOut = vk.deviceBuffer((long) tileCap * quarts * 4);
+        bProf = vk.deviceBuffer((long) fc.nSteps * PROF_IDX * 16);
+        rbProf = vk.readbackBuffer((long) fc.nSteps * PROF_IDX * 16);
         long[] none = {0, 0, 0};
         kPut = vk.kernel(spv, "wg_tile_put", 13, 256);
         kHm = vk.kernel(spv, "wg_tile_hm", 8, 256);
-        kFeat = vk.kernel(spv, "wg_feat", 10, 64);
+        kFeat = vk.kernel(spv, "wg_feat", 11, 64);
         kGet = vk.kernel(spv, "wg_tile_get", 13, 256);
         kZero = vk.kernel(spv, "wg_full_zero", 1, 256);
         kZero.bind(bBSet);
         kHm.bind(bTS, bHM, bTB, bBSet, none, bFlags, bCfg, bWave);
-        kFeat.bind(bTS, bHM, bTB, bBSet, bFT, bFlags, bCfg, bWave, bSets, bSin);
+        kFeat.bind(bTS, bHM, bTB, bBSet, bFT, bFlags, bCfg, bWave, bSets, bSin, bProf);
         kGet.bind(none, none, bTB, none, none, none, none, none, none, none, bBioOut, none, bMap);
     }
 
@@ -168,7 +173,7 @@ public final class TileFeatures implements AutoCloseable {
         IntBuffer c = ExactTerrainPipeline.ints(bCfg[1], 64);
         c.put(0, minY).put(1, height).put(2, l.x0).put(3, l.z0).put(4, l.w).put(5, l.d)
                 .put(6, (int) worldSeed).put(7, (int) (worldSeed >>> 32)).put(8, qh).put(9, nBiomes).put(10, biomeWords).put(11, fc.nSteps)
-                .put(12, fc.dirOff).put(13, (int) zoomSeed).put(14, (int) (zoomSeed >>> 32)).put(15, fc.setWords).put(16, airId).put(17, sea);
+                .put(12, fc.dirOff).put(13, (int) zoomSeed).put(14, (int) (zoomSeed >>> 32)).put(15, fc.setWords).put(16, airId).put(17, sea).put(18, PROFILE ? 1 : 0);
     }
 
     /** Dispatches for one terrain sub-batch: copy states + biomes into the tile. src* = pipeline buffers of the sub-batch. */
@@ -211,6 +216,34 @@ public final class TileFeatures implements AutoCloseable {
         kGet.bind(none, none, bTB, none, none, none, none, none, none, none, bBioOut, none, bMap);
         list.add(new GpuCompute.Dispatch(kGet, new int[]{0, l.n, quarts, 0, 0, 0, 0, 0}, l.n, 1));
         return list;
+    }
+
+    /** Copy descriptor of the profile counters (added to the batch downloads when profiling). */
+    public long[] profileCopy() {
+        return new long[]{bProf[0], rbProf[0], (long) fc.nSteps * PROF_IDX * 16};
+    }
+
+    /** Logs the placed features by accumulated GPU cycles (after a run that included {@link #profileCopy()}). */
+    public void logProfile(org.slf4j.Logger log, int chunks) {
+        var seg = ExactTerrainPipeline.mem(rbProf[1], (long) fc.nSteps * PROF_IDX * 16);
+        List<long[]> rows = new ArrayList<>();
+        long total = 0;
+        for (int s = 0; s < fc.nSteps; s++)
+            for (int i = 0; i < PROF_IDX; i++) {
+                long cyc = seg.get(java.lang.foreign.ValueLayout.JAVA_LONG, ((long) s * PROF_IDX + i) * 16);
+                long calls = seg.get(java.lang.foreign.ValueLayout.JAVA_LONG, ((long) s * PROF_IDX + i) * 16 + 8);
+                if (calls == 0) continue;
+                rows.add(new long[]{s, i, cyc, calls});
+                total += cyc;
+            }
+        rows.sort((a, b) -> Long.compare(b[2], a[2]));
+        log.info("Feature-Profil ({} Chunks dekoriert, {} Mcyc gesamt = {} Mcyc/Chunk):", chunks, total / 1_000_000, String.format("%.2f", total / 1e6 / Math.max(1, chunks)));
+        for (int r = 0; r < Math.min(40, rows.size()); r++) {
+            long[] row = rows.get(r);
+            String nm = row[1] < fc.names[(int) row[0]].length ? fc.names[(int) row[0]][(int) row[1]] : "?";
+            log.info(String.format("  %5.1f%% %8.2f Mcyc %7d Aufrufe %8.0f kcyc/Aufruf  s%d #%d %s", 100.0 * row[2] / Math.max(1, total), row[2] / 1e6, row[3],
+                    row[2] / 1e3 / row[3], row[0], row[1], nm));
+        }
     }
 
     @Override
