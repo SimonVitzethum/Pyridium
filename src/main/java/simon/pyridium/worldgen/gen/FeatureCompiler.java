@@ -76,7 +76,7 @@ public final class FeatureCompiler {
     private final Map<PlacedFeature, Integer> pfOff = new IdentityHashMap<>();
     private final Map<String, Integer> setIds = new HashMap<>();
     private final List<int[]> sets = new ArrayList<>();
-    public int placedTotal, placedSupported, parallelCounts, specCounts;
+    public int placedTotal, placedSupported;
     /** Registered name per step and feature index (profiling). */
     public final String[][] names;
 
@@ -130,13 +130,17 @@ public final class FeatureCompiler {
             stepOffs[s] = pt.appendWords(words);
         }
         this.dirOff = pt.appendWords(stepOffs);
-        LOG.info("Feature-Tabelle: {} Schritte, {} PlacedFeatures, davon exakt portiert {}; {} count-Schleifen lane-parallel (statische Zufallsfolge), {} spekulativ (Praefix bis zum ersten Filter)",
-                nSteps, placedTotal, placedSupported, parallelCounts, specCounts);
+        LOG.info("Feature-Tabelle: {} Schritte, {} PlacedFeatures, davon exakt portiert {}", nSteps, placedTotal, placedSupported);
         if (!unsupportedCount.isEmpty()) LOG.info("Noch nicht portiert (Typ -> Anzahl PlacedFeatures): {}", unsupportedCount);
     }
 
+    /** The record table after the datapack compiler's optimiser passes (Zig, native/pyrit/dpc). */
     public int[] table() {
-        return pt.toArray();
+        int[] t = pt.toArray();
+        int[] placed = pfOff.values().stream().mapToInt(Integer::intValue).toArray();
+        int[] st = simon.pyridium.worldgen.dpc.Dpc.schedule(t, placed);
+        LOG.info("Datapack-Compiler (Zig): {} count-Schleifen, {} lane-parallel (statische Zufallsfolge), {} spekulativ", st[0], st[1], st[2]);
+        return t;
     }
 
     /** Concatenated state sets (setWords words each). */
@@ -199,18 +203,7 @@ public final class FeatureCompiler {
             int[] words = new int[2 + pf.placement().size()];
             words[0] = pf.placement().size();
             words[1] = featOff;
-            Object featObj = pf.feature().value();
-            for (int i = 0; i < pf.placement().size(); i++) {
-                PlacementModifier m = pf.placement().get(i);
-                if (m instanceof CountPlacement cp) {
-                    // optimiser pass: static random steps per attempt of the chain tail -> lane-parallel count loop (DrawAnalysis)
-                    int steps = DrawAnalysis.tailSteps(pf.placement(), i + 1, featObj);
-                    int[] spec = steps < 0 ? DrawAnalysis.specPrefix(pf.placement(), i + 1) : null;
-                    if (steps >= 0) parallelCounts++;
-                    if (spec != null) specCounts++;
-                    words[2 + i] = pt.appendWords(new int[]{MOD_COUNT, pt.intProvider(cp.count()), steps, spec != null ? spec[0] : 0, spec != null ? spec[1] : 0});
-                } else words[2 + i] = pt.appendWords(encodeModifier(m));
-            }
+            for (int i = 0; i < pf.placement().size(); i++) words[2 + i] = pt.appendWords(encodeModifier(pf.placement().get(i)));
             off = pt.appendWords(words);
             placedSupported++;
         } catch (ProviderTable.Unsupported e) {

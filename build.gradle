@@ -38,6 +38,7 @@ java {
 // das Standard-Toolkit-Verzeichnis.
 def isWindows = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("windows")
 def nativeLib = isWindows ? "pyridium.dll" : "libpyridium.so"
+def dpcLib = isWindows ? "pyridium_dpc.dll" : "libpyridium_dpc.so"
 def nativesDir = isWindows ? "natives/windows-x86_64" : "natives/linux-x86_64"
 def nativeSrc = file("native/pyrit")
 def nativeOut = file("$buildDir/native")
@@ -57,6 +58,7 @@ tasks.register("buildNative", Exec) {
 // kein SDK, alles CUDA-seitige ist dynamisch). Ein Jar läuft auf beiden OS.
 def crossIsWindows = !isWindows
 def crossLib = crossIsWindows ? "pyridium.dll" : "libpyridium.so"
+def crossDpcLib = crossIsWindows ? "pyridium_dpc.dll" : "libpyridium_dpc.so"
 def crossDir = crossIsWindows ? "windows-x86_64" : "linux-x86_64"
 def crossOut = file("$buildDir/native-cross")
 tasks.register("buildNativeCross", Exec) {
@@ -76,12 +78,14 @@ processResources {
 	dependsOn("buildNative", "buildNativeCross")
 	from(nativeOut) {
 		include "**/" + nativeLib
-		eachFile { d -> d.path = nativesDir + "/" + nativeLib }
+		include "**/" + dpcLib
+		eachFile { d -> d.path = nativesDir + "/" + d.name }
 		includeEmptyDirs = false
 	}
 	from(crossOut) {
 		include "**/" + crossLib
-		eachFile { d -> d.path = "natives/" + crossDir + "/" + crossLib }
+		include "**/" + crossDpcLib
+		eachFile { d -> d.path = "natives/" + crossDir + "/" + d.name }
 		includeEmptyDirs = false
 	}
 }

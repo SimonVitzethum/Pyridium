@@ -183,6 +183,8 @@ pub fn build(b: *std.Build) void {
     // Build-Werkzeug testen
     const fixup_test = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("tools/ptx_fixup.zig"), .target = b.graph.host }) });
     test_step.dependOn(&b.addRunArtifact(fixup_test).step);
+    const dpc_test = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("dpc/root.zig"), .target = b.graph.host }) });
+    test_step.dependOn(&b.addRunArtifact(dpc_test).step);
     const quality_test = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("pyridium/quality.zig"), .target = b.graph.host }) });
     test_step.dependOn(&b.addRunArtifact(quality_test).step);
     const spectator_test = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("pyridium/spectator.zig"), .target = b.graph.host }) });
@@ -212,7 +214,13 @@ pub fn build(b: *std.Build) void {
         const plib = b.addLibrary(.{ .name = "pyridium", .linkage = .dynamic, .root_module = pm });
         const inst = b.addInstallArtifact(plib, .{});
         b.getInstallStep().dependOn(&inst.step);
-        b.step("pyridium", "libpyridium.so bauen").dependOn(&inst.step);
+        // datapack compiler (pure Zig, no GPU/window dependencies: also loaded by dedicated servers)
+        const dpc = b.addLibrary(.{ .name = "pyridium_dpc", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("dpc/root.zig"), .target = target, .optimize = optimize }) });
+        const dpc_inst = b.addInstallArtifact(dpc, .{});
+        b.getInstallStep().dependOn(&dpc_inst.step);
+        const pstep = b.step("pyridium", "libpyridium.so + libpyridium_dpc.so bauen");
+        pstep.dependOn(&inst.step);
+        pstep.dependOn(&dpc_inst.step);
     }
 
     // Demo: Minecraft-artige Welt, Zuschauermodus (Wayland-Fenster, dynamisch
