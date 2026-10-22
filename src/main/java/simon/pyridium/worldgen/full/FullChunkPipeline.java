@@ -31,6 +31,8 @@ public final class FullChunkPipeline implements AutoCloseable {
     private static final long[] NONE = {0, 0, 0};
 
     public final int minY, height, sections, capacity, bcap, qh, quarts, ys, qhb;
+    /** Output chunks per run (pack/heightmap/light/readback buffers): the terrain batch capacity, or a whole tile's requests in tile mode. */
+    public final int outCap;
     private final CudaCompute vk;
     private final TerrainSource terrain;
     private final ExactBiomePipeline biome;
@@ -106,7 +108,7 @@ public final class FullChunkPipeline implements AutoCloseable {
     }
 
     public FullChunkPipeline(CudaCompute vk, TerrainSource terrain, ExactBiomePipeline biome, FullTables tables, int[] bitsTable,
-                             int[] bioMap, int[] decorTable, long seed, int capacity, int biomeCapacity, int seaLevel, int airId, int waterId, int lavaId, int bedrockId,
+                             int[] bioMap, int[] decorTable, long seed, int capacity, int outCapacity, int biomeCapacity, int seaLevel, int airId, int waterId, int lavaId, int bedrockId,
                              GpuCompute.BinarySource src, boolean light) throws Exception {
         this.vk = vk;
         this.terrain = terrain;
@@ -115,6 +117,7 @@ public final class FullChunkPipeline implements AutoCloseable {
         this.height = terrain.height();
         this.sections = height >> 4;
         this.capacity = capacity;
+        this.outCap = Math.max(capacity, outCapacity);
         this.bcap = biomeCapacity;
         this.qh = terrain.qh();
         this.qhb = biome.qh;
@@ -145,14 +148,14 @@ public final class FullChunkPipeline implements AutoCloseable {
         bOre = vk.upload(toInts(tables.ore));
         bSlots = vk.buffer(capacity * 9L * 4);
         bMap = vk.upload(bioMap);
-        bPack = vk.deviceBuffer((long) capacity * sections * SEC_STRIDE * 4);
-        bHeight = vk.deviceBuffer((long) capacity * 4 * HSTRIDE * 8);
-        bLight = light ? vk.deviceBuffer((long) capacity * height * 128) : vk.deviceBuffer(16);
+        bPack = vk.deviceBuffer((long) outCap * sections * SEC_STRIDE * 4);
+        bHeight = vk.deviceBuffer((long) outCap * 4 * HSTRIDE * 8);
+        bLight = light ? vk.deviceBuffer((long) outCap * height * 128) : vk.deviceBuffer(16);
         for (int i = 0; i < RING; i++) {
-            rbPack[i] = vk.readbackBuffer((long) capacity * sections * SEC_STRIDE * 4);
-            rbHeight[i] = vk.readbackBuffer((long) capacity * 4 * HSTRIDE * 8);
+            rbPack[i] = vk.readbackBuffer((long) outCap * sections * SEC_STRIDE * 4);
+            rbHeight[i] = vk.readbackBuffer((long) outCap * 4 * HSTRIDE * 8);
             rbBio[i] = vk.readbackBuffer((long) biomeCapacity * quarts * 4);
-            rbLight[i] = vk.readbackBuffer(light ? (long) capacity * height * 128 : 16);
+            rbLight[i] = vk.readbackBuffer(light ? (long) outCap * height * 128 : 16);
             free[i] = new Semaphore(1);
         }
         kWin = kernel(src, "wg_full_win", 4, 128);
@@ -361,11 +364,15 @@ public final class FullChunkPipeline implements AutoCloseable {
         int n = l.n;
         tile.configure(l);
         double ms = 0;
+        long w0 = System.nanoTime();
         if (carver != null) ms += vk.run(carver.prepareTile(l.x0, l.z0, l.w, l.d));
+        long w1 = System.nanoTime();
         // biome grid: the tile plus a 1-chunk ring (the terrain windows read the neighbours)
         int gx0 = l.x0 - 1, gz0 = l.z0 - 1, gw = l.w + 2, gd = l.d + 2;
         if (gw * gd > biome.capacity) throw new IllegalStateException("biome grid " + gw * gd + " > " + biome.capacity);
         ms += vk.run(biome.prepareGrid(gx0, gz0, gw, gd, kBioFill));
+        long w2 = System.nanoTime();
+        long wStruct = 0, wTerrain = 0;
         tile.bindSources(terrain.stateBuffer(), biome.outBuffer());
         // terrain rectangles of up to `capacity` chunks (8 columns wide)
         int rwMax = Math.min(l.w, 8), rdMax = Math.max(1, capacity / rwMax);
@@ -380,7 +387,9 @@ public final class FullChunkPipeline implements AutoCloseable {
                         xz[j * 2] = (rx + j % rw) * 16;
                         xz[j * 2 + 1] = (rz + j / rw) * 16;
                     }
+                    long ws = System.nanoTime();
                     beforeRun.accept(k, xz);
+                    wStruct += System.nanoTime() - ws;
                 }
                 List<GpuCompute.Dispatch> list = new ArrayList<>();
                 list.add(new GpuCompute.Dispatch(kWing, new int[]{k, qh, quarts, ys, qhb, rw, gw, ((rz - gz0) << 16) | (rx - gx0)}, (36 * qh + 127) / 128, k));
@@ -392,7 +401,9 @@ public final class FullChunkPipeline implements AutoCloseable {
                     list.add(new GpuCompute.Dispatch(d.kernel(), p, d.gx(), k));
                 }
                 list.add(tile.put(l, rx, rz, rw, rd, gx0, gz0, gw));
+                long wt = System.nanoTime();
                 ms += vk.run(list);
+                wTerrain += System.nanoTime() - wt;
                 if (profile && k >= 32 && profLogged < 2) {
                     var log = org.slf4j.LoggerFactory.getLogger("pyridium/full-gpu");
                     double[] t = vk.runTimed(list);
@@ -417,7 +428,11 @@ public final class FullChunkPipeline implements AutoCloseable {
         if (light) copies.add(new long[]{bLight[0], rbLight[set][0], (long) n * height * 128});
         if (simon.pyridium.worldgen.gen.TileFeatures.PROFILE) copies.add(tile.profileCopy());
         featChunks += (long) (l.w - 2) * (l.d - 2);
+        long w3 = System.nanoTime();
         ms += vk.run(list, copies);
+        long w4 = System.nanoTime();
+        wallMs[0] += (w1 - w0) / 1e6; wallMs[1] += (w2 - w1) / 1e6; wallMs[2] += wStruct / 1e6; wallMs[3] += wTerrain / 1e6;
+        wallMs[4] += (w3 - w2 - wStruct - wTerrain) / 1e6; wallMs[5] += (w4 - w3) / 1e6; wallTiles++;
         if (profile && n >= 16 && profLogged++ < 2) {
             var log = org.slf4j.LoggerFactory.getLogger("pyridium/full-gpu");
             double[] t = vk.runTimed(list);
@@ -436,6 +451,17 @@ public final class FullChunkPipeline implements AutoCloseable {
     }
 
     /** Switches to tile mode: exact feature decoration on a tile (approximate ore/decor stages are skipped). */
+    /** Wall ms per tile section (carver, biome grid, structure prep (CPU), terrain runs, other host work, features + output + download). */
+    public final double[] wallMs = new double[6];
+    public int wallTiles;
+
+    public String wallReport() {
+        String[] names = {"carver", "biomgrid", "strukturCPU", "terrain", "hostRest", "features+out"};
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < names.length; i++) b.append(String.format(" %s=%.1f", names[i], wallMs[i] / Math.max(1, wallTiles)));
+        return "Wand ms je Tile:" + b;
+    }
+
     /** Chunks decorated so far (tile mode, including the 1-chunk ring of each tile). */
     public long featChunks;
 

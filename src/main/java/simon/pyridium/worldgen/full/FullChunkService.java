@@ -457,12 +457,13 @@ public final class FullChunkService {
         double wall = 0;
         double[] stage = new double[pipe.stageMs.length];
         // tile mode: square requests that fill a tile (side + 4 ring chunks); otherwise 12-wide strips of one terrain batch
-        int sq = pipe.tile() != null ? Math.min((int) Math.sqrt(pipe.tile().tileCap) - 4, (int) Math.sqrt(pipe.capacity)) : 0;   // output buffers hold `capacity` chunks
+        int sq = pipe.tile() != null ? (int) Math.sqrt(pipe.tile().tileCap) - 4 : 0;
         if (sq > 0) n = sq * sq;
         for (int iter = 0; iter < 26; iter++) {
             int[] xz = new int[n * 2];
             for (int i = 0; i < n; i++) {
-                int gx = sq > 0 ? iter * (sq + 7) + 4000 + i % sq : iter * 40 + 4000 + i % 12, gz = sq > 0 ? i / sq + iter * 3 : (i / 12) + iter * 11;
+                // tile mode: consecutive tiles of one contiguous area (rows of 6 tiles), like generating a large region
+                int gx = sq > 0 ? 4000 + (iter % 6) * sq + i % sq : iter * 40 + 4000 + i % 12, gz = sq > 0 ? (iter / 6) * sq + i / sq : (i / 12) + iter * 11;
                 xz[i * 2] = gx * 16;
                 xz[i * 2 + 1] = gz * 16;
             }
@@ -482,6 +483,7 @@ public final class FullChunkService {
         for (int i = 0; i < FullChunkPipeline.STAGES.length; i++) sb.append(' ').append(FullChunkPipeline.STAGES[i]).append('=').append(String.format("%.4f", stage[i] / Math.max(1, profChunks)));
         LOG.info("SelfBench GPU-only: {} Chunks in {} ms = {} Chunks/s (Stapel {}, sync+Download inkl.); ms/Chunk je Stufe (separat gemessen):{}", chunks,
                 String.format("%.1f", wall), String.format("%.0f", chunks / (wall / 1000)), n, sb);
+        if (pipe.tile() != null) LOG.info("SelfBench {}", pipe.wallReport());
         if (pipe.tile() != null && simon.pyridium.worldgen.gen.TileFeatures.PROFILE) pipe.tile().logProfile(LOG, (int) pipe.featChunks);
         pipe.profile = PROFILE;
         java.util.Arrays.fill(pipe.stageMs, 0);
@@ -574,7 +576,7 @@ public final class FullChunkService {
             map[i] = terrain.biomeIndex(biome.biomes.biomes.get(i));
             if (map[i] < 0) throw new IllegalStateException("Biom " + biome.biomes.biomes.get(i).getRegisteredName() + " fehlt in der Terraintabelle");
         }
-        FullChunkPipeline pipe = new FullChunkPipeline(gvk, terrain, biome, g.tables, g.bitsTable, map, FullDecor.build(biome.biomes.biomes), g.seed, cap,
+        FullChunkPipeline pipe = new FullChunkPipeline(gvk, terrain, biome, g.tables, g.bitsTable, map, FullDecor.build(biome.biomes.biomes), g.seed, cap, EXACT_FEATURES && !g.fast ? tileCap(cap) : cap,
                 biome.capacity, g.sea, Block.BLOCK_STATE_REGISTRY.getId(Blocks.AIR.defaultBlockState()), Block.BLOCK_STATE_REGISTRY.getId(Blocks.WATER.defaultBlockState()),
                 Block.BLOCK_STATE_REGISTRY.getId(Blocks.LAVA.defaultBlockState()), Block.BLOCK_STATE_REGISTRY.getId(Blocks.BEDROCK.defaultBlockState()),
                 ExactTerrainPipeline.JAR, !Boolean.getBoolean("pyridium.fullNoLight"));
