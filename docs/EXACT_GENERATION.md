@@ -7,7 +7,7 @@ den Plan. Das ältere Design in `GPU_WORLDGEN.md` nennt Bitgleichheit „kein Zi
 ## Ziel und Vorgaben
 
 Der GPU-Pfad soll Vanilla-26.3-Chunks Block für Block reproduzieren (Ziel > 99,5 % der Nicht-Luft-Blöcke einer Region), für **jedes
-Datapack** (z. B. Terralith), mit mindestens 10 000 Chunks/s bei 50 % GPU-Zeit. Vorgaben des Auftraggebers, die den Entwurf bestimmen:
+Datapack** (z. B. Terralith), mit mindestens 20 000 Chunks/s. Vorgaben des Auftraggebers, die den Entwurf bestimmen:
 
 * Terrain, Features und Strukturen kommen ausschließlich aus Registries/Datapacks. Nichts ist für einzelne Features, Biome, Blöcke oder
   Strukturen hartcodiert; die Engine kennt nur die Vanilla-Feature-*Typen* als parametrisierte Bausteine.
@@ -80,7 +80,35 @@ Selektoren, Scheiben, Seen, Quellen, Eis, Geoden, Tropfstein, Fossilien, Pilze, 
 
 ## Geschwindigkeit (ehrlich: noch weit unter dem Ziel)
 
-Gemessen mit `-Dpyridium.fullSelfBench=true` (GPU-only, 64-Chunk-Stapel, nur Erz-Features): **35 Chunks/s**. Aufteilung je 64-Chunk-Stapel:
+### Aktuelle Ausgangsmessung (2026-10-29)
+
+Auf `1e5536f`, NVIDIA GeForce RTX 5070 Laptop GPU (sm_120), lieferte der exakte
+Vollchunk-Selbsttest **1 303 Chunks/s**: 3 380 angeforderte Chunks in 2 593,4 ms,
+169 Chunks pro Tile, inklusive Synchronisierung und Download. Die GPU wurde mit
+anderen Prozessen geteilt. Dies ist ein einzelner Lauf, kein garantierter Durchsatz;
+das Ziel liegt nun bei 20 000 Chunks/s. Der Test verwendet einen zusammenhängenden
+Bereich ab Chunk `(4000, 0)` und ist kein Datapack- oder Blockvergleich.
+
+Der Compiler meldete 241 von 260 PlacedFeatures als portiert; weitere 11
+Strukturprozessor-Regeln mit Welt-/Positionsprädikaten wurden übersprungen. Der
+Durchsatz ist deshalb **kein Nachweis vollständiger Datapack-Unterstützung**.
+Das Tile-Wandzeitprotokoll meldete 54,7 ms Strukturvorbereitung, 42,1 ms Terrain
+und 41,0 ms Features/Ausgabe je Tile. Diese Zahlen enthalten auch Aufwärm- und
+Profiliterationen und mögliche Wartezeiten auf GPU-Arbeit; sie sind nicht direkt
+als additive Aufteilung der obigen Durchsatzmessung zu interpretieren.
+
+Reproduktion (der Testlauf verwendet eine Wegwerfkopie des Spielstands):
+
+```sh
+CMP_R=0 CMP_EXTRA_JVM='-Dpyridium.fullMode=exact -Dpyridium.fullSelfBench=true -Dpyridium.fullProfile=true -Dpyridium.autoQuit=90' \
+  bash tools/cmp_run.sh gpu build/scratch/none
+```
+
+Die `SelfBench`- und `Noch nicht portiert`-Zeilen stehen im am Ende angegebenen
+`latest.log`. Für einen Kompatibilitätsnachweis müssen zusätzlich Vanilla- und
+GPU-Blockdumps für jedes getestete Datapack verglichen werden.
+
+Ältere Messung mit `-Dpyridium.fullSelfBench=true` (GPU-only, 64-Chunk-Stapel, nur Erz-Features): **35 Chunks/s**. Aufteilung je 64-Chunk-Stapel:
 Terrain+Aquifer+Surface ~8 ms (0,13 ms/Chunk), Carver-Simulation 20-28 ms, Feature-Phase 9 Wellen à 150-190 ms mit je nur ~12 Threads
 (ein Thread dekoriert einen ganzen Chunk seriell, latenzgebunden). Mit allen 241 Features und Land (Bäume) ist die Feature-Phase deutlich langsamer:
 im Test-Harness (inkl. Minecraft-Chunksystem) 1,6-3,3 Chunks/s. FP64 ist der nächste Hebel: Anteil im SASS Carver 12 %, Aquifer 8 %, Surface 13 %, Features 3 %.
