@@ -41,7 +41,7 @@ pub const Look = extern struct {
     stone: u32, // eine volle Form: steht für Verborgenes
 };
 pub const View = extern struct { eye: [3]f64, forward: [3]f32, up: [3]f32, fov_y: f32, time: f32, sun: [3]f32, day: f32, budget_ms: f32, rain: f32 };
-pub const Stats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0, cpu_ms: f32 = 0, sections: u32 = 0, waiting: u32 = 0, regions_left: u32 = 0, free_mb: u32 = 0, bodies: u32 = 0, from_disk: u32 = 0 };
+pub const Stats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0, cpu_ms: f32 = 0, sections: u32 = 0, waiting: u32 = 0, regions_left: u32 = 0, free_mb: u32 = 0, bodies: u32 = 0, from_disk: u32 = 0, share: f32 = 1 };
 pub const Body = extern struct { mesh: u32, id: u32, transform: [12]f32 };
 
 const gpa = std.heap.smp_allocator;
@@ -93,6 +93,10 @@ const World = struct {
     names: regions.Names,
     base: [2]i32 = .{ 0, 0 }, // Block, an dem das Feld beginnt
     opened: bool = false,
+    share: f32 = 1, // Strahlen je Bildpunkt entlang einer Kante
+    fixed: bool = false, // vom Benutzer vorgegeben
+    pace: f64 = 0, // Rechenzeit der letzten Bilder zusammen, ms
+    paced: u32 = 0,
     settled: bool = false, // die Umgebung stand schon einmal ganz als Dreiecke da
     laid: bool = false, // das Feld gibt es; `base` darf sich ändern, solange es leer ist
     kinds: Kinds,
@@ -889,6 +893,33 @@ const World = struct {
 
     // -------------------------------------------------------- Bild
 
+    /// So viele Strahlen, wie die Karte in der Zeit schafft: das Bild behält seine Größe, der Verlauf
+    /// ergänzt den Rest. Wechselt selten, denn der Verlauf beginnt dabei von vorn.
+    fn balance(w: *World) !void {
+        const span = 60;
+        if (w.fixed or w.columns.count() == 0) return;
+        w.pace += w.stats.trace_ms + w.stats.filter_ms;
+        w.paced += 1;
+        if (w.paced < span) return;
+        const ms = w.pace / span;
+        w.pace = 0;
+        w.paced = 0;
+        const steps = [_]f32{ 1, 0.7, 0.5 };
+        const at = std.mem.indexOfScalar(f32, &steps, w.share) orelse 0;
+        if (at == 0 and ms > 7 or at == 1 and ms > 13) return w.rays(steps[at + 1]);
+        // zurück nur, wenn es danach sicher reicht: die Zeit wächst mit der Zahl der Strahlen
+        if (at != 0) {
+            const more = steps[at - 1] / w.share;
+            const limit: f64 = if (at == 1) 5.5 else 10;
+            if (ms * more * more < limit) return w.rays(steps[at - 1]);
+        }
+    }
+    fn rays(w: *World, share: f32) !void {
+        try check(p.pyr_set_scale(w.ctx, share));
+        w.share = share;
+        w.stats.share = share;
+    }
+
     fn frame(w: *World, v: *const View) !void {
         const start = now();
         if (w.opened) for (w.base, [2]f64{ v.eye[0], v.eye[2] }) |b, e| {
@@ -898,6 +929,7 @@ const World = struct {
                 break;
             }
         };
+        try w.balance();
         const first = !w.opened;
         if (first) try w.open(v.eye);
         const eye = w.local(v.eye);
@@ -961,6 +993,12 @@ export fn pmc_resize(width: u32, height: u32) c_int {
     w.width = width;
     w.height = height;
     return 0;
+}
+/// Anteil der Strahlen je Kante, 0,25 bis 1; 0: richtet sich nach der Rechenzeit
+export fn pmc_scale(share: f32) c_int {
+    const w = world orelse return 1;
+    w.fixed = share != 0;
+    return if (share == 0) 0 else done(w.rays(share));
 }
 /// Eine andere Dimension: alles vergessen. `folder`: ihre Regionsdateien (nur gelesen; leer: keine
 /// Ferne), `cache`: hier liegt das fertige Feld (leer: nirgends). `haze`: Licht von überall statt

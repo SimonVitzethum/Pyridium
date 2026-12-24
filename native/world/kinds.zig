@@ -361,7 +361,7 @@ fn want(q: *Kinds, m: u16, fresh: *std.ArrayList(u16), tiles: *std.ArrayList(u32
     q.index[m - 1] = next.*;
     next.* += 1;
     try fresh.append(gpa, m);
-    if (s.kind == 0) for (s.tiles) |t| if (q.home.items[t][0] == 0 and std.mem.indexOfScalar(u32, tiles.items, t) == null) try tiles.append(gpa, t);
+    if (s.kind != 1) for (s.tiles) |t| if (q.home.items[t][0] == 0 and std.mem.indexOfScalar(u32, tiles.items, t) == null) try tiles.append(gpa, t);
 }
 /// Meldet Zellen `list` (Nummern ab 1) an; das Feld muss es geben
 pub fn wake(q: *Kinds, ctx: *p.Context, list: []const u16) !void {
@@ -409,7 +409,7 @@ pub fn wake(q: *Kinds, ctx: *p.Context, list: []const u16) !void {
         const s = q.stuffs[m - 1];
         const i = q.index[m - 1];
         try check(p.pyr_set_material(ctx, i, &.{ .color = if (s.kind == 0) .{ 0.5, 0.5, 0.5 } else s.clear, .emission = s.glow, .kind = s.kind, .ior = s.ior }));
-        if (s.kind != 0) continue;
+        if (s.kind == 1) continue; // Wasser hat keine Textur
         for (0..3) |k| {
             var faces: u32 = 0;
             for (0..3) |j| if (s.tiles[j] == s.tiles[k]) {

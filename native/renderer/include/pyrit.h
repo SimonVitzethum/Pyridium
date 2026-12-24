@@ -40,7 +40,9 @@ enum {
                                  at flat angles, colours it by the length of the way and so also the
                                  sunlight behind it, which curved meshes gather. Meshes: closed, corners
                                  counterclockwise from outside, best with normals. Not for spheres and
-                                 segments, not in movers */
+                                 segments, not in movers.
+                                 The alpha of its texture is not height but how much it covers:
+                                 from one half on it is seen as a surface, the rest shines through */
 };
 
 /* Mean appearance of a material where it is too small for its texture; linear, 0..1 */
@@ -97,6 +99,9 @@ const char *pyr_error(void);
 int pyr_create(const PyrInfo *info, PyrContext **out);
 void pyr_destroy(PyrContext *ctx);
 int pyr_resize(PyrContext *ctx, uint32_t width, uint32_t height);
+/* Rays for a picture of scale x scale the size (1/4 to 1, 1 after pyr_create); the finished one has the
+ * full size and gathers its detail over the frames. Drops the history. */
+int pyr_set_scale(PyrContext *ctx, float scale);
 /* Graphics memory in bytes, as the driver reports it. A triangle takes about 30. */
 int pyr_memory(PyrContext *ctx, uint64_t *free, uint64_t *total);
 

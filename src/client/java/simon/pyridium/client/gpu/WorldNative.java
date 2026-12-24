@@ -18,7 +18,7 @@ public final class WorldNative {
 	private static final ValueLayout.OfInt I = ValueLayout.JAVA_INT;
 	private static final ValueLayout.OfLong L = ValueLayout.JAVA_LONG;
 	private static SymbolLookup lib;
-	private static MethodHandle error, create, destroy, resize, enter, section, leave, frame, image, stats, mesh, freeMesh, bodies, particles, sprite, pictureBytes, press, addPicture, showPicture;
+	private static MethodHandle error, create, destroy, resize, scale, enter, section, leave, frame, image, stats, mesh, freeMesh, bodies, particles, sprite, pictureBytes, press, addPicture, showPicture;
 
 	private WorldNative() {
 	}
@@ -30,6 +30,7 @@ public final class WorldNative {
 		create = fn("pmc_create", FunctionDescriptor.of(I, I, I, L));
 		destroy = fn("pmc_destroy", FunctionDescriptor.ofVoid());
 		resize = fn("pmc_resize", FunctionDescriptor.of(I, I, I));
+		scale = fn("pmc_scale", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT));
 		enter = fn("pmc_enter", FunctionDescriptor.of(I, L, L, L, L, I, L));
 		section = fn("pmc_section", FunctionDescriptor.of(I, I, I, I, L, I));
 		leave = fn("pmc_leave", FunctionDescriptor.of(I, I, I));
@@ -117,6 +118,13 @@ public final class WorldNative {
 	public static void resize(int width, int height) {
 		try {
 			check((int)resize.invokeExact(width, height), "Bildgröße");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** Anteil der Strahlen je Bildkante; 0 = nach Rechenzeit */
+	public static void scale(float share) {
+		try {
+			check((int)scale.invokeExact(share), "Strahlen je Bildpunkt");
 		} catch (Throwable t) { throw wrap(t); }
 	}
 

@@ -18,10 +18,12 @@ import simon.pyridium.client.gpu.WorldNative;
 /** Die Welt durch Pyrit: Kamera, Sonne und Chunks des Spiels hinein, das Bild ins Hauptziel. */
 public final class PyritWorld {
 	private static final Logger LOGGER = LogUtils.getLogger();
-	private static final long VIEW = MemoryUtil.nmemCalloc(1, 80), STATS = MemoryUtil.nmemCalloc(1, 36);
+	private static final long VIEW = MemoryUtil.nmemCalloc(1, 80), STATS = MemoryUtil.nmemCalloc(1, 40);
 	private static final long START = System.nanoTime();
 	/** Höchstens so viel eines Bilds für geladene Chunks */
 	private static final long SYNC_NANOS = Long.getLong("pyridium.sectionNanos", 1_500_000L);
+	/** Strahlen je Bildkante, .25 bis 1; 0 = so viele, wie schnell genug gehen */
+	static final float SHARE = Float.parseFloat(System.getProperty("pyridium.scale", "0"));
 	private static final float BUDGET_MS = Float.parseFloat(System.getProperty("pyridium.budgetMs", "8"));
 
 	private static boolean created, entered, failed;
@@ -166,8 +168,8 @@ public final class PyritWorld {
 		long now = System.currentTimeMillis();
 		if (now < nextLog) return;
 		if (nextLog != 0) LOGGER.info(String.format(java.util.Locale.ROOT,
-			"Pyridium: Strahlen %.2f ms, Bild %.2f ms, CPU: Feld %.2f ms, Chunks %.2f ms, Wesen %.2f ms; %d Abschnitte, %d warten; %d Regionen offen, %d vom Feld auf der Platte; %d Körper, %d MiB frei",
-			sumTrace / frames, sumFilter / frames, sumCpu / frames, sumSync / frames, sumBodies / frames, MemoryUtil.memGetInt(STATS + 12), MemoryUtil.memGetInt(STATS + 16),
+			"Pyridium: Strahlen %.2f ms (Maßstab %.2f), Bild %.2f ms, CPU: Feld %.2f ms, Chunks %.2f ms, Wesen %.2f ms; %d Abschnitte, %d warten; %d Regionen offen, %d vom Feld auf der Platte; %d Körper, %d MiB frei",
+			sumTrace / frames, MemoryUtil.memGetFloat(STATS + 36), sumFilter / frames, sumCpu / frames, sumSync / frames, sumBodies / frames, MemoryUtil.memGetInt(STATS + 12), MemoryUtil.memGetInt(STATS + 16),
 			MemoryUtil.memGetInt(STATS + 20), MemoryUtil.memGetInt(STATS + 32), MemoryUtil.memGetInt(STATS + 28), MemoryUtil.memGetInt(STATS + 24)));
 		nextLog = now + 5000;
 		frames = 0;

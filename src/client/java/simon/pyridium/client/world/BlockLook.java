@@ -68,7 +68,8 @@ final class BlockLook {
 	private record Layer(TextureAtlasSprite sprite, int tint, List<Integer> m, List<Integer> box) {
 	}
 
-	private record Tile(List<Layer> layers) {
+	/** glass: im vierten Kanal steht, wie viel die Textur verdeckt, statt der Höhe */
+	private record Tile(List<Layer> layers, boolean glass) {
 	}
 
 	private record Stuff(Tile side, Tile top, Tile bottom, int kind, float glow, List<Float> clear, float ior) {
@@ -224,7 +225,7 @@ final class BlockLook {
 		int emission = src.state.getLightEmission(), count = 0;
 		List<Face> faces = faces(src);
 		float[] bright = emission > 0 ? this.bright(faces) : null;
-		for (Group g : groups(faces)) for (Face f : g.faces) {
+		for (Group g : groups(faces, false)) for (Face f : g.faces) {
 			Image img = this.maps(f.sprite).color;
 			int n = texels(f, 1, img), m = texels(f, 3, img);
 			byte[] kind = new byte[n * m];
@@ -305,7 +306,7 @@ final class BlockLook {
 	}
 
 	private static Stuff liquid(Source src, boolean water) {
-		Tile t = plain(src.fluid, water ? 0xFFFFFF : src.fluidTint);
+		Tile t = plain(src.fluid, water ? 0xFFFFFF : src.fluidTint, false);
 		return new Stuff(t, t, t, water ? WATER : OPAQUE, water ? 0 : 6, water ? List.of(.012f, .05f, .07f) : List.of(0f, 0f, 0f), 0);
 	}
 
@@ -524,6 +525,7 @@ final class BlockLook {
 			look.set(INT, 92, stone);
 			long sent = System.nanoTime();
 			WorldNative.create(width, height, look.address());
+			WorldNative.scale(PyritWorld.SHARE);
 			LOGGER.info("Pyridium: {} Zustände, {} verschieden, Kacheln zu {}² ({} ms Modelle, {} ms Pyrit)", n, this.looks.size(), this.size, (sent - start) / 1000000,
 				(System.nanoTime() - sent) / 1000000);
 		}
@@ -721,14 +723,14 @@ final class BlockLook {
 		return (f.p[axis] + f.p[3 + axis] + f.p[6 + axis] + f.p[9 + axis]) / 4 * f.dir.getAxisDirection().getStep();
 	}
 
-	private static List<Group> groups(List<Face> faces) {
+	private static List<Group> groups(List<Face> faces, boolean glass) {
 		List<Group> out = new ArrayList<>();
 		boolean[] used = new boolean[faces.size()];
 		for (int i = 0; i < used.length; i++) {
 			if (used[i]) continue;
 			Face f = faces.get(i);
 			if (f.whole == null) {
-				out.add(new Group(f.dir, outward(f), 0, null, List.of(f), plain(f.sprite, f.tint)));
+				out.add(new Group(f.dir, outward(f), 0, null, List.of(f), plain(f.sprite, f.tint, glass)));
 				continue;
 			}
 			List<Face> same = new ArrayList<>();
@@ -739,13 +741,13 @@ final class BlockLook {
 				same.add(g);
 			}
 			List<Integer> b = f.part.box;
-			out.add(new Group(f.dir, outward(f), (float)(b.get(2) - b.get(0)) * (b.get(3) - b.get(1)), b, same, new Tile(same.stream().map(Face::whole).distinct().toList())));
+			out.add(new Group(f.dir, outward(f), (float)(b.get(2) - b.get(0)) * (b.get(3) - b.get(1)), b, same, new Tile(same.stream().map(Face::whole).distinct().toList(), glass)));
 		}
 		return out;
 	}
 
-	private static Tile plain(TextureAtlasSprite s, int tint) {
-		return new Tile(List.of(new Layer(s, tint, List.of(4096, 0, 0, 0, 4096, 0), null)));
+	private static Tile plain(TextureAtlasSprite s, int tint, boolean glass) {
+		return new Tile(List.of(new Layer(s, tint, List.of(4096, 0, 0, 0, 4096, 0), null)), glass);
 	}
 
 	/** Brechungsindex; 0 = nicht durchsichtig */
@@ -796,8 +798,8 @@ final class BlockLook {
 		if (!src.quads.isEmpty()) {
 			List<Face> faces = faces(src);
 			boolean slanted = slanted(src);
-			List<Group> groups = groups(faces);
 			float ior = bends(state);
+			List<Group> groups = groups(faces, ior != 0);
 			List<Float> clear = ior == 0 ? List.of(0f, 0f, 0f) : this.clear(state, faces.getFirst().sprite, ior);
 
 			// Leuchtet nur ein Teil (Fackel, Ofen), dann seine hellen Stellen
@@ -987,7 +989,7 @@ final class BlockLook {
 			// Löcher sind in den Voxeln schon Luft; ihr Rand soll nicht dunkel werden
 			boolean hole = c[4 * i + 3] == 0;
 			for (int k = 0; k < 3; k++) color.set(ValueLayout.JAVA_BYTE, 4L * i + k, unit(hole ? mean[k] / Math.max(mean[3], 1) : c[4 * i + k]));
-			color.set(ValueLayout.JAVA_BYTE, 4L * i + 3, unit(f[5 * i + 4]));
+			color.set(ValueLayout.JAVA_BYTE, 4L * i + 3, unit(tile.glass ? c[4 * i + 3] : f[5 * i + 4]));
 			for (int k = 0; k < 4; k++) surface.set(ValueLayout.JAVA_BYTE, 4L * i + k, unit(f[5 * i + k]));
 		}
 	}
