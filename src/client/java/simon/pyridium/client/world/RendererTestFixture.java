@@ -45,6 +45,10 @@ public final class RendererTestFixture {
 		while (!steps.isEmpty() && steps.getFirst().at <= now) {
 			String command = steps.removeFirst().command;
 			LOGGER.info("Pyridium: Test: {}", command);
+			if (command.startsWith("sicht ")) {
+				mc.options.setCameraType(net.minecraft.client.CameraType.valueOf(command.substring(6)));
+				continue;
+			}
 			server.execute(() -> server.getCommands().performPrefixedCommand(server.createCommandSourceStack(), command));
 		}
 	}
