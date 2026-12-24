@@ -31,7 +31,7 @@ pub const Facet = extern struct { corners: [3][3]f32, stuff: u32 };
 pub const Painter = extern struct {
     /// aus jedem Faden
     shape: *const fn (form: u32, out: *Shape) callconv(.c) void,
-    /// Flüssigkeit allein, mit einer Höhe 1 .. 16 je Säule x + 16 z
+    /// Flüssigkeit allein, mit einer Höhe 0 .. 16 je Säule x + 16 z
     fluid: *const fn (lava: u32, heights: *const [256]u8, out: *Shape) callconv(.c) void,
     /// Dreiecke einer Form, die nicht auf dem Raster der Voxel liegt; 0: die Voxel genügen. Nur im Faden des Bilds
     mesh: *const fn (form: u32, out: *[most_facets]Facet) callconv(.c) u32,
@@ -42,8 +42,10 @@ pub const Painter = extern struct {
 /// Flüssigkeit in einer Zelle. level: 0 keine, 1 .. 8 Neuntel, 9: reicht an die Decke
 pub const Liquid = packed struct(u8) { level: u4 = 0, lava: bool = false, mixed: bool = false, spare: u2 = 0 };
 /// Fließende Flüssigkeit: eine runde Fläche über vier Ecken (x + 2 z). Höhen in 1/16 weniger 1,
-/// Steigungen in 1/8 um 8 herum; beides hängt nur an den Zellen um die Ecke, darum passen Nachbarn zusammen
-const Slope = packed struct(u64) { heights: u16, x: u16, z: u16, lava: bool, spare: u14 = 0, mark: bool = true };
+/// Steigungen in 1/8 um 8 herum; beides hängt nur an den Zellen um die Ecke, darum passen Nachbarn zusammen.
+/// rim: am Rand dünner Flüssigkeit statt der Höhe eine aus `rims`, zwei Bits je Ecke
+const rims = [4]f32{ 0, 0.08, 0.03, -0.1 };
+const Slope = packed struct(u64) { heights: u16, x: u16, z: u16, lava: bool, rim: u8 = 0, spare: u6 = 0, mark: bool = true };
 pub const Lamp = struct { light: f32 = 0, color: [3]f32 = @splat(0) };
 
 size: u32,
@@ -186,7 +188,8 @@ fn slopeNumber(q: *Kinds, w: Slope) !u16 {
     s.* = std.mem.zeroes(Shape);
     const patch = Patch.of(w);
     var heights: [256]u8 = undefined;
-    for (&heights, 0..) |*h, i| h.* = @intFromFloat(std.math.clamp(@round(patch.at((@as(f32, @floatFromInt(i & 15)) + 0.5) / 16, (@as(f32, @floatFromInt(i >> 4)) + 0.5) / 16) * 16), 1, 16));
+    for (&heights, 0..) |*h, i| h.* = @intFromFloat(std.math.clamp(@round(patch.at((@as(f32, @floatFromInt(i & 15)) + 0.5) / 16, (@as(f32, @floatFromInt(i >> 4)) + 0.5) / 16) * 16), 0, 16));
+    if (std.mem.max(u8, &heights) == 0) heights[120] = 1; // ganz leer gibt es nicht
     q.painter.fluid(@intFromBool(w.lava), &heights, s);
     q.hold();
     defer q.lock.unlock();
@@ -226,7 +229,8 @@ const Patch = struct {
         var q: Patch = undefined;
         for (0..4) |i| {
             const s: u4 = @intCast(4 * i);
-            q.h[i] = @as(f32, @floatFromInt((w.heights >> s & 15) + 1)) / 16;
+            const rim = w.rim >> @intCast(2 * i) & 3;
+            q.h[i] = if (rim != 0) rims[rim] else @as(f32, @floatFromInt((w.heights >> s & 15) + 1)) / 16;
             q.x[i] = (@as(f32, @floatFromInt(w.x >> s & 15)) - 8) / 8;
             q.z[i] = (@as(f32, @floatFromInt(w.z >> s & 15)) - 8) / 8;
         }
@@ -244,7 +248,7 @@ const Patch = struct {
         const back = curve(q.h[2], q.h[3], q.x[2], q.x[3], x);
         const t = x * x * (3 - 2 * x);
         const y = curve(front, back, mix(q.z[0], q.z[1], t), mix(q.z[2], q.z[3], t), z);
-        return std.math.clamp(y, 0.02, 1);
+        return @min(y, 1);
     }
     fn normal(q: *const Patch, x: f32, z: f32) [3]f32 {
         const e = 1e-2;
@@ -292,6 +296,18 @@ pub fn slope(q: *Kinds, here: *const [9]u16, over: *const [9]u16) !u16 {
             }
             height = sum / weight;
         }
+        // Dünnes läuft an der Luft aus: gerade Ränder enden fast bei null, Außenecken schneidet die Fläche ab.
+        // Was zählt, sehen alle Zellen an der Ecke gleich
+        var thin: f32 = 1;
+        var wet: u32 = 0;
+        var air: u32 = 0;
+        for (v) |x| if (x > 0) {
+            thin = @min(thin, x);
+            wet += 1;
+        } else if (x == 0) {
+            air += 1;
+        };
+        if (air != 0 and thin <= 0.25) out.rim |= @as(u8, if (air > wet) 3 else if (air == wet) 2 else 1) << @intCast(2 * i);
         const s: u4 = @intCast(4 * i);
         out.heights |= @as(u16, @intFromFloat(std.math.clamp(@round(height * 16), 1, 16) - 1)) << s;
         // Steigung; wo nichts zählt, geht es eben weiter
@@ -306,7 +322,8 @@ pub fn slope(q: *Kinds, here: *const [9]u16, over: *const [9]u16) !u16 {
         out.x |= e.code((e.step(v[0], v[1]) + e.step(v[2], v[3])) / 2) << s;
         out.z |= e.code((e.step(v[0], v[2]) + e.step(v[1], v[3])) / 2) << s;
     }
-    if (l.level == 8 and out.heights == 0xdddd and out.x == 0x8888 and out.z == 0x8888) return own;
+    if (out.rim == 0xff) out.rim = 0x55; // eine Pfütze für sich
+    if (l.level == 8 and out.heights == 0xdddd and out.rim == 0 and out.x == 0x8888 and out.z == 0x8888) return own;
     return q.slopeNumber(out);
 }
 /// Alles über Nummern, die von der Platte kommen; falsch, wenn es sie nicht gibt
@@ -456,25 +473,55 @@ pub fn wake(q: *Kinds, ctx: *p.Context, list: []const u16) !void {
 /// Flüssigkeit mit runder Oberfläche: nah ein Netz, fern ihre Voxel
 fn prism(ctx: *p.Context, w: Slope, voxels: *const [4096]u16, out: *u32) !void {
     const patch = Patch.of(w);
-    const n = 4; // Stücke je Kante
-    const count = n * n * 6 + 4 * n * 6 + 6;
-    var spots: [count][3]f32 = undefined;
-    var normals: [count][3]f32 = undefined;
+    const n = 6; // Stücke je Kante
+    // je Dreieck der Fläche bis zu zwei nach dem Schnitt am Boden, darunter dieselben als Boden; dazu die Wände
+    const most_corners = (n * n * 2 * 2 * 2 + 4 * n * 2) * 3;
+    var spots: [most_corners][3]f32 = undefined;
+    var normals: [most_corners][3]f32 = undefined;
     var k: usize = 0;
     const Add = struct {
-        fn three(to: *[count][3]f32, up: *[count][3]f32, at: *usize, a: [3][3]f32, m: [3][3]f32) void {
-            to[at.*..][0..3].* = a;
-            up[at.*..][0..3].* = m;
-            at.* += 3;
+        const Corner = struct { at: V3, up: V3 };
+        const V3 = @Vector(3, f32);
+        fn cross(a: V3, b: V3) V3 {
+            return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+        }
+        /// Vieleck als Fächer; was keine Fläche hat, fehlt
+        fn fan(to: *[most_corners][3]f32, up: *[most_corners][3]f32, at: *usize, list: []const Corner) void {
+            for (1..@max(list.len, 2) - 1) |i| {
+                const t = [3]Corner{ list[0], list[i], list[i + 1] };
+                const area = cross(t[1].at - t[0].at, t[2].at - t[0].at);
+                if (@reduce(.Add, area * area) < 1e-12) continue;
+                for (t) |x| {
+                    to[at.*] = x.at;
+                    up[at.*] = x.up;
+                    at.* += 1;
+                }
+            }
+        }
+        /// was von der Fläche über dem Boden liegt
+        fn above(list: []const Corner, to: *[5]Corner) []const Corner {
+            var len: usize = 0;
+            for (list, 0..) |a, i| {
+                const b = list[(i + 1) % list.len];
+                if (a.at[1] >= 0) {
+                    to[len] = a;
+                    len += 1;
+                }
+                if ((a.at[1] > 0 and b.at[1] < 0) or (a.at[1] < 0 and b.at[1] > 0)) {
+                    const t: V3 = @splat(a.at[1] / (a.at[1] - b.at[1]));
+                    to[len] = .{ .at = a.at + (b.at - a.at) * t, .up = a.up + (b.up - a.up) * t };
+                    to[len].at[1] = 0;
+                    len += 1;
+                }
+            }
+            return to[0..len];
         }
     };
-    var top: [n + 1][n + 1][3]f32 = undefined;
-    var up: [n + 1][n + 1][3]f32 = undefined;
+    var top: [n + 1][n + 1]Add.Corner = undefined;
     for (0..n + 1) |j| for (0..n + 1) |i| {
         const x = @as(f32, @floatFromInt(i)) / n;
         const z = @as(f32, @floatFromInt(j)) / n;
-        top[j][i] = .{ x, patch.at(x, z), z };
-        up[j][i] = patch.normal(x, z);
+        top[j][i] = .{ .at = .{ x, patch.at(x, z), z }, .up = patch.normal(x, z) };
         // an den Rändern stimmt die Steigung quer dazu nur an den Ecken: dort zählt deren Mittel
         const l: V = .{ patch.x[0], patch.x[1], patch.x[2], patch.x[3] };
         const m: V = .{ patch.z[0], patch.z[1], patch.z[2], patch.z[3] };
@@ -483,33 +530,40 @@ fn prism(ctx: *p.Context, w: Slope, voxels: *const [4096]u16, out: *u32) !void {
             const dx = @reduce(.Add, l * g);
             const dz = @reduce(.Add, m * g);
             const len = @sqrt(dx * dx + dz * dz + 1);
-            up[j][i] = .{ -dx / len, 1 / len, -dz / len };
+            top[j][i].up = .{ -dx / len, 1 / len, -dz / len };
         }
     };
-    for (0..n) |j| for (0..n) |i| {
-        Add.three(&spots, &normals, &k, .{ top[j][i], top[j + 1][i], top[j + 1][i + 1] }, .{ up[j][i], up[j + 1][i], up[j + 1][i + 1] });
-        Add.three(&spots, &normals, &k, .{ top[j][i], top[j + 1][i + 1], top[j][i + 1] }, .{ up[j][i], up[j + 1][i + 1], up[j][i + 1] });
+    for (0..n) |j| for (0..n) |i| for ([2][3]Add.Corner{ .{ top[j][i], top[j + 1][i], top[j + 1][i + 1] }, .{ top[j][i], top[j + 1][i + 1], top[j][i + 1] } }) |three| {
+        var cut: [5]Add.Corner = undefined;
+        const left = Add.above(&three, &cut);
+        Add.fan(&spots, &normals, &k, left);
+        var down: [5]Add.Corner = undefined;
+        for (left, 0..) |x, o| down[left.len - 1 - o] = .{ .at = .{ x.at[0], 0, x.at[2] }, .up = .{ 0, -1, 0 } };
+        Add.fan(&spots, &normals, &k, down[0..left.len]);
     };
     for ([4][3]f32{ .{ -1, 0, 0 }, .{ 0, 0, 1 }, .{ 1, 0, 0 }, .{ 0, 0, -1 } }, 0..) |m, side| for (0..n) |i| {
         // von oben gesehen gegen den Uhrzeiger
         const a, const b = switch (side) {
-            0 => .{ top[i][0], top[i + 1][0] },
-            1 => .{ top[n][i], top[n][i + 1] },
-            2 => .{ top[n - i][n], top[n - i - 1][n] },
-            else => .{ top[0][n - i], top[0][n - i - 1] },
+            0 => .{ top[i][0].at, top[i + 1][0].at },
+            1 => .{ top[n][i].at, top[n][i + 1].at },
+            2 => .{ top[n - i][n].at, top[n - i - 1][n].at },
+            else => .{ top[0][n - i].at, top[0][n - i - 1].at },
         };
-        const a0 = [3]f32{ a[0], 0, a[2] };
-        const b0 = [3]f32{ b[0], 0, b[2] };
-        Add.three(&spots, &normals, &k, .{ a0, b0, b }, @splat(m));
-        Add.three(&spots, &normals, &k, .{ a0, b, a }, @splat(m));
+        const wall = [4]Add.Corner{ .{ .at = .{ a[0], 0, a[2] }, .up = m }, .{ .at = .{ b[0], 0, b[2] }, .up = m }, .{ .at = b, .up = m }, .{ .at = a, .up = m } };
+        // eine Ecke unter dem Boden: die Wand endet, wo die Fläche ihn trifft
+        if (a[1] > 0 and b[1] > 0) {
+            Add.fan(&spots, &normals, &k, &wall);
+        } else if (a[1] > 0 or b[1] > 0) {
+            const t: Add.V3 = @splat(a[1] / (a[1] - b[1]));
+            var foot = @as(Add.V3, a) + (@as(Add.V3, b) - @as(Add.V3, a)) * t;
+            foot[1] = 0;
+            Add.fan(&spots, &normals, &k, &if (a[1] > 0) .{ wall[0], .{ .at = foot, .up = m }, wall[3] } else .{ .{ .at = foot, .up = m }, wall[1], wall[2] });
+        }
     };
-    const down: [3][3]f32 = @splat(.{ 0, -1, 0 });
-    Add.three(&spots, &normals, &k, .{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 0, 1 } }, down);
-    Add.three(&spots, &normals, &k, .{ .{ 0, 0, 0 }, .{ 1, 0, 1 }, .{ 0, 0, 1 } }, down);
-    const m: [count / 3]u16 = @splat(for (voxels) |x| {
+    const m: [most_corners / 3]u16 = @splat(for (voxels) |x| {
         if (x != 0) break x;
     } else 1);
-    try check(p.pyr_create_shape(ctx, &spots, count, null, &normals, m.len, &m, voxels, out));
+    try check(p.pyr_create_shape(ctx, &spots, @intCast(k), null, &normals, @intCast(k / 3), &m, voxels, out));
 }
 const V = @Vector(4, f32);
 /// Weckt, was in `wanted` noch schläft, höchstens `limit`; wahr, wenn nichts mehr fehlt

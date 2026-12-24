@@ -755,6 +755,7 @@ final class BlockLook {
 		String name = BuiltInRegistries.BLOCK.getKey(s.getBlock()).getPath();
 		if (name.equals("ice") || name.equals("frosted_ice")) return 1.31f;
 		if (name.equals("slime_block")) return 1.4f;
+		if (name.equals("nether_portal")) return 1; // ein Schleier, der nichts bricht
 		if (name.equals("honey_block")) return 1.5f;
 		return s.is(BlockTags.IMPERMEABLE) && !name.equals("barrier") || name.endsWith("glass") || name.endsWith("glass_pane") ? 1.5f : 0;
 	}

@@ -8,7 +8,7 @@ const c = std.c;
 const Allocator = std.mem.Allocator;
 const Cache = @This();
 
-const version = 1;
+const version = 2;
 const magic: u64 = 0x646c_6566_7472_6970; // "pirtfeld"
 const page = std.heap.page_size_min;
 

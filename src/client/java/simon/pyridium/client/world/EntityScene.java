@@ -153,9 +153,11 @@ public final class EntityScene {
         if (game.optionsRenderState.bobView) bob.pyridium$bobView(camera, poses);
         collector.blockEntity = true;
         collector.owner = Long.MIN_VALUE + 1;
+        collector.direct = true;
         collector.occurrences.clear();
         mc.gameRenderer.firstPersonHandsAndItemsRenderer.submitHandsWithItems(camera.cameraEntityPartialTicks, poses, collector,
             player, player.firstPersonHandsAndItems);
+        collector.direct = false;
     }
 
     private static final class Collector extends SubmitNodeCollection implements SubmitNodeCollector {
@@ -163,7 +165,7 @@ public final class EntityScene {
         final Vec3 renderPosition;
         final Map<Object, Integer> occurrences = new HashMap<>();
         final Map<RenderType, PydTexture> textures = new HashMap<>();
-        boolean blockEntity;
+        boolean blockEntity, direct; // direct: nur vom Auge aus zu sehen
         long owner;
         int itemInstances, customInstances;
 
@@ -279,7 +281,7 @@ public final class EntityScene {
             transform.m30(transform.m30() + (float)(camera.pos.x - renderPosition.x));
             transform.m31(transform.m31() + (float)(camera.pos.y - renderPosition.y));
             transform.m32(transform.m32() + (float)(camera.pos.z - renderPosition.z));
-            append(identity.id, geo.mesh, transform);
+            append(identity.id, geo.mesh, transform, direct);
         }
 
         /** Rahmen um den Block, auf den der Spieler zeigt */
@@ -294,7 +296,9 @@ public final class EntityScene {
             occurrences.clear();
             poses.pushPose();
             poses.translate(state.pos().getX() - camera.pos.x, state.pos().getY() - camera.pos.y, state.pos().getZ() - camera.pos.z);
+            direct = true;
             submitGeometry(geo, "rahmen", null, poses);
+            direct = false;
             poses.popPose();
         }
 
@@ -480,12 +484,12 @@ public final class EntityScene {
         return (float)Math.sqrt(x * x + y * y + z * z);
     }
 
-    private static void append(long id, int mesh, Matrix4f m) {
+    private static void append(long id, int mesh, Matrix4f m, boolean direct) {
         if (instanceCount >= MAX_BODIES) return;
         if ((instanceCount + 1) * BODY > instances.capacity()) instances = MemoryUtil.memRealloc(instances, instances.capacity() * 2);
         int o = instanceCount++ * BODY;
         instances.putInt(o, mesh);
-        instances.putInt(o + 4, (int)(id % 0xFFFFFE) + 1);
+        instances.putInt(o + 4, (int)(id % 0xFFFFFE) + 1 | (direct ? 0x80000000 : 0));
         // JOML-Spalten -> Zeilen 3 x 4
         instances.putFloat(o + 8, m.m00()).putFloat(o + 12, m.m10()).putFloat(o + 16, m.m20()).putFloat(o + 20, m.m30());
         instances.putFloat(o + 24, m.m01()).putFloat(o + 28, m.m11()).putFloat(o + 32, m.m21()).putFloat(o + 36, m.m31());
