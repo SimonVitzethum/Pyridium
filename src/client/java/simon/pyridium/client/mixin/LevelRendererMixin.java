@@ -17,7 +17,7 @@ public class LevelRendererMixin {
 	@Inject(method = "render", at = @At("HEAD"), cancellable = true)
 	private void pyridium$render(GraphicsResourceAllocator alloc, boolean renderOutline, CameraRenderState camera, GpuBufferSlice terrainFog,
 		Vector4f fogColor, boolean shouldRenderSky, boolean consistentDepthRequired, CallbackInfo ci) {
-		PyritWorld.render(camera);
+		PyritWorld.render(camera, fogColor);
 		ci.cancel();
 	}
 }

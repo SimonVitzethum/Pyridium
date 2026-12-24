@@ -14,7 +14,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 
 /**
- * FFM-Anbindung an libpyridium.so / pyridium.dll (native/pyrit/pyridium). Zeiger werden als
+ * FFM-Anbindung an libpyridium.so / pyridium.dll (native/gui). Zeiger werden als
  * long übergeben (x86-64: gleiche Aufrufkonvention wie Adressen).
  */
 public final class Native {
@@ -24,11 +24,10 @@ public final class Native {
 	public static final boolean WINDOWS = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win");
 
     private static SymbolLookup lib;
-    private static MethodHandle hModelCreateVoxels, hModelCreate, hModelDestroy, hModelsFrame, hMaterialFaces, hWorldFeatures;
 	private static final Linker LINKER = Linker.nativeLinker();
 
 	private static MethodHandle hInit, hError, hAlloc, hFree, hUpload, hUpload2d, hDownload2d, hCopy, hCopy2d, hSync, hFill,
-		hComposite, hWorldConfig, hWorldDestroy, hSimArea, hSetLod, hMaterial, hSecStates, hSecPut, hSecRemove, hColSet, hPresentInit, hPresent, hWorldCreate, hWorldFrame, hWorldSetMode, hMemInfo, hDeviceName, hWorldStats, hTimingReport, hPackSet, hPackOption, hPackReload, hPackMessage, hPlanInfo, hEvRecord, hEvWait, hEvFree;
+		hComposite, hPresentInit, hPresent, hMemInfo, hDeviceName, hWorldImage, hEvRecord, hEvWait, hEvFree;
 
 	private Native() {
 	}
@@ -37,13 +36,9 @@ public final class Native {
 		if (lib != null) {
 			return;
 		}
-		Path path = locate();
+		Path path = locate("pyridium");
 		lib = SymbolLookup.libraryLookup(path, Arena.global());
         hInit = fn("pyd_init", FunctionDescriptor.of(I));
-        hModelCreateVoxels = fn("pyd_model_create_voxels", FunctionDescriptor.of(L, L, I, I));
-        hModelCreate = fn("pyd_model_create", FunctionDescriptor.of(L, L, I, I, I));
-        hModelDestroy = fn("pyd_model_destroy", FunctionDescriptor.of(I, L));
-        hModelsFrame = fn("pyd_models_frame", FunctionDescriptor.of(I, L, I));
 		hError = fn("pyd_error", FunctionDescriptor.of(ValueLayout.ADDRESS));
 		hAlloc = fn("pyd_alloc", FunctionDescriptor.of(L, L));
 		hFree = fn("pyd_free", FunctionDescriptor.ofVoid(L));
@@ -55,29 +50,9 @@ public final class Native {
 		hSync = fn("pyd_sync", FunctionDescriptor.of(I));
 		hFill = fn("pyd_fill", FunctionDescriptor.of(I, L, I, I, I, I, I, I, L));
 		hComposite = fn("pyd_composite", FunctionDescriptor.of(I, L, I, I, L, I, L, I, L));
-		hWorldConfig = fn("pyd_world_configure", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT, I, ValueLayout.JAVA_FLOAT));
-		hWorldDestroy = fn("pyd_world_destroy", FunctionDescriptor.ofVoid());
-		hSimArea = fn("pyd_set_sim_area", FunctionDescriptor.ofVoid(I, I, I));
-		hSetLod = fn("pyd_set_lod_generator", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
-		hMaterial = fn("pyd_material_define", FunctionDescriptor.of(I, I, L, L, I, I, I, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
-        hMaterialFaces = fn("pyd_material_define_faces", FunctionDescriptor.of(I, I, L, L, L, I, I, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
-		hSecStates = fn("pyd_sec_states", FunctionDescriptor.of(I, L, L, I));
-		hSecPut = fn("pyd_sec_put", FunctionDescriptor.of(I, I, I, I, L, I));
-		hSecRemove = fn("pyd_sec_remove", FunctionDescriptor.ofVoid(I, I, I));
-		hColSet = fn("pyd_col_set", FunctionDescriptor.ofVoid(I, I, I));
 		hPresentInit = fn("pyd_present_init", FunctionDescriptor.of(I, L, L));
 		hPresent = fn("pyd_present", FunctionDescriptor.of(I, L, I, I, I, I, I));
-		hWorldCreate = fn("pyd_world_create", FunctionDescriptor.of(I, L, I, I));
-        hWorldFeatures = fn("pyd_world_set_features", FunctionDescriptor.of(I, I));
-		hWorldFrame = fn("pyd_world_frame", FunctionDescriptor.of(I, L));
-		hWorldSetMode = fn("pyd_world_set_mode", FunctionDescriptor.ofVoid(I));
-		hWorldStats = fn("pyd_world_stats", FunctionDescriptor.ofVoid(L));
-		hTimingReport = fn("pyd_timing_report", FunctionDescriptor.of(I, L, I));
-		hPackSet = fn("pyd_pack_set", FunctionDescriptor.ofVoid(L, L, L));
-		hPackOption = fn("pyd_pack_option", FunctionDescriptor.ofVoid(I, ValueLayout.JAVA_FLOAT));
-		hPackReload = fn("pyd_pack_reload", FunctionDescriptor.of(I, I));
-		hPackMessage = fn("pyd_pack_message", FunctionDescriptor.of(I, L, I));
-		hPlanInfo = fn("pyd_world_plan_info", FunctionDescriptor.of(I, L));
+		hWorldImage = fn("pyd_world_image", FunctionDescriptor.of(I, L, L, I, I));
 		hEvRecord = fn("pyd_event_record", FunctionDescriptor.of(L));
 		hEvWait = fn("pyd_event_wait", FunctionDescriptor.of(I, L, I));
 		hEvFree = fn("pyd_event_free", FunctionDescriptor.ofVoid(L));
@@ -93,35 +68,10 @@ public final class Native {
 		return LINKER.downcallHandle(s, d);
     }
 
-    public static long modelCreate(long faces, int faceCount, int voxelCount, int log2Size) {
-        try {
-            return (long)hModelCreate.invokeExact(faces, faceCount, voxelCount, log2Size);
-        } catch (Throwable t) { throw wrap(t); }
-    }
-
-    /** Voxelliste [x, y, z, attribut] (uint4) -> geteilte Geometrie (Strukturvorlagen) */
-    public static long modelCreateVoxels(long voxels, int count, int log2Size) {
-        try {
-            return (long)hModelCreateVoxels.invokeExact(voxels, count, log2Size);
-        } catch (Throwable t) { throw wrap(t); }
-    }
-
-    public static void modelsFrame(long instances, int count) {
-        try {
-            check((int)hModelsFrame.invokeExact(instances, count), "modelsFrame");
-        } catch (Throwable t) { throw wrap(t); }
-    }
-
-    public static void modelDestroy(long geometry) {
-        try {
-            check((int)hModelDestroy.invokeExact(geometry), "modelDestroy");
-        } catch (Throwable t) { throw wrap(t); }
-    }
-
 	/** Entwicklung: -Dpyridium.nativeDir; sonst aus dem Jar entpacken. OS-Weiche: .dll / windows-x86_64. */
-	private static Path locate() {
-		String file = WINDOWS ? "pyridium.dll" : "libpyridium.so";
-		String jarPath = WINDOWS ? "/natives/windows-x86_64/pyridium.dll" : "/natives/linux-x86_64/libpyridium.so";
+	static Path locate(String name) {
+		String file = WINDOWS ? name + ".dll" : "lib" + name + ".so";
+		String jarPath = (WINDOWS ? "/natives/windows-x86_64/" : "/natives/linux-x86_64/") + file;
 		String dir = System.getProperty("pyridium.nativeDir");
 		if (dir != null) {
 			Path p = Path.of(dir, file);
@@ -137,7 +87,7 @@ public final class Native {
 			if (in == null) {
 				throw new IllegalStateException(file + " weder in pyridium.nativeDir noch im Jar (" + jarPath + ")");
 			}
-			Path tmp = Files.createTempFile("libpyridium", WINDOWS ? ".dll" : ".so");
+			Path tmp = Files.createTempFile("lib" + name, WINDOWS ? ".dll" : ".so");
 			Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
 			tmp.toFile().deleteOnExit();
 			return tmp;
@@ -249,88 +199,18 @@ public final class Native {
 		}
 	}
 
+	/** Pyrits Bild (BGRA, oben zuerst) in ein Ziel des Spiels (RGBA, unten zuerst) */
+	public static void worldImage(long src, long dst, int w, int h) {
+		try {
+			check((int)hWorldImage.invokeExact(src, dst, w, h), "Weltbild");
+		} catch (Throwable t) {
+			throw wrap(t);
+		}
+	}
+
 	public static void composite(long target, int tw, int th, long sprites, int count, long texs, int ntex, long region) {
 		try {
 			check((int)hComposite.invokeExact(target, tw, th, sprites, count, texs, ntex, region), "composite");
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	/** Simulationsbereich (Chunk-Mitte, Radius): dort rechnet der Fernbereich nie, die echten Chunks kommen vom Server */
-	public static void simArea(int chunkX, int chunkZ, int radius) {
-		try {
-			hSimArea.invokeExact(chunkX, chunkZ, radius);
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	public static void worldConfigure(float voxelPixels, int viewChunks, float targetFps) {
-		try {
-			check((int)hWorldConfig.invokeExact(voxelPixels, viewChunks, targetFps), "worldConfigure");
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	public static void worldDestroy() {
-		try {
-			hWorldDestroy.invokeExact();
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	public static void setLodGenerator(MemorySegment f) {
-		try {
-			hSetLod.invokeExact(f);
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	public static void materialDefine(int index, long top, long side, int w, int h, int flags, float roughness, float emission) {
-		try {
-			check((int)hMaterial.invokeExact(index, top, side, w, h, flags, roughness, emission), "material");
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-    /** Six-face albedo/tint atlas and optional LabPBR normal/material atlases. */
-    public static void materialFaces(int index, long color, long normal, long specular, int size, int flags, float roughness, float emission) {
-        try {
-            check((int)hMaterialFaces.invokeExact(index, color, normal, specular, size, flags, roughness, emission), "material_faces");
-        } catch (Throwable t) { throw wrap(t); }
-    }
-	public static void secStates(long attr, long flags, int count) {
-		try {
-			check((int)hSecStates.invokeExact(attr, flags, count), "sec_states");
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	public static void secPut(int sx, int sy, int sz, long data, int uniform) {
-		try {
-			check((int)hSecPut.invokeExact(sx, sy, sz, data, uniform), "sec_put");
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	public static void secRemove(int sx, int sy, int sz) {
-		try {
-			hSecRemove.invokeExact(sx, sy, sz);
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	public static void colSet(int cx, int cz, boolean loaded) {
-		try {
-			hColSet.invokeExact(cx, cz, loaded ? 1 : 0);
 		} catch (Throwable t) {
 			throw wrap(t);
 		}
@@ -351,35 +231,6 @@ public final class Native {
 			throw wrap(t);
 		}
 	}
-
-	public static void worldCreate(long seed, int mode, int features) {
-		try {
-			check((int)hWorldCreate.invokeExact(seed, mode, features), "world_create");
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	public static int worldFrame(long cam) {
-		try {
-			return (int)hWorldFrame.invokeExact(cam);
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	public static void worldSetMode(int mode) {
-		try {
-			hWorldSetMode.invokeExact(mode);
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-    public static void worldSetFeatures(int features) {
-        try { check((int)hWorldFeatures.invokeExact(features), "world_features"); }
-        catch (Throwable t) { throw wrap(t); }
-    }
 
 	/** Ereignis am Ende der eingereihten Arbeit (0 = Fehler) */
 	public static long eventRecord() {
@@ -402,71 +253,6 @@ public final class Native {
 	public static void eventFree(long ev) {
 		try {
 			hEvFree.invokeExact(ev);
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	/** Planer-Parameter nach out (11 doubles), 0 = ok */
-	public static int planInfo(long out) {
-		try {
-			return (int)hPlanInfo.invokeExact(out);
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	/** Shaderpack waehlen (vor worldCreate): Pack-Verzeichnis, Ausweichpack, Cache-Ordner. */
-	public static void packSet(String dir, String fallbackDir, String cacheDir) {
-		try (Arena a = Arena.ofConfined()) {
-			hPackSet.invokeExact(a.allocateFrom(dir).address(), a.allocateFrom(fallbackDir).address(), a.allocateFrom(cacheDir).address());
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	public static void packOption(int index, float value) {
-		try {
-			hPackOption.invokeExact(index, value);
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	/** rebuild: Pack neu bauen (Heissladen); sonst nur Optionswerte. 0 = ok. */
-	public static int packReload(boolean rebuild) {
-		try {
-			return (int)hPackReload.invokeExact(rebuild ? 1 : 0);
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	/** Meldung des letzten Pack-Baus (Fehler/Hinweis), leer wenn keine. */
-	public static String packMessage() {
-		try (Arena a = Arena.ofConfined()) {
-			MemorySegment b = a.allocate(4096);
-			int n = (int)hPackMessage.invokeExact(b.address(), 4096);
-			return n > 0 ? new String(b.asSlice(0, n).toArray(ValueLayout.JAVA_BYTE), java.nio.charset.StandardCharsets.UTF_8) : "";
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	/** Letzter PYRIT_GPU_TIMING-Bericht oder null. */
-	public static String timingReport() {
-		try (java.lang.foreign.Arena a = java.lang.foreign.Arena.ofConfined()) {
-			java.lang.foreign.MemorySegment b = a.allocate(4096);
-			int n = (int)hTimingReport.invokeExact(b.address(), 4096);
-			return n > 0 ? new String(b.asSlice(0, n).toArray(java.lang.foreign.ValueLayout.JAVA_BYTE), java.nio.charset.StandardCharsets.UTF_8) : null;
-		} catch (Throwable t) {
-			throw wrap(t);
-		}
-	}
-
-	public static void worldStats(long out) {
-		try {
-			hWorldStats.invokeExact(out);
 		} catch (Throwable t) {
 			throw wrap(t);
 		}

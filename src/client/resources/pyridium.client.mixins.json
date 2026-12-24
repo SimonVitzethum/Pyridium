@@ -5,15 +5,15 @@
 	"client": [
 		"PreferredGraphicsApiMixin",
 		"RenderSystemMixin",
-        "LevelRendererMixin",
-        "EntityRenderStateMixin",
-        "EntityRenderDispatcherMixin",
-        "ModelPartAccessor",
+		"LevelRendererMixin",
+		"EntityRenderStateMixin",
+		"EntityRenderDispatcherMixin",
+		"ModelPartAccessor",
 		"LevelLoadTrackerMixin",
 		"LevelExtractorMixin",
 		"SpriteContentsAccessor",
-		"MinecraftMixin",
-        "VideoSettingsScreenMixin"
+		"BiomeManagerAccessor",
+		"MinecraftMixin"
 	],
 	"injectors": { "defaultRequire": 1 }
 }

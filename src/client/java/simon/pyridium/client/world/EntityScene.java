@@ -20,43 +20,49 @@ import net.minecraft.client.renderer.entity.state.EntityRenderState;
 import net.minecraft.client.renderer.feature.phase.TranslucentFeatureRenderPhase;
 import net.minecraft.client.renderer.item.ItemStackRenderState;
 import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.client.renderer.state.level.BlockOutlineRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
 import net.minecraft.client.renderer.texture.UvMapping;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.client.resources.model.geometry.ItemQuads;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
+import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
 import simon.pyridium.client.backend.PydTexture;
 import simon.pyridium.client.backend.PydTextureView;
 import simon.pyridium.client.gpu.Native;
+import simon.pyridium.client.gpu.WorldNative;
 import simon.pyridium.client.mixin.ModelPartAccessor;
 
-/** Real Vanilla model parts and animation poses, rendered exclusively by Pyrit.
- * Textured surfaces are cached CUDA-built DAGs at 32 voxels/block. This bridge
- * covers models, items and quad-based custom geometry, not every feature submit.
+/**
+ * Wesen, Blöcke mit eigenem Modell, Gegenstände: die Teile der Spielmodelle mit ihren Bewegungen.
+ * Jedes Teil ist einmal ein Netz mit einem Rechteck je sichtbarem Texel, das danach nur noch bewegt wird.
  */
 public final class EntityScene {
-    private static final int MAX_MODEL_PARTS = 1 << 20;
+    private static final int MAX_BODIES = 1 << 20, BODY = 56, FACET = 52;
+    /** So viele neue Netze je Bild: der Rest kommt in den nächsten */
+    private static final int NEW_PER_FRAME = 32;
+    private static final Geometry LATER = new Geometry(0);
     private static final Logger LOG = LogUtils.getLogger();
     private static final Map<Object, Geometry> GEOMETRIES = new HashMap<>();
     private static final Map<InstanceKey, Identity> IDENTITIES = new HashMap<>();
     private static ByteBuffer instances;
     private static long nextIdentity = 1, frame, nextLog;
-    private static int instanceCount;
-    private record CubeKey(ModelPart.Cube cube, PydTexture texture, int tint, float u0, float u1, float v0, float v1) {}
+    private static int instanceCount, made;
+    private record PartKey(ModelPart part, PydTexture texture, int tint, float u0, float u1, float v0, float v1) {}
     private record ItemFace(BakedQuad quad, PydTexture texture, int tint) {}
     private record ItemKey(List<ItemFace> faces) {}
     private record CustomKey(RenderType type, List<Surface> faces) {}
     private record Vertex(float x, float y, float z, float u, float v, int color) {}
     private record Surface(PydTexture texture, List<Vertex> vertices) {}
     private static final class Geometry {
-        final long handle;
-        final float x, y, z;
+        final int mesh; // 0: nichts zu sehen
         long seen;
-        Geometry(long handle, float x, float y, float z) { this.handle = handle; this.x = x; this.y = y; this.z = z; }
+        Geometry(int mesh) { this.mesh = mesh; }
     }
     private record InstanceKey(boolean blockEntity, long owner, Object part, RenderType renderType, int occurrence) {}
     private static final class Identity { final long id = nextIdentity++; long seen; }
@@ -66,9 +72,6 @@ public final class EntityScene {
     public static void reset() {
         GEOMETRIES.clear();
         IDENTITIES.clear();
-        if (instances != null) MemoryUtil.memFree(instances);
-        instances = null;
-        nextIdentity = 1;
         frame = nextLog = 0;
     }
 
@@ -76,7 +79,8 @@ public final class EntityScene {
         Minecraft mc = Minecraft.getInstance();
         var state = mc.gameRenderer.gameRenderState().levelRenderState;
         frame++;
-        instanceCount = 0;
+        if (instances == null) instances = MemoryUtil.memAlloc(BODY * 256);
+        instanceCount = made = 0;
         Collector collector = new Collector(camera, renderPosition);
         PoseStack poses = new PoseStack();
         for (EntityRenderState entity : state.entityRenderStates) {
@@ -96,22 +100,28 @@ public final class EntityScene {
             mc.levelRenderer.blockEntityRenderDispatcher().submit(block, poses, collector, camera);
             poses.popPose();
         }
-        if (instances == null) instances = MemoryUtil.memAlloc(64 * 256);
-        LodStructureLayer.renderHook(camera, renderPosition);   // Strukturschicht des LOD (eigene Instanzen, siehe LodStructureLayer)
-        Native.modelsFrame(MemoryUtil.memAddress(instances), instanceCount);
+        if (state.blockOutlineRenderState != null) collector.outline(state.blockOutlineRenderState, poses);
+        ParticleScene.begin();
+        for (var group : state.particlesRenderState.particles) if (group instanceof QuadParticleRenderState quads) ParticleScene.add(quads);
+        ParticleScene.weather(state.weatherRenderState, camera.pos, state.gameTime % 72000 + state.worldPartialTicks);
+        try (var stack = MemoryStack.stackPush()) {
+            var origin = stack.mallocDouble(3).put(0, renderPosition.x).put(1, renderPosition.y).put(2, renderPosition.z);
+            WorldNative.bodies(MemoryUtil.memAddress(instances), instanceCount, MemoryUtil.memAddress(origin));
+            origin.put(0, camera.pos.x).put(1, camera.pos.y).put(2, camera.pos.z);
+            ParticleScene.show(MemoryUtil.memAddress(origin));
+        }
         IDENTITIES.entrySet().removeIf(e -> frame - e.getValue().seen > 120);
-        // Native instances expire after 120 unseen frames. Evict later so an
-        // inactive instance cannot still hold a reference to the geometry.
+        // Pyrit braucht ein Netz noch im Bild danach
         if (frame % 60 == 0) GEOMETRIES.entrySet().removeIf(e -> {
             if (frame - e.getValue().seen <= 240) return false;
-            if (e.getValue().handle != 0) Native.modelDestroy(e.getValue().handle);
+            if (e.getValue().mesh != 0) WorldNative.freeMesh(e.getValue().mesh);
             return true;
         });
         int unhandledGroups = 0;
         for (var phase : collector.allPhases()) if (!phase.isEmpty()) unhandledGroups++;
         if (System.currentTimeMillis() >= nextLog) {
             nextLog = System.currentTimeMillis() + 10000;
-            LOG.info("Pyridium: {} Entities, {} Block-Entities, {} Modellteile, {} gecachte DAGs; {} Item- und {} Custom-Instanzen; {} noch nicht übernommene Featuregruppen",
+            LOG.info("Pyridium: {} Entities, {} Block-Entities, {} Modellteile, {} Netze; {} Item- und {} Custom-Instanzen; {} noch nicht übernommene Featuregruppen",
                 state.entityRenderStates.size(), state.blockEntityRenderStates.size(), instanceCount, GEOMETRIES.size(),
                 collector.itemInstances, collector.customInstances, unhandledGroups);
         }
@@ -156,13 +166,11 @@ public final class EntityScene {
             poses.pushPose();
             part.translateAndRotate(poses);
             ModelPartAccessor access = (ModelPartAccessor)(Object)part;
-            if (!part.skipDraw) for (ModelPart.Cube cube : access.pyridium$cubes()) {
-                if (cube.polygons.length == 0) continue;
-                CubeKey key = new CubeKey(cube, texture, tint,
+            if (!part.skipDraw && !access.pyridium$cubes().isEmpty()) {
+                PartKey key = new PartKey(part, texture, tint,
                     uv == null ? 0 : uv.getU(0), uv == null ? 1 : uv.getU(1),
                     uv == null ? 0 : uv.getV(0), uv == null ? 1 : uv.getV(1));
-                Geometry geo = GEOMETRIES.computeIfAbsent(key, k -> createGeometry(cubeSurfaces(key, uv)));
-                submitGeometry(geo, cube, type, poses);
+                submitGeometry(geometry(key, () -> partSurfaces(access.pyridium$cubes(), texture, tint, uv)), part, type, poses);
             }
             for (ModelPart child : access.pyridium$children().values()) visit(child, poses, type, texture, tint, uv);
             poses.popPose();
@@ -195,7 +203,7 @@ public final class EntityScene {
             }
             if (faces.isEmpty()) return;
             ItemKey key = new ItemKey(List.copyOf(faces));
-            Geometry geo = GEOMETRIES.computeIfAbsent(key, k -> {
+            Geometry geo = geometry(key, () -> {
                 List<Surface> surfaces = new ArrayList<>(faces.size());
                 for (ItemFace face : faces) {
                     List<Vertex> vertices = new ArrayList<>(4);
@@ -206,11 +214,11 @@ public final class EntityScene {
                     }
                     surfaces.add(new Surface(face.texture, List.copyOf(vertices)));
                 }
-                return createGeometry(surfaces);
+                return surfaces;
             });
             // Submission slot remains stable even when the held item changes.
             submitGeometry(geo, display, null, poses);
-            if (geo.handle != 0) itemInstances++;
+            if (geo.mesh != 0) itemInstances++;
         }
 
         @Override
@@ -227,40 +235,70 @@ public final class EntityScene {
             List<Surface> surfaces = consumer.finish();
             if (surfaces.isEmpty()) return;
             CustomKey key = new CustomKey(type, surfaces);
-            Geometry geo = GEOMETRIES.computeIfAbsent(key, k -> createGeometry(surfaces));
+            Geometry geo = geometry(key, () -> surfaces);
             submitGeometry(geo, type, type, poses);
-            if (geo.handle != 0) customInstances++;
+            if (geo.mesh != 0) customInstances++;
         }
 
         private void submitGeometry(Geometry geo, Object part, RenderType type, PoseStack poses) {
             geo.seen = frame;
             int occurrence = occurrences.merge(part, 1, Integer::sum);
-            if (geo.handle == 0) return;
+            if (geo.mesh == 0) return;
             InstanceKey instance = new InstanceKey(blockEntity, owner, part, type, occurrence);
             Identity identity = IDENTITIES.computeIfAbsent(instance, k -> new Identity());
             identity.seen = frame;
-            Matrix4f transform = new Matrix4f(poses.last().pose()).translate(geo.x / 32, geo.y / 32, geo.z / 32).scale(1f / 32);
-            double ox = Math.floor(renderPosition.x / 1024) * 1024;
-            double oz = Math.floor(renderPosition.z / 1024) * 1024;
-            transform.m30(transform.m30() + (float)(camera.pos.x - ox));
-            transform.m31(transform.m31() + (float)camera.pos.y);
-            transform.m32(transform.m32() + (float)(camera.pos.z - oz));
-            append(identity.id, geo.handle, transform);
+            Matrix4f transform = new Matrix4f(poses.last().pose());
+            transform.m30(transform.m30() + (float)(camera.pos.x - renderPosition.x));
+            transform.m31(transform.m31() + (float)(camera.pos.y - renderPosition.y));
+            transform.m32(transform.m32() + (float)(camera.pos.z - renderPosition.z));
+            append(identity.id, geo.mesh, transform);
+        }
+
+        /** Rahmen um den Block, auf den der Spieler zeigt */
+        void outline(BlockOutlineRenderState state, PoseStack poses) {
+            Geometry geo = geometry(state.shape(), () -> {
+                List<Surface> surfaces = new ArrayList<>();
+                state.shape().forAllEdges((x0, y0, z0, x1, y1, z1) -> bar(surfaces, (float)x0, (float)y0, (float)z0, (float)x1, (float)y1, (float)z1));
+                return surfaces;
+            });
+            blockEntity = true;
+            owner = Long.MIN_VALUE;
+            occurrences.clear();
+            poses.pushPose();
+            poses.translate(state.pos().getX() - camera.pos.x, state.pos().getY() - camera.pos.y, state.pos().getZ() - camera.pos.z);
+            submitGeometry(geo, "rahmen", null, poses);
+            poses.popPose();
+        }
+
+        private static void bar(List<Surface> to, float x0, float y0, float z0, float x1, float y1, float z1) {
+            float r = 1 / 256f;
+            float[] a = {x0 - r, y0 - r, z0 - r}, b = {x1 + r, y1 + r, z1 + r};
+            for (int d = 0; d < 3; d++) for (int side = 0; side < 2; side++) {
+                List<Vertex> v = new ArrayList<>(4);
+                for (int c = 0; c < 4; c++) {
+                    float[] p = new float[3];
+                    p[d] = side == 0 ? a[d] : b[d];
+                    p[(d + 1) % 3] = c == 1 || c == 2 ? b[(d + 1) % 3] : a[(d + 1) % 3];
+                    p[(d + 2) % 3] = c >= 2 ? b[(d + 2) % 3] : a[(d + 2) % 3];
+                    v.add(new Vertex(p[0], p[1], p[2], 0, 0, 0xFF000000));
+                }
+                to.add(new Surface(null, v));
+            }
         }
     }
 
-    private static List<Surface> cubeSurfaces(CubeKey key, UvMapping uv) {
-        List<Surface> surfaces = new ArrayList<>(key.cube.polygons.length);
-        for (var polygon : key.cube.polygons) {
+    private static List<Surface> partSurfaces(List<ModelPart.Cube> cubes, PydTexture texture, int tint, UvMapping uv) {
+        List<Surface> surfaces = new ArrayList<>();
+        for (var cube : cubes) for (var polygon : cube.polygons) {
             List<Vertex> vertices = new ArrayList<>(4);
             for (var v : polygon.vertices()) vertices.add(new Vertex(v.x() / 16, v.y() / 16, v.z() / 16,
-                uv == null ? v.u() : uv.getU(v.u()), uv == null ? v.v() : uv.getV(v.v()), key.tint));
-            surfaces.add(new Surface(key.texture, List.copyOf(vertices)));
+                uv == null ? v.u() : uv.getU(v.u()), uv == null ? v.v() : uv.getV(v.v()), tint));
+            surfaces.add(new Surface(texture, List.copyOf(vertices)));
         }
         return surfaces;
     }
 
-    /** Captures metadata only. Sampling, texturing, alpha and DAG construction run on CUDA. */
+    /** Sammelt nur die Ecken ein */
     private static final class SurfaceConsumer implements VertexConsumer {
         final PydTexture texture;
         final List<Surface> faces = new ArrayList<>();
@@ -296,54 +334,117 @@ public final class EntityScene {
         @Override public VertexConsumer setLineWidth(float width) { return this; }
     }
 
-    private static Geometry createGeometry(List<Surface> surfaces) {
-        float[] min = {Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY};
-        float[] max = {Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY};
-        for (Surface face : surfaces) for (Vertex v : face.vertices) {
-            float[] p = {v.x * 32, v.y * 32, v.z * 32};
-            for (int a = 0; a < 3; a++) { min[a] = Math.min(min[a], p[a]); max[a] = Math.max(max[a], p[a]); }
+    private static Geometry geometry(Object key, java.util.function.Supplier<List<Surface>> surfaces) {
+        Geometry geo = GEOMETRIES.get(key);
+        if (geo != null) return geo;
+        if (made++ >= NEW_PER_FRAME) return LATER;
+        geo = new Geometry(createMesh(surfaces.get()));
+        GEOMETRIES.put(key, geo);
+        return geo;
+    }
+
+    /** Ausschnitt einer Textur, vom Grafikspeicher geholt */
+    private record Pixels(int x, int y, int w, int h, int[] abgr) {
+        int at(float u, float v, int tw, int th) {
+            int px = Math.floorMod((int)Math.floor(u * tw), tw), py = Math.floorMod((int)Math.floor(v * th), th);
+            return abgr[Math.clamp(py - y, 0, h - 1) * w + Math.clamp(px - x, 0, w - 1)];
         }
-        int size = 8, log2 = 3;
-        float extent = Math.max(max[0] - min[0], Math.max(max[1] - min[1], max[2] - min[2]));
-        while (size < extent && log2 < 9) { size *= 2; log2++; }
-        if (!Float.isFinite(extent) || extent > size || surfaces.size() > 8192) {
-            LOG.warn("Pyridium: Geometrie überschreitet DAG-Grenzen: {} Voxel, {} Quads", extent, surfaces.size());
-            return new Geometry(0, 0, 0, 0);
-        }
-        ByteBuffer faces = MemoryUtil.memCalloc(surfaces.size() * 128);
-        int count = 0, fi = 0;
+    }
+
+    private static Pixels read(PydTexture t, float u0, float v0, float u1, float v1) {
+        int tw = t.getWidth(0), th = t.getHeight(0);
+        int x0 = Math.clamp((int)Math.floor(u0 * tw), 0, tw - 1), x1 = Math.clamp((int)Math.ceil(u1 * tw), x0 + 1, tw);
+        int y0 = Math.clamp((int)Math.floor(v0 * th), 0, th - 1), y1 = Math.clamp((int)Math.ceil(v1 * th), y0 + 1, th);
+        int w = x1 - x0, h = y1 - y0;
+        int[] out = new int[w * h];
+        long buffer = MemoryUtil.nmemAlloc(4L * w * h);
         try {
-            for (Surface surface : surfaces) {
-                var vs = surface.vertices;
-                int offset = fi++ * 128;
-                faces.putLong(offset, surface.texture == null ? 0 : surface.texture.ptr);
-                faces.putInt(offset + 8, surface.texture == null ? 1 : surface.texture.getWidth(0));
-                faces.putInt(offset + 12, surface.texture == null ? 1 : surface.texture.getHeight(0));
-                faces.putInt(offset + 16, count);
-                for (int c = 0; c < 4; c++) {
-                    var v = vs.get(c);
-                    faces.putFloat(offset + 32 + c * 12, v.x * 32 - min[0]);
-                    faces.putFloat(offset + 36 + c * 12, v.y * 32 - min[1]);
-                    faces.putFloat(offset + 40 + c * 12, v.z * 32 - min[2]);
-                    faces.putFloat(offset + 80 + c * 8, v.u);
-                    faces.putFloat(offset + 84 + c * 8, v.v);
-                    faces.putInt(offset + 112 + c * 4, v.color);
-                }
-                // Half-voxel spacing reduces holes on diagonal/non-axis-aligned surfaces.
-                int nu = Math.clamp((int)Math.ceil(Math.max(distance(vs.get(0), vs.get(1)), distance(vs.get(3), vs.get(2))) * 64), 1, 512);
-                int nv = Math.clamp((int)Math.ceil(Math.max(distance(vs.get(0), vs.get(3)), distance(vs.get(1), vs.get(2))) * 64), 1, 512);
-                faces.putInt(offset + 20, nu);
-                faces.putInt(offset + 24, nv);
-                count = Math.addExact(count, nu * nv);
+            Native.download2d(buffer, 4L * w, t.ptr + 4L * (y0 * (long)tw + x0), 4L * tw, 4L * w, h);
+            for (int i = 0; i < out.length; i++) out[i] = MemoryUtil.memGetInt(buffer + 4L * i);
+        } finally { MemoryUtil.nmemFree(buffer); }
+        return new Pixels(x0, y0, w, h, out);
+    }
+
+    static final float[] LINEAR = new float[256];
+    static { for (int i = 0; i < 256; i++) LINEAR[i] = (float)Math.pow(i / 255.0, 2.2); }
+
+    private static int createMesh(List<Surface> surfaces) {
+        // Je Textur ein Ausschnitt für alle Flächen
+        Map<PydTexture, float[]> bounds = new HashMap<>();
+        for (Surface s : surfaces) if (s.texture != null) {
+            float[] b = bounds.computeIfAbsent(s.texture, k -> new float[]{1, 1, 0, 0});
+            for (Vertex v : s.vertices) {
+                b[0] = Math.min(b[0], v.u); b[1] = Math.min(b[1], v.v); b[2] = Math.max(b[2], v.u); b[3] = Math.max(b[3], v.v);
             }
-            if (count > 1 << 20) {
-                LOG.warn("Pyridium: Geometrie überschreitet Samplebudget: {}", count);
-                return new Geometry(0, 0, 0, 0);
+        }
+        Map<PydTexture, Pixels> pixels = new HashMap<>();
+        bounds.forEach((t, b) -> pixels.put(t, t.isClosed() ? null : read(t, b[0], b[1], b[2], b[3])));
+        Facets out = new Facets();
+        try {
+            for (Surface s : surfaces) facets(out, s, pixels.get(s.texture));
+            if (out.count == 0) return 0;
+            int mesh = WorldNative.mesh(out.at, out.count);
+            if (mesh == 0) LOG.warn("Pyridium: Modellteil mit {} Dreiecken abgelehnt: {}", out.count, WorldNative.error());
+            return mesh;
+        } finally { MemoryUtil.nmemFree(out.at); }
+    }
+
+    private static final class Facets {
+        long at = MemoryUtil.nmemAlloc(FACET * 512L);
+        int count, room = 512;
+        void corner(int k, Vertex[] q, float s, float t) {
+            long o = at + (long)count * FACET + 12L * k;
+            float a = (1 - s) * (1 - t), b = s * (1 - t), c = s * t, d = (1 - s) * t;
+            MemoryUtil.memPutFloat(o, q[0].x * a + q[1].x * b + q[2].x * c + q[3].x * d);
+            MemoryUtil.memPutFloat(o + 4, q[0].y * a + q[1].y * b + q[2].y * c + q[3].y * d);
+            MemoryUtil.memPutFloat(o + 8, q[0].z * a + q[1].z * b + q[2].z * c + q[3].z * d);
+        }
+        void rect(Vertex[] q, float s0, float t0, float s1, float t1, int rgb) {
+            if (count + 2 > room) at = MemoryUtil.nmemRealloc(at, (long)FACET * (room *= 2));
+            for (int k = 0; k < 2; k++) {
+                corner(0, q, s0, t0);
+                corner(1, q, k == 0 ? s1 : s1, k == 0 ? t0 : t1);
+                corner(2, q, k == 0 ? s1 : s0, t1);
+                long o = at + (long)count * FACET + 36;
+                for (int c = 0; c < 3; c++) MemoryUtil.memPutFloat(o + 4L * c, LINEAR[rgb >> 16 - 8 * c & 255]);
+                MemoryUtil.memPutInt(o + 12, 0);
+                count++;
             }
-            long handle = Native.modelCreate(MemoryUtil.memAddress(faces), fi, count, log2);
-            if (handle == 0) LOG.warn("Pyridium: leere oder fehlgeschlagene Modell-DAG: {}", Native.error());
-            return new Geometry(handle, min[0], min[1], min[2]);
-        } finally { MemoryUtil.memFree(faces); }
+        }
+    }
+
+    /** Ein Rechteck je Texel; gleiche nebeneinander werden eins */
+    private static void facets(Facets out, Surface s, Pixels px) {
+        Vertex[] q = s.vertices.toArray(new Vertex[0]);
+        int tw = px == null ? 1 : s.texture.getWidth(0), th = px == null ? 1 : s.texture.getHeight(0);
+        int n = px == null ? 1 : steps(q[0], q[1], tw, th), m = px == null ? 1 : steps(q[0], q[3], tw, th);
+        int[] c = new int[n * m];
+        for (int j = 0; j < m; j++) for (int i = 0; i < n; i++) {
+            float a = (i + .5f) / n, b = (j + .5f) / m, w0 = (1 - a) * (1 - b), w1 = a * (1 - b), w2 = a * b, w3 = (1 - a) * b;
+            int t = px == null ? -1 : px.at(q[0].u * w0 + q[1].u * w1 + q[2].u * w2 + q[3].u * w3, q[0].v * w0 + q[1].v * w1 + q[2].v * w2 + q[3].v * w3, tw, th);
+            float[] k = new float[4];
+            for (int e = 0; e < 4; e++) k[e] = (q[0].color >>> 24 - 8 * e & 255) * w0 + (q[1].color >>> 24 - 8 * e & 255) * w1 + (q[2].color >>> 24 - 8 * e & 255) * w2 + (q[3].color >>> 24 - 8 * e & 255) * w3;
+            if ((t >>> 24) * k[0] < 25 * 255) continue; // durchsichtig
+            c[j * n + i] = 0xFF000000 | Math.round((t & 255) * k[1] / 255) << 16 | Math.round((t >> 8 & 255) * k[2] / 255) << 8 | Math.round((t >> 16 & 255) * k[3] / 255);
+        }
+        for (int j = 0; j < m; j++) for (int i = 0; i < n; i++) {
+            int rgb = c[j * n + i];
+            if (rgb == 0) continue;
+            int w = 1, h = 1;
+            while (i + w < n && c[j * n + i + w] == rgb) w++;
+            grow: while (j + h < m) {
+                for (int k = 0; k < w; k++) if (c[(j + h) * n + i + k] != rgb) break grow;
+                h++;
+            }
+            for (int y = 0; y < h; y++) java.util.Arrays.fill(c, (j + y) * n + i, (j + y) * n + i + w, 0);
+            out.rect(q, (float)i / n, (float)j / m, (float)(i + w) / n, (float)(j + h) / m, rgb);
+        }
+    }
+
+    /** Texel entlang einer Kante; feiner als 1/64 Block lohnt nicht */
+    private static int steps(Vertex a, Vertex b, int tw, int th) {
+        int texels = Math.round(Math.max(Math.abs(a.u - b.u) * tw, Math.abs(a.v - b.v) * th));
+        return Math.clamp(Math.min(texels, (int)Math.ceil(distance(a, b) * 64)), 1, 128);
     }
 
     private static float distance(Vertex a, Vertex b) {
@@ -351,27 +452,15 @@ public final class EntityScene {
         return (float)Math.sqrt(x * x + y * y + z * z);
     }
 
-    /** Strukturschicht: Instanz mit fertiger Zeilen-3x4-Matrix (Render-Ursprung bereits abgezogen) */
-    static void appendExternal(long id, long geometry, float[] m) {
-        if (instanceCount >= MAX_MODEL_PARTS) return;
-        if (instances == null) instances = MemoryUtil.memAlloc(64 * 256);
-        if ((instanceCount + 1) * 64 > instances.capacity()) instances = MemoryUtil.memRealloc(instances, instances.capacity() * 2);
-        int o = instanceCount++ * 64;
-        instances.putLong(o, id);
-        instances.putLong(o + 8, geometry);
-        for (int i = 0; i < 12; i++) instances.putFloat(o + 16 + i * 4, m[i]);
-    }
-
-    private static void append(long id, long geometry, Matrix4f m) {
-        if (instanceCount >= MAX_MODEL_PARTS) throw new IllegalStateException("Entity-Modellteilkapazität überschritten: " + MAX_MODEL_PARTS);
-        if (instances == null) instances = MemoryUtil.memAlloc(64 * 256);
-        if ((instanceCount + 1) * 64 > instances.capacity()) instances = MemoryUtil.memRealloc(instances, instances.capacity() * 2);
-        int o = instanceCount++ * 64;
-        instances.putLong(o, id);
-        instances.putLong(o + 8, geometry);
-        // JOML columns -> Pyrit row-major 3x4.
-        instances.putFloat(o + 16, m.m00()).putFloat(o + 20, m.m10()).putFloat(o + 24, m.m20()).putFloat(o + 28, m.m30());
-        instances.putFloat(o + 32, m.m01()).putFloat(o + 36, m.m11()).putFloat(o + 40, m.m21()).putFloat(o + 44, m.m31());
-        instances.putFloat(o + 48, m.m02()).putFloat(o + 52, m.m12()).putFloat(o + 56, m.m22()).putFloat(o + 60, m.m32());
+    private static void append(long id, int mesh, Matrix4f m) {
+        if (instanceCount >= MAX_BODIES) return;
+        if ((instanceCount + 1) * BODY > instances.capacity()) instances = MemoryUtil.memRealloc(instances, instances.capacity() * 2);
+        int o = instanceCount++ * BODY;
+        instances.putInt(o, mesh);
+        instances.putInt(o + 4, (int)(id % 0xFFFFFE) + 1);
+        // JOML-Spalten -> Zeilen 3 x 4
+        instances.putFloat(o + 8, m.m00()).putFloat(o + 12, m.m10()).putFloat(o + 16, m.m20()).putFloat(o + 20, m.m30());
+        instances.putFloat(o + 24, m.m01()).putFloat(o + 28, m.m11()).putFloat(o + 32, m.m21()).putFloat(o + 36, m.m31());
+        instances.putFloat(o + 40, m.m02()).putFloat(o + 44, m.m12()).putFloat(o + 48, m.m22()).putFloat(o + 52, m.m32());
     }
 }

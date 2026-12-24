@@ -1,0 +1,1046 @@
+//! Brücke zwischen Minecraft und Pyrit. Die Java-Seite liefert, wie jeder Blockzustand aussieht,
+//! und die geladenen Chunks; was weiter weg liegt, kommt im Hintergrund aus den Regionsdateien
+//! (nur gelesen). Alles liegt als Feld auf der GPU, ohne Stufen in der Ferne.
+//!
+//! Koordinaten: nach außen die von Minecraft, innen ab `base` und y ab 0, damit f32 genügt.
+//! Alle Aufrufe von demselben Faden.
+
+const std = @import("std");
+const p = @import("pyrit");
+const regions = @import("regions.zig");
+const sky = @import("sky.zig");
+const Cache = @import("cache.zig");
+const Kinds = @import("kinds.zig");
+const Data = Cache.Data;
+const Allocator = std.mem.Allocator;
+const tall = regions.tall;
+const layers = tall / 16;
+const V3 = @Vector(3, f32);
+
+/// Regionen je Kante des Felds
+const edge = 32;
+/// So viele Abschnitte ändern sich je Bild höchstens
+const live_step = 256;
+const far_step = 384;
+/// So viel Grafikspeicher bleibt frei für das Spiel und die Texturen anderer
+const spare = 900 << 20;
+
+pub const State = extern struct { form: u32, full: u32, liquid: u32 };
+/// Wie die Blöcke aussehen
+pub const Look = extern struct {
+    size: u32, // Kante einer Kachel
+    form_count: u32,
+    painter: Kinds.Painter,
+    hash: u64, // über die Formen
+    states: [*]const State,
+    names: [*]const u8,
+    table: [*]const u8, // Ordner für die Nummern
+    state_count: u32,
+    name_bytes: u32,
+    table_bytes: u32,
+    stone: u32, // eine volle Form: steht für Verborgenes
+};
+pub const View = extern struct { eye: [3]f64, forward: [3]f32, up: [3]f32, fov_y: f32, time: f32, sun: [3]f32, day: f32, budget_ms: f32, rain: f32 };
+pub const Stats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0, cpu_ms: f32 = 0, sections: u32 = 0, waiting: u32 = 0, regions_left: u32 = 0, free_mb: u32 = 0, bodies: u32 = 0, from_disk: u32 = 0 };
+pub const Body = extern struct { mesh: u32, id: u32, transform: [12]f32 };
+
+const gpa = std.heap.smp_allocator;
+var message: [512]u8 = @splat(0);
+var world: ?*World = null;
+
+fn check(rc: c_int) !void {
+    try Kinds.check(rc);
+}
+fn say(comptime fmt: []const u8, args: anytype) void {
+    _ = std.fmt.bufPrintSentinel(&message, fmt, args, 0) catch {};
+}
+fn done(r: anyerror!void) c_int {
+    r catch |e| {
+        if (e == error.Pyrit) say("{s}", .{std.mem.span(p.pyr_error())}) else say("{s}", .{@errorName(e)});
+        return 1;
+    };
+    return 0;
+}
+fn now() f64 {
+    var t: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t);
+    return @as(f64, @floatFromInt(t.sec)) * 1e3 + @as(f64, @floatFromInt(t.nsec)) * 1e-6;
+}
+
+const Lock = struct {
+    m: std.atomic.Mutex = .unlocked,
+    fn lock(l: *Lock) void {
+        while (!l.m.tryLock()) std.Thread.yield() catch {};
+    }
+    fn unlock(l: *Lock) void {
+        l.m.unlock();
+    }
+};
+
+const Column = struct {
+    sections: [layers]?*[4096]u16 = @splat(null), // Zellen, x + 16 (z + 16 y); null: Luft
+};
+const Made = Cache.Made;
+const Lamps = std.ArrayList(p.Light);
+/// Fertig gerechnet von einem Faden für die Ferne
+const Batch = struct { made: std.ArrayList(Made) = .empty, used: Kinds.Set = .empty, lamps: std.AutoHashMapUnmanaged([2]i32, Lamps) = .empty, next: usize = 0 };
+
+const World = struct {
+    ctx: *p.Context,
+    width: u32,
+    height: u32,
+    states: []State,
+    names: regions.Names,
+    base: [2]i32 = .{ 0, 0 }, // Block, an dem das Feld beginnt
+    opened: bool = false,
+    settled: bool = false, // die Umgebung stand schon einmal ganz als Dreiecke da
+    laid: bool = false, // das Feld gibt es; `base` darf sich ändern, solange es leer ist
+    kinds: Kinds,
+    stone: u32,
+    columns: std.AutoHashMapUnmanaged([2]i32, *Column) = .empty,
+    dirty: std.AutoArrayHashMapUnmanaged([3]i32, void) = .empty,
+    shown: std.AutoHashMapUnmanaged([3]i32, Data) = .empty, // was gerade gilt; gehört uns
+    lamps: std.AutoHashMapUnmanaged([3]i32, Lamps) = .empty, // je Abschnitt; y = -1: ganze Spalte aus der Ferne
+    lit: ?[2]i32 = null,
+    lamps_changed: bool = false,
+    lamps_at: f64 = 0,
+    bodies: u32 = 0,
+    stats: Stats = .{},
+    // Himmel
+    sun: V3 = @splat(0),
+    painter: ?std.Thread = null,
+    painted: std.atomic.Value(bool) = .init(false),
+    canvas: ?[][4]f32 = null,
+    paint_sun: V3 = @splat(0),
+    // Ferne
+    folder: []u8 = &.{},
+    cache: Cache = .{},
+    roof: bool = false, // die Dimension hat eine Decke und keinen Himmel
+    haze: ?V3 = null, // eigenes Licht statt Himmel und Sonne
+    workers: [3]?std.Thread = @splat(null),
+    stop: std.atomic.Value(bool) = .init(false),
+    todo: std.ArrayList([2]i32) = .empty, // Regionen, die nächste zuletzt
+    busy: std.atomic.Value(u32) = .init(0),
+    lock: Lock = .{},
+    ready: std.ArrayList(*Batch) = .empty,
+    full: bool = false, // kein Platz mehr für Ferne
+
+    fn create(width: u32, height: u32, look: *const Look) !*World {
+        const w = try gpa.create(World);
+        errdefer gpa.destroy(w);
+        var made: ?*p.Context = null;
+        try check(p.pyr_create(&.{ .cells = .{ 512, tall, 512 }, .width = width, .height = height }, &made));
+        const ctx = made orelse return error.Pyrit;
+        errdefer p.pyr_destroy(ctx);
+        try Kinds.reserve(ctx);
+        var hash = std.hash.Wyhash.init(3);
+        const states = look.states[0..look.state_count];
+        for ([_][]const u8{ look.names[0..look.name_bytes], std.mem.sliceAsBytes(states), std.mem.asBytes(&look.hash) }) |x| hash.update(x);
+        const seen = hash.final();
+        var path: [4200]u8 = undefined;
+        const table = if (look.table_bytes != 0) try std.fmt.bufPrint(&path, "{s}/formen-{x:0>16}", .{ look.table[0..look.table_bytes], seen }) else "";
+        w.* = .{ .ctx = ctx, .width = width, .height = height, .states = try gpa.dupe(State, states), .names = try .open(gpa, look.names[0..look.name_bytes]), .kinds = try .open(look.size, look.painter, look.form_count, table), .stone = look.stone };
+        try check(p.pyr_set_fog(ctx, 0.00042, 127, 90)); // Meeresspiegel: 63 + 64
+        w.cache.look = seen ^ w.kinds.seed;
+        return w;
+    }
+    fn destroy(w: *World) void {
+        w.halt();
+        if (w.painter) |t| t.join();
+        if (w.canvas) |x| gpa.free(x);
+        p.pyr_destroy(w.ctx);
+        for (w.ready.items) |b| drop(b);
+        w.ready.deinit(gpa);
+        w.todo.deinit(gpa);
+        var it = w.columns.valueIterator();
+        while (it.next()) |c| free(c.*);
+        w.columns.deinit(gpa);
+        var is = w.shown.valueIterator();
+        while (is.next()) |d| d.free(gpa);
+        w.shown.deinit(gpa);
+        w.cache.close(gpa);
+        var il = w.lamps.valueIterator();
+        while (il.next()) |l| l.deinit(gpa);
+        w.lamps.deinit(gpa);
+        w.dirty.deinit(gpa);
+        w.names.deinit();
+        gpa.free(w.states);
+        w.kinds.close();
+        gpa.free(w.folder);
+        gpa.destroy(w);
+    }
+    fn drop(b: *Batch) void {
+        for (b.made.items[b.next..]) |m| m.data.free(gpa);
+        b.made.deinit(gpa);
+        var it = b.lamps.valueIterator();
+        while (it.next()) |l| l.deinit(gpa);
+        b.lamps.deinit(gpa);
+        gpa.destroy(b);
+    }
+    fn free(c: *Column) void {
+        for (c.sections) |s| if (s) |x| gpa.destroy(x);
+        gpa.destroy(c);
+    }
+
+    // -------------------------------------------------------- Ort
+
+    /// Legt das Feld um die Kamera; danach stimmt `base`
+    fn open(w: *World, eye: [3]f64) !void {
+        for (&w.base, [2]f64{ eye[0], eye[2] }) |*b, e| b.* = (@as(i32, @intFromFloat(@floor(e / 512))) - edge / 2) * 512;
+        if (!w.laid) {
+            const blank = try gpa.alloc(u32, Kinds.most);
+            defer gpa.free(blank);
+            @memset(blank, 0);
+            try check(p.pyr_open_field(w.ctx, &.{ 0, 0, 0 }, &.{ edge * 512, tall, edge * 512 }, blank.ptr, @intCast(blank.len)));
+            w.laid = true;
+            const full = try w.kinds.number(w.stone);
+            if (full != 0) try w.kinds.wake(w.ctx, &.{full});
+        }
+        w.opened = true;
+        try w.seek(eye);
+    }
+    /// Räumt das Feld. `stay`: die geladenen Chunks bleiben und kommen am neuen Ort wieder hinein
+    fn empty(w: *World, stay: bool) !void {
+        w.halt();
+        for (w.ready.items) |b| drop(b);
+        w.ready.clearRetainingCapacity();
+        var places: std.ArrayList([3]u32) = .empty;
+        defer places.deinit(gpa);
+        var it = w.shown.iterator();
+        while (it.next()) |e| if (e.value_ptr.bytes.len != 0) if (w.place(e.key_ptr.*)) |q| try places.append(gpa, q);
+        const packs = try gpa.alloc(?[*]const u8, places.items.len);
+        defer gpa.free(packs);
+        @memset(packs, null);
+        if (packs.len != 0) {
+            try check(p.pyr_set_sections(w.ctx, places.items.ptr, packs.ptr, @intCast(packs.len), 0));
+            try check(p.pyr_commit(w.ctx, null));
+        }
+        it = w.shown.iterator();
+        while (it.next()) |e| e.value_ptr.free(gpa);
+        w.shown.clearRetainingCapacity();
+        w.cache.forget();
+        var il = w.lamps.valueIterator();
+        while (il.next()) |l| l.deinit(gpa);
+        w.lamps.clearRetainingCapacity();
+        w.lamps_changed = true;
+        w.lit = null;
+        w.dirty.clearRetainingCapacity();
+        w.opened = false;
+        w.settled = false;
+        w.full = false;
+        var ic = w.columns.iterator();
+        while (ic.next()) |e| if (stay) {
+            for (0..layers) |y| try w.dirty.put(gpa, .{ e.key_ptr[0], @intCast(y), e.key_ptr[1] }, {});
+        } else free(e.value_ptr.*);
+        if (!stay) w.columns.clearRetainingCapacity();
+    }
+    fn local(w: *const World, at: [3]f64) [3]f32 {
+        return .{ @floatCast(at[0] - @as(f64, @floatFromInt(w.base[0]))), @floatCast(at[1] + 64), @floatCast(at[2] - @as(f64, @floatFromInt(w.base[1]))) };
+    }
+    /// Stelle eines Abschnitts (Minecraft: x, z; y ab 0) im Feld
+    fn place(w: *const World, q: [3]i32) ?[3]u32 {
+        const x = q[0] - @divExact(w.base[0], 16);
+        const z = q[2] - @divExact(w.base[1], 16);
+        if (x < 0 or z < 0 or x >= edge * 32 or z >= edge * 32 or q[1] < 0 or q[1] >= layers) return null;
+        return .{ @intCast(x), @intCast(q[1]), @intCast(z) };
+    }
+
+    fn enter(w: *World, folder: []const u8, cache: []const u8, roof: bool, haze: ?*const [3]f32) !void {
+        try w.empty(false);
+        gpa.free(w.folder);
+        w.folder = &.{};
+        w.folder = try gpa.dupe(u8, folder);
+        try w.cache.at(gpa, cache, roof);
+        w.roof = roof;
+        w.haze = if (haze) |h| h.* else null;
+        w.sun = @splat(0); // neu malen
+        const h: V3 = w.haze orelse {
+            try check(p.pyr_set_fog(w.ctx, 0.00042, 127, 90));
+            return;
+        };
+        const map = try gpa.alloc([4]f32, 16 * 16);
+        defer gpa.free(map);
+        @memset(map, .{ h[0], h[1], h[2], 1 });
+        try check(p.pyr_set_sun(w.ctx, &.{ 0, 1, 0 }, &.{ 0, 0, 0 }));
+        try check(p.pyr_set_environment(w.ctx, 16, @ptrCast(map.ptr)));
+        try check(p.pyr_set_fog(w.ctx, if (roof) 0.006 else 0.0004, 0, 10_000)); // überall gleich dicht
+    }
+
+    // -------------------------------------------------------- geladene Chunks
+
+    /// `states`: 4096 Zustände, x + 16 (z + 16 y); null: alles `one`
+    fn section(w: *World, at: [3]i32, states: ?*const [4096]u16, one: u16) !void {
+        if (at[1] < 0 or at[1] >= layers) return;
+        const e = try w.columns.getOrPut(gpa, .{ at[0], at[2] });
+        if (!e.found_existing) {
+            errdefer _ = w.columns.remove(.{ at[0], at[2] });
+            const c = try gpa.create(Column);
+            c.* = .{};
+            e.value_ptr.* = c;
+            // die Nachbarn hatten hier noch keinen Rand
+            for ([_][2]i32{ .{ -1, 0 }, .{ 1, 0 }, .{ 0, -1 }, .{ 0, 1 } }) |d| if (w.columns.contains(.{ at[0] + d[0], at[2] + d[1] })) {
+                for (0..layers) |y| try w.dirty.put(gpa, .{ at[0] + d[0], @intCast(y), at[2] + d[1] }, {});
+            };
+        }
+        const c = e.value_ptr.*;
+        const y: usize = @intCast(at[1]);
+        const n = w.states.len;
+        // was über der Decke des Abschnitts flüssig ist, macht die oberste Lage voll
+        const above: ?*const [4096]u16 = if (y + 1 < layers) c.sections[y + 1] else null;
+        var cells: [4096]u16 = undefined;
+        var any = false;
+        for (&cells, 0..) |*o, i| {
+            const s = w.states[@min(n - 1, if (states) |x| x[i] else one)];
+            var form = s.form;
+            if (s.full != form) {
+                const wet = if (i + 256 < 4096) w.states[@min(n - 1, if (states) |x| x[i + 256] else one)].liquid != 0 else if (above) |a| w.kinds.parts[a[i + 256 - 4096]] & 2 != 0 else false;
+                if (wet) form = s.full;
+            }
+            o.* = try w.kinds.number(form);
+            any = any or o.* != 0;
+        }
+        const old = c.sections[y];
+        if (if (old) |x| std.mem.eql(u16, x, &cells) else !any) {
+            if (!w.shown.contains(at)) try w.dirty.put(gpa, at, {});
+            return;
+        }
+        if (any) {
+            const to = old orelse try gpa.create([4096]u16);
+            // an welchen Rändern hat sich etwas geändert?
+            var side: [6]bool = @splat(old == null);
+            if (old != null) for (0..16) |j| for (0..16) |k| {
+                inline for (.{ 16 * (j + 16 * k), 15 + 16 * (j + 16 * k), j + 16 * k, j + 16 * (k + 240), j + 256 * k, j + 16 * (15 + 16 * k) }, 0..) |i, a| side[a] = side[a] or to[i] != cells[i];
+            };
+            to.* = cells;
+            c.sections[y] = to;
+            try w.neighbours(at, side);
+        } else {
+            gpa.destroy(old.?);
+            c.sections[y] = null;
+            try w.neighbours(at, @splat(true));
+        }
+        try w.dirty.put(gpa, at, {});
+    }
+    /// -x +x -y +y -z +z
+    fn neighbours(w: *World, at: [3]i32, side: [6]bool) !void {
+        for ([6][3]i32{ .{ -1, 0, 0 }, .{ 1, 0, 0 }, .{ 0, -1, 0 }, .{ 0, 1, 0 }, .{ 0, 0, -1 }, .{ 0, 0, 1 } }, side) |d, s| {
+            const q = [3]i32{ at[0] + d[0], at[1] + d[1], at[2] + d[2] };
+            if (s and q[1] >= 0 and q[1] < layers and w.columns.contains(.{ q[0], q[2] })) try w.dirty.put(gpa, q, {});
+        }
+    }
+    /// Der Chunk ist nicht mehr geladen; zu sehen bleibt er
+    fn leave(w: *World, x: i32, z: i32) !void {
+        // was noch aussteht, zuerst
+        var list: [layers][3]i32 = undefined;
+        var n: usize = 0;
+        for (0..layers) |y| {
+            const q = [3]i32{ x, @intCast(y), z };
+            if (w.opened and w.dirty.swapRemove(q)) {
+                list[n] = q;
+                n += 1;
+            }
+        }
+        if (n != 0) try w.show(list[0..n]);
+        if (w.columns.fetchRemove(.{ x, z })) |e| free(e.value);
+    }
+
+    const Packing = struct {
+        w: *World,
+        at: []const [3]i32,
+        out: []Data,
+        lamps: []Lamps,
+        same: []bool,
+        used: *[p.inner / 64]std.atomic.Value(u64),
+        failed: *std.atomic.Value(bool),
+        fn run(q: Packing, i: usize) void {
+            q.one(i) catch q.failed.store(true, .monotonic);
+        }
+        fn one(q: Packing, i: usize) !void {
+            const w = q.w;
+            const at = q.at[i];
+            const mid = w.columns.get(.{ at[0], at[2] }) orelse {
+                q.same[i] = true;
+                return;
+            };
+            const y: usize = @intCast(at[1]);
+            var pad: [18 * 18 * 18]u16 = @splat(0); // x + 18 (z + 18 y)
+            if (mid.sections[y]) |s| {
+                for (0..16) |j| for (0..16) |k| @memcpy(pad[1 + 18 * (k + 1 + 18 * (j + 1)) ..][0..16], s[16 * (k + 16 * j) ..][0..16]);
+                for ([9]usize{ 4, 0, 1, 2, 3, 5, 6, 7, 8 }) |c| {
+                    const dx = @as(i32, @intCast(c % 3)) - 1;
+                    const dz = @as(i32, @intCast(c / 3)) - 1;
+                    const column = if (c == 4) mid else w.columns.get(.{ at[0] + dx, at[2] + dz });
+                    const nx: usize = if (dx == 0) 16 else 1;
+                    const nz: usize = if (dz == 0) 16 else 1;
+                    const tx: usize = @intCast(@max(0, dx * 16 + 1)); // Anfang im Rand, innen ab 1
+                    const tz: usize = @intCast(@max(0, dz * 16 + 1));
+                    const fx: usize = if (dx < 0) 15 else 0;
+                    const fz: usize = if (dz < 0) 15 else 0;
+                    for (0..18) |j| {
+                        if (c == 4 and j != 0 and j != 17) continue;
+                        const sy = y * 16 + j; // eins zu hoch, damit es nie negativ ist
+                        const known = if (column) |x| (if (sy >= 1 and sy <= tall) x.sections[(sy - 1) / 16] else null) else null;
+                        for (0..nz) |k| {
+                            const to = tx + 18 * (tz + k + 18 * j);
+                            if (known) |x| {
+                                @memcpy(pad[to..][0..nx], x[fx + 16 * (fz + k + 16 * ((sy - 1) % 16)) ..][0..nx]);
+                            } else if (column == null) {
+                                // Zu nicht geladenen Nachbarn hin gilt der Rand als verbaut: sie kommen gleich oder sind Ferne
+                                for (pad[to..][0..nx], 0..) |*o, u| {
+                                    const own = @min(16, @max(1, tx + u)) + 18 * (@min(16, @max(1, tz + k)) + 18 * j);
+                                    o.* = if (w.kinds.solid[pad[own]] or w.kinds.liquids[pad[own]].level != 0) pad[own] else 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            var v: p.Section = undefined;
+            for (&v, 0..) |*o, k| {
+                const x = k & 15;
+                const z = k >> 8;
+                const j = k >> 4 & 15;
+                const a = 1 + x + 18 * (1 + z + 18 * (1 + j));
+                const cell = pad[a];
+                o.* = cell;
+                if (cell == 0) continue;
+                const wet = w.kinds.parts[cell] == 2;
+                const hidden = for ([6]usize{ a - 1, a + 1, a - 18, a + 18, a - 324, a + 324 }) |b| {
+                    const m = pad[b];
+                    if (!w.kinds.solid[m] and !(wet and w.kinds.parts[m] & 2 != 0)) break false;
+                } else true;
+                if (hidden) {
+                    o.* = if (wet) cell | p.inner else p.unseen;
+                    continue;
+                }
+                if (w.kinds.liquids[cell].level != 0) {
+                    var here: [9]u16 = undefined;
+                    var over: [9]u16 = undefined;
+                    for (&here, &over, 0..) |*e, *f, m| {
+                        const b = a - 19 + m % 3 + 18 * (m / 3);
+                        e.* = pad[b];
+                        f.* = pad[b + 324];
+                    }
+                    o.* = try w.kinds.slope(&here, &over);
+                }
+                if (w.kinds.lamps[cell].light > 0) try q.lamps[i].append(gpa, w.lamp(cell, .{ at[0] * 16 + @as(i32, @intCast(x)), at[1] * 16 + @as(i32, @intCast(j)), at[2] * 16 + @as(i32, @intCast(z)) }));
+            }
+            var room: [p.section_bytes]u8 align(8) = undefined;
+            const n = p.pyr_pack_section(w.kinds.parts.ptr, @intCast(w.kinds.parts.len - 1), &v, &room);
+            if (w.shown.get(at)) |old| {
+                if (std.mem.eql(u8, old.bytes, room[0..n])) {
+                    q.same[i] = true;
+                    return;
+                }
+            }
+            if (n == 0) return;
+            var last: u16 = 0;
+            for (v) |k| if (k != last) {
+                last = k;
+                const c = k & (p.inner - 1);
+                if (k == p.unseen or c == 0) continue;
+                const bit = @as(u64, 1) << @intCast(c & 63);
+                if (q.used[c >> 6].load(.monotonic) & bit == 0) _ = q.used[c >> 6].fetchOr(bit, .monotonic);
+            };
+            q.out[i] = try .copy(gpa, room[0..n]);
+        }
+    };
+    fn lamp(w: *const World, cell: u16, at: [3]i32) p.Light {
+        const s = w.kinds.lamps[cell];
+        return .{ .position = .{ @as(f32, @floatFromInt(at[0] - w.base[0])) + 0.5, @as(f32, @floatFromInt(at[1])) + 0.7, @as(f32, @floatFromInt(at[2] - w.base[1])) + 0.5 }, .intensity = s.light, .color = s.color };
+    }
+    /// Packt Abschnitte geladener Chunks und übergibt, was sich geändert hat
+    fn show(w: *World, at: []const [3]i32) !void {
+        const n = at.len;
+        const out = try gpa.alloc(Data, n);
+        defer gpa.free(out);
+        @memset(out, .{});
+        const same = try gpa.alloc(bool, n);
+        defer gpa.free(same);
+        @memset(same, false);
+        const lamps = try gpa.alloc(Lamps, n);
+        defer gpa.free(lamps);
+        @memset(lamps, .empty);
+        var failed: std.atomic.Value(bool) = .init(false);
+        var used: [p.inner / 64]std.atomic.Value(u64) = @splat(.init(0));
+        regions.parallel(n, if (n < 16) 1 else 8, Packing{ .used = &used, .w = w, .at = at, .out = out, .lamps = lamps, .same = same, .failed = &failed }, Packing.run);
+        if (failed.load(.monotonic)) return error.OutOfMemory;
+        var want: Kinds.Set = .empty;
+        for (&want.masks, &used) |*a, *b| a.* = b.load(.monotonic);
+        _ = try w.kinds.dress(w.ctx, &want, std.math.maxInt(usize));
+        var k: usize = 0;
+        for (at, out, same, lamps) |q, d, s, *l| {
+            if (l.items.len != 0 or w.lamps.contains(q)) {
+                const e = try w.lamps.getOrPut(gpa, q);
+                if (e.found_existing) {
+                    const old = e.value_ptr;
+                    if (old.items.len != l.items.len or !std.mem.eql(u8, std.mem.sliceAsBytes(old.items), std.mem.sliceAsBytes(l.items))) w.lamps_changed = true;
+                    old.deinit(gpa);
+                } else w.lamps_changed = true;
+                e.value_ptr.* = l.*;
+            }
+            if (s) continue;
+            out[k] = d;
+            lamps[k] = undefined;
+            k += 1;
+        }
+        // `at` ohne die unveränderten
+        const places = try gpa.alloc([3]i32, k);
+        defer gpa.free(places);
+        k = 0;
+        for (at, same) |q, s| if (!s) {
+            places[k] = q;
+            k += 1;
+        };
+        try w.give(places, out[0..k], false);
+    }
+    /// Übergibt gepackte Abschnitte; `data` gehört danach der Welt
+    fn give(w: *World, at: []const [3]i32, data: []const Data, quiet: bool) !void {
+        if (at.len == 0) return;
+        const places = try gpa.alloc([3]u32, at.len);
+        defer gpa.free(places);
+        const packs = try gpa.alloc(?[*]const u8, at.len);
+        defer gpa.free(packs);
+        var old: std.ArrayList(Data) = .empty;
+        defer {
+            for (old.items) |x| x.free(gpa);
+            old.deinit(gpa);
+        }
+        var k: usize = 0;
+        for (at, data) |q, d| {
+            const s = w.place(q) orelse {
+                d.free(gpa);
+                continue;
+            };
+            places[k] = s;
+            packs[k] = if (d.bytes.len != 0) d.bytes.ptr else null;
+            k += 1;
+            if (try w.shown.fetchPut(gpa, q, d)) |e| try old.append(gpa, e.value);
+        }
+        w.stats.sections = w.shown.count();
+        if (k != 0) try check(p.pyr_set_sections(w.ctx, places.ptr, packs.ptr, @intCast(k), @intFromBool(quiet)));
+    }
+
+    // -------------------------------------------------------- Ferne
+
+    fn halt(w: *World) void {
+        w.stop.store(true, .release);
+        for (&w.workers) |*t| if (t.*) |x| {
+            x.join();
+            t.* = null;
+        };
+        w.stop.store(false, .release);
+        w.todo.clearRetainingCapacity();
+    }
+    /// Sammelt die Regionen um `eye`, die es gibt, und fängt an
+    fn seek(w: *World, eye: [3]f64) !void {
+        w.halt();
+        if (w.folder.len == 0 or !w.opened) return;
+        for (0..edge) |j| for (0..edge) |i| {
+            const r = [2]i32{ @divExact(w.base[0], 512) + @as(i32, @intCast(i)), @divExact(w.base[1], 512) + @as(i32, @intCast(j)) };
+            var path: [4200]u8 = undefined;
+            const name = try std.fmt.bufPrintSentinel(&path, "{s}/r.{d}.{d}.mca", .{ w.folder, r[0], r[1] }, 0);
+            if (std.c.access(name, 4) == 0) try w.todo.append(gpa, r);
+        };
+        const Order = struct {
+            fn d(e: [3]f64, r: [2]i32) f64 {
+                const x = @as(f64, @floatFromInt(r[0] * 512 + 256)) - e[0];
+                const z = @as(f64, @floatFromInt(r[1] * 512 + 256)) - e[2];
+                return x * x + z * z;
+            }
+            fn more(e: [3]f64, a: [2]i32, b: [2]i32) bool {
+                return d(e, a) > d(e, b);
+            }
+        };
+        std.mem.sort([2]i32, w.todo.items, eye, Order.more);
+        for (&w.workers) |*t| t.* = try std.Thread.spawn(.{}, work, .{w});
+    }
+    fn work(w: *World) void {
+        while (!w.stop.load(.acquire)) {
+            w.lock.lock();
+            const waiting = w.ready.items.len;
+            const r = if (waiting < 4) w.todo.pop() else null;
+            if (r != null) _ = w.busy.fetchAdd(1, .monotonic);
+            const left = w.todo.items.len;
+            w.lock.unlock();
+            const q = r orelse {
+                if (left == 0) return;
+                rest(10);
+                continue;
+            };
+            defer _ = w.busy.fetchSub(1, .monotonic);
+            const b = w.fetch(q) catch continue orelse continue; // eine kaputte Region fehlt eben
+            for (b.made.items) |m| {
+                var v: p.Section = undefined;
+                p.pyr_unpack_section(m.data.bytes.ptr, &v);
+                var last: u16 = 0;
+                for (v) |k| if (k != last) {
+                    last = k;
+                    if (k != p.unseen) b.used.set(k & (p.inner - 1));
+                };
+            }
+            b.used.unset(0);
+            if (!(w.kinds.learn(&b.used) catch false)) {
+                drop(b);
+                continue;
+            }
+            w.lock.lock();
+            defer w.lock.unlock();
+            w.ready.append(gpa, b) catch drop(b);
+        }
+    }
+    /// Von der Platte, wenn sich seit dem letzten Mal nichts geändert hat, sonst gerechnet
+    fn fetch(w: *World, r: [2]i32) !?*Batch {
+        if (!w.cache.on() or w.kinds.seed == 0) return w.region(r);
+        const key = w.cache.key(w.folder, r);
+        if (try w.recall(r, key)) |b| return b;
+        const b = try w.region(r) orelse return null;
+        // Liegt es auf der Platte, muss es nicht auch noch im Speicher liegen
+        w.keep(b, r, key) catch return b;
+        const x = (w.recall(r, key) catch null) orelse return b;
+        drop(b);
+        return x;
+    }
+    fn keep(w: *World, b: *Batch, r: [2]i32, key: u64) !void {
+        var lamps: std.ArrayList(Cache.Lamp) = .empty;
+        defer lamps.deinit(gpa);
+        const off = w.offset(r);
+        var it = b.lamps.iterator();
+        while (it.next()) |e| for (e.value_ptr.items) |l| {
+            var o = l;
+            o.position[0] -= off[0];
+            o.position[2] -= off[1];
+            try lamps.append(gpa, .{ .chunk = e.key_ptr.*, .light = o });
+        };
+        try w.cache.store(gpa, r, key, b.made.items, lamps.items);
+    }
+    fn recall(w: *World, r: [2]i32, key: u64) !?*Batch {
+        const f = try w.cache.load(gpa, r, key) orelse return null;
+        const b = try gpa.create(Batch);
+        b.* = .{};
+        errdefer drop(b);
+        try b.made.ensureTotalCapacity(gpa, f.entries.len);
+        for (f.entries) |e| b.made.appendAssumeCapacity(.{ .at = e.at, .data = f.data(e) });
+        const off = w.offset(r);
+        for (f.lamps) |l| {
+            const e = try b.lamps.getOrPut(gpa, l.chunk);
+            if (!e.found_existing) e.value_ptr.* = .empty;
+            var o = l.light;
+            o.position[0] += off[0];
+            o.position[2] += off[1];
+            try e.value_ptr.append(gpa, o);
+        }
+        return b;
+    }
+    fn offset(w: *const World, r: [2]i32) [2]f32 {
+        return .{ @floatFromInt(r[0] * 512 - w.base[0]), @floatFromInt(r[1] * 512 - w.base[1]) };
+    }
+    const rim = 32; // so viel vom Nachbarn: genug für `reach`
+    const reach = 24; // so weit dringt der Blick von außen seitlich in Höhlen
+    const n_ = 512 + 2 * rim;
+    /// Eine Region: was man sehen kann. Weg bleibt, was auf allen Seiten an Volles stößt, und Höhlen ohne Licht
+    fn region(w: *World, r: [2]i32) !?*Batch {
+        const n = n_;
+        const s = try regions.Scratch.create(gpa);
+        defer s.destroy(gpa);
+        const chunk = try gpa.create(regions.Chunk);
+        defer gpa.destroy(chunk);
+        const g = try gpa.alloc(u16, n * n * tall); // x + n (y + tall z)
+        defer gpa.free(g);
+        @memset(g, 0);
+        const there = try gpa.alloc(bool, 36 * 36);
+        defer gpa.free(there);
+        var any = false;
+        for (0..36) |cz| for (0..36) |cx| {
+            if (w.stop.load(.monotonic)) return null;
+            const x = r[0] * 32 + @as(i32, @intCast(cx)) - 2;
+            const z = r[1] * 32 + @as(i32, @intCast(cz)) - 2;
+            const ok = s.read(w.folder, x, z, &w.names, chunk) catch false;
+            there[cx + 36 * cz] = ok;
+            if (!ok) continue;
+            any = any or (cx >= 2 and cx < 34 and cz >= 2 and cz < 34);
+            for (0..tall) |y| for (0..16) |j| for (0..16) |i| {
+                const k = i + 16 * (j + 16 * y);
+                const q = w.states[@min(w.states.len - 1, chunk[k])];
+                const over = k + 256 < chunk.len and w.states[@min(w.states.len - 1, chunk[k + 256])].liquid != 0;
+                g[cx * 16 + i + n * (y + tall * (cz * 16 + j))] = try w.kinds.number(if (over) q.full else q.form);
+            };
+        };
+        if (!any) return null;
+        const solid = w.kinds.solid;
+        const parts = w.kinds.parts;
+        const far = try gpa.alloc(u8, g.len); // Schritte bis zum freien Himmel; 255: zu weit
+        defer gpa.free(far);
+        // Unter einer Decke gibt es kein Draußen: alles Freie zählt
+        @memset(far, if (w.roof) 0 else 255);
+        if (!w.roof) for (0..n) |z| for (0..n) |x| {
+            if (!there[x / 16 + 36 * (z / 16)]) continue; // was es nicht gibt, ist kein Himmel
+            var y: usize = tall;
+            while (y != 0 and !solid[g[x + n * (y - 1 + tall * z)]]) {
+                y -= 1;
+                far[x + n * (y + tall * z)] = 0;
+            }
+        };
+        var queue: std.ArrayList(u32) = .empty;
+        defer queue.deinit(gpa);
+        if (!w.roof) for (far, 0..) |d, at| if (d == 0) for (around(at)) |o| if (o != none and far[o] != 0) {
+            try queue.append(gpa, @intCast(at));
+            break;
+        };
+        var head: usize = 0;
+        while (head < queue.items.len) : (head += 1) {
+            const at = queue.items[head];
+            if (far[at] == reach) break;
+            for (around(at)) |o| if (o != none and far[o] == 255 and !solid[g[o]]) {
+                far[o] = far[at] + 1;
+                try queue.append(gpa, @intCast(o));
+            };
+        }
+        const b = try gpa.create(Batch);
+        b.* = .{};
+        errdefer drop(b);
+        for (0..32) |sz| for (0..32) |sx| {
+            if (!there[sx + 2 + 36 * (sz + 2)]) continue;
+            const cx = r[0] * 32 + @as(i32, @intCast(sx));
+            const cz = r[1] * 32 + @as(i32, @intCast(sz));
+            for (0..layers) |sy| {
+                var v: p.Section = undefined;
+                for (0..16) |z| for (0..16) |y| for (0..16) |x| {
+                    const at = rim + sx * 16 + x + n * (sy * 16 + y + tall * (rim + sz * 16 + z));
+                    const k = g[at];
+                    const o = &v[x + 16 * (y + 16 * z)];
+                    o.* = 0;
+                    if (k == 0) continue;
+                    o.* = p.unseen;
+                    if (!solid[k] and far[at] == 255) continue;
+                    const wet = parts[k] == 2;
+                    if (wet) o.* = k | p.inner;
+                    for (around(at), 0..) |q, side| {
+                        if (q == none) {
+                            if (side == 3) o.* = k; // Himmel
+                            continue;
+                        }
+                        const m = g[q];
+                        if (solid[m] or far[q] == 255 or (wet and parts[m] & 2 != 0)) continue;
+                        o.* = k;
+                        break;
+                    }
+                    if (o.* != k) continue;
+                    if (w.kinds.liquids[k].level != 0) {
+                        var here: [9]u16 = undefined;
+                        var over: [9]u16 = @splat(0);
+                        for (&here, &over, 0..) |*e, *f, m| { // der Rand ist breiter als eins
+                            const u = at - n * tall - 1 + m % 3 + n * tall * (m / 3);
+                            e.* = g[u];
+                            if (at / n % tall + 1 < tall) f.* = g[u + n];
+                        }
+                        o.* = try w.kinds.slope(&here, &over);
+                    }
+                    if (w.kinds.lamps[k].light > 0) {
+                        const e = try b.lamps.getOrPut(gpa, .{ cx, cz });
+                        if (!e.found_existing) e.value_ptr.* = .empty;
+                        // Lavaseen: einige genügen
+                        const l = w.lamp(k, .{ cx * 16 + @as(i32, @intCast(x)), @intCast(sy * 16 + y), cz * 16 + @as(i32, @intCast(z)) });
+                        if (w.kinds.liquids[k].level == 0 or (x * 7 + z * 3) % 7 == 0) try e.value_ptr.append(gpa, l);
+                    }
+                };
+                var room: [p.section_bytes]u8 align(8) = undefined;
+                const len = p.pyr_pack_section(parts.ptr, @intCast(parts.len - 1), &v, &room);
+                if (len == 0) continue;
+                const x = try Data.copy(gpa, room[0..len]);
+                b.made.append(gpa, .{ .at = .{ cx, @intCast(sy), cz }, .data = x }) catch |e| {
+                    x.free(gpa);
+                    return e;
+                };
+            }
+        };
+        return b;
+    }
+    const none = std.math.maxInt(usize);
+    /// Nachbarn: -x +x -y +y -z +z
+    fn around(at: usize) [6]usize {
+        const n = n_;
+        const x = at % n;
+        const y = at / n % tall;
+        const z = at / n / tall;
+        return .{ if (x > 0) at - 1 else none, if (x + 1 < n) at + 1 else none, if (y > 0) at - n else none, if (y + 1 < tall) at + n else none, if (z > 0) at - n * tall else none, if (z + 1 < n) at + n * tall else none };
+    }
+    /// Nimmt Fertiges aus der Ferne an; geladene Chunks wissen es besser
+    fn receive(w: *World) !bool {
+        if (w.full) return false;
+        w.lock.lock();
+        const b = if (w.ready.items.len != 0) w.ready.items[0] else null;
+        w.lock.unlock();
+        const q = b orelse return false;
+        if (!try w.kinds.dress(w.ctx, &q.used, 24)) return false; // was darin neu ist, zuerst und nach und nach
+        if (q.next == 0) {
+            var it = q.lamps.iterator();
+            while (it.next()) |e| {
+                const at = [3]i32{ e.key_ptr[0], -1, e.key_ptr[1] };
+                if (w.columns.contains(e.key_ptr.*) or w.lamps.contains(at)) {
+                    e.value_ptr.deinit(gpa);
+                } else try w.lamps.put(gpa, at, e.value_ptr.*);
+                e.value_ptr.* = .empty;
+            }
+            w.lamps_changed = true;
+        }
+        const until = @min(q.made.items.len, q.next + far_step);
+        var at: [far_step][3]i32 = undefined;
+        var data: [far_step]Data = undefined;
+        var n: usize = 0;
+        for (q.made.items[q.next..until]) |m| {
+            if (w.shown.contains(m.at) or w.columns.contains(.{ m.at[0], m.at[2] })) {
+                m.data.free(gpa);
+                continue;
+            }
+            at[n] = m.at;
+            data[n] = m.data;
+            n += 1;
+        }
+        q.next = until;
+        try w.give(at[0..n], data[0..n], false);
+        if (until == q.made.items.len) {
+            w.lock.lock();
+            _ = w.ready.orderedRemove(0);
+            w.lock.unlock();
+            drop(q);
+            var room: [2]u64 = undefined;
+            try check(p.pyr_memory(w.ctx, &room[0], &room[1]));
+            w.stats.free_mb = @intCast(room[0] >> 20);
+            if (room[0] < spare) w.full = true;
+        }
+        return n != 0;
+    }
+
+    // -------------------------------------------------------- Licht
+
+    fn light(w: *World, eye: [3]f64) !bool {
+        const at = [2]i32{ @intFromFloat(@floor(eye[0] / 64)), @intFromFloat(@floor(eye[2] / 64)) };
+        const near = if (w.lit) |q| @abs(q[0] - at[0]) <= 1 and @abs(q[1] - at[1]) <= 1 else false;
+        if (near and !(w.lamps_changed and now() - w.lamps_at > 150)) return false;
+        w.lit = at;
+        w.lamps_changed = false;
+        w.lamps_at = now();
+        var list: std.ArrayList(p.Light) = .empty;
+        defer list.deinit(gpa);
+        const r = 14; // Chunks
+        const cx: i32 = @intFromFloat(@floor(eye[0] / 16));
+        const cz: i32 = @intFromFloat(@floor(eye[2] / 16));
+        var z = cz - r;
+        while (z <= cz + r) : (z += 1) {
+            var x = cx - r;
+            while (x <= cx + r) : (x += 1) {
+                if (!w.columns.contains(.{ x, z })) {
+                    if (w.lamps.get(.{ x, -1, z })) |l| {
+                        try list.appendSlice(gpa, l.items);
+                        continue;
+                    }
+                }
+                for (0..layers) |y| if (w.lamps.get(.{ x, @intCast(y), z })) |l| try list.appendSlice(gpa, l.items);
+            }
+        }
+        try check(p.pyr_set_lights(w.ctx, list.items.ptr, @intCast(list.items.len)));
+        return true;
+    }
+
+    const sky_size = 1024;
+    fn paint(w: *World) void {
+        w.canvas = sky.build(gpa, sky_size, w.paint_sun, 6) catch null;
+        w.painted.store(true, .release);
+    }
+    /// Der Himmel folgt der Sonne: neu gemalt wird er nebenher, sobald sie weit genug gewandert ist
+    fn heaven(w: *World, v: *const View) !void {
+        if (w.haze != null) return; // steht schon
+        const s: V3 = v.sun;
+        if (w.painter) |t| if (w.painted.load(.acquire)) {
+            t.join();
+            w.painter = null;
+            if (w.canvas) |map| {
+                defer gpa.free(map);
+                w.canvas = null;
+                w.sun = w.paint_sun;
+                try w.shine(map);
+            }
+        };
+        if (w.painter == null and @reduce(.Add, s * w.sun) < 0.99996) {
+            const first = @reduce(.Add, w.sun * w.sun) == 0;
+            w.paint_sun = s;
+            w.painted.store(false, .monotonic);
+            w.painter = try std.Thread.spawn(.{}, paint, .{w});
+            if (first) while (!w.painted.load(.acquire)) rest(1); // ohne Himmel kein erstes Bild
+            if (first) try w.heaven(v);
+        }
+    }
+    fn shine(w: *World, map: [][4]f32) !void {
+        // Unter dem Horizont scheint der Mond von gegenüber: schwach und bläulich
+        const up = w.sun[1];
+        const day = std.math.clamp((up + 0.06) / 0.12, 0, 1);
+        const moon = day < 0.5;
+        const from = if (moon) -w.sun else w.sun;
+        const flat = V3{ from[0], @max(from[1], 0.05), from[2] };
+        const color = if (moon) V3{ 0.045, 0.06, 0.10 } * @as(V3, @splat(1 - 2 * day)) else sky.sunlight(flat) * @as(V3, @splat(6 * (2 * day - 1)));
+        for (map) |*q| {
+            for (q[0..3], [3]f32{ 0.0016, 0.0024, 0.0048 }) |*c, n| c.* = if (std.math.isFinite(c.*)) @max(c.*, 0) + n else n;
+        }
+        const dir: [3]f32 = flat / @as(V3, @splat(@sqrt(@reduce(.Add, flat * flat))));
+        try check(p.pyr_set_sun(w.ctx, &dir, &@as([3]f32, color)));
+        try check(p.pyr_set_environment(w.ctx, sky_size, @ptrCast(map.ptr)));
+    }
+
+    // -------------------------------------------------------- Bild
+
+    fn frame(w: *World, v: *const View) !void {
+        const start = now();
+        if (w.opened) for (w.base, [2]f64{ v.eye[0], v.eye[2] }) |b, e| {
+            const d = e - @as(f64, @floatFromInt(b));
+            if (d < 1024 or d > edge * 512 - 1024) {
+                try w.empty(true);
+                break;
+            }
+        };
+        const first = !w.opened;
+        if (first) try w.open(v.eye);
+        const eye = w.local(v.eye);
+        try w.heaven(v);
+        if (first) try check(p.pyr_commit(w.ctx, null));
+        const settings = p.Settings{ .exposure = 0.92, .adapt = 0.4, .time = v.time, .budget_ms = v.budget_ms };
+        const camera = p.Camera{ .eye = eye, .forward = v.forward, .up = v.up, .fov_y = v.fov_y };
+        try check(p.pyr_begin_render(w.ctx, &camera, &settings));
+        // ab hier arbeitet die GPU, und die CPU macht das nächste Bild fertig
+        const near = w.dirty.count() != 0;
+        if (near) {
+            // was sich im Blick des Spielers tut, zuerst: das zuletzt Gemeldete
+            var list: [live_step][3]i32 = undefined;
+            const n = @min(list.len, w.dirty.count());
+            for (list[0..n]) |*q| q.* = w.dirty.pop().?.key;
+            try w.show(list[0..n]);
+        }
+        const far = !near and try w.receive();
+        const lit = try w.light(v.eye);
+        if (near or far or lit) try check(p.pyr_commit(w.ctx, null));
+        // Solange die Umgebung noch fehlt, darf sie mehr Zeit kosten als später beim Laufen
+        var complete: c_int = 0;
+        try check(p.pyr_follow(w.ctx, &eye, if (w.settled) 1 else 4, &complete));
+        // `regions_left` stammt vom letzten Bild: erst nach dem Laden zählt es
+        if (complete != 0 and w.dirty.count() == 0 and w.stats.regions_left == 0 and w.columns.count() != 0) w.settled = true;
+        w.stats.cpu_ms = @floatCast(now() - start);
+        var s: p.RenderStats = undefined;
+        try check(p.pyr_finish_render(w.ctx, &s));
+        w.stats.trace_ms = s.trace_ms;
+        w.stats.filter_ms = s.filter_ms;
+        w.stats.waiting = @intCast(w.dirty.count());
+        w.lock.lock();
+        defer w.lock.unlock();
+        w.stats.from_disk = w.cache.hits.load(.monotonic);
+        w.stats.regions_left = @intCast(w.todo.items.len + w.ready.items.len + w.busy.load(.monotonic));
+    }
+};
+fn rest(ms: u32) void {
+    const t = std.c.timespec{ .sec = 0, .nsec = @as(i64, ms) * 1_000_000 };
+    _ = std.c.nanosleep(&t, null);
+}
+
+// ------------------------------------------------------------ C
+
+export fn pmc_error() [*:0]const u8 {
+    return @ptrCast(&message);
+}
+export fn pmc_create(width: u32, height: u32, look: *const Look) c_int {
+    pmc_destroy();
+    world = World.create(width, height, look) catch |e| return done(e);
+    return 0;
+}
+export fn pmc_destroy() void {
+    if (world) |w| w.destroy();
+    world = null;
+}
+export fn pmc_resize(width: u32, height: u32) c_int {
+    const w = world orelse return 1;
+    if (w.width == width and w.height == height) return 0;
+    if (p.pyr_resize(w.ctx, width, height) != 0) return done(check(1));
+    w.width = width;
+    w.height = height;
+    return 0;
+}
+/// Eine andere Dimension: alles vergessen. `folder`: ihre Regionsdateien (nur gelesen; leer: keine
+/// Ferne), `cache`: hier liegt das fertige Feld (leer: nirgends). `haze`: Licht von überall statt
+/// Himmel und Sonne; null: Himmel
+export fn pmc_enter(folder: [*]const u8, folder_len: usize, cache: [*]const u8, cache_len: usize, roof: c_int, haze: ?*const [3]f32) c_int {
+    const w = world orelse return 1;
+    return done(w.enter(folder[0..folder_len], cache[0..cache_len], roof != 0, haze));
+}
+/// y in Abschnitten ab dem Boden (-64)
+export fn pmc_section(x: i32, y: i32, z: i32, states: ?*const [4096]u16, one: u32) c_int {
+    const w = world orelse return 1;
+    return done(w.section(.{ x, y, z }, states, @intCast(@min(one, 65535))));
+}
+export fn pmc_leave(x: i32, z: i32) c_int {
+    const w = world orelse return 1;
+    return done(w.leave(x, z));
+}
+export fn pmc_frame(view: *const View) c_int {
+    const w = world orelse return 1;
+    return done(w.frame(view));
+}
+/// Grafikspeicher mit dem Bild: BGRA, oben zuerst; gültig bis zur nächsten Größe
+export fn pmc_image() u64 {
+    return if (world) |w| p.pyr_image_pointer(w.ctx) else 0;
+}
+export fn pmc_stats(out: *Stats) void {
+    out.* = if (world) |w| w.stats else .{};
+}
+/// Ein Körper aus farbigen Dreiecken; 0: Fehler
+export fn pmc_mesh(facets: [*]const p.Facet, count: u32) u32 {
+    const w = world orelse return 0;
+    var mesh: u32 = 0;
+    if (done(check(p.pyr_create_facet_mesh(w.ctx, facets, count, &mesh))) != 0) return 0;
+    return mesh + 1;
+}
+export fn pmc_free_mesh(mesh: u32) c_int {
+    const w = world orelse return 1;
+    return done(check(p.pyr_destroy_mesh(w.ctx, mesh - 1)));
+}
+/// Alles Bewegte für das nächste Bild. Verschiebungen relativ zu `origin`
+export fn pmc_bodies(list: [*]const Body, count: u32, origin: *const [3]f64) c_int {
+    const w = world orelse return 1;
+    if (!w.opened) return 0;
+    const at = w.local(origin.*);
+    const out = gpa.alloc(p.Mover, count) catch |e| return done(e);
+    defer gpa.free(out);
+    for (out, list[0..count]) |*o, b| {
+        o.* = .{ .mesh = b.mesh - 1, .id = b.id, .transform = b.transform };
+        for (0..3) |i| o.transform[4 * i + 3] += at[i];
+    }
+    w.stats.bodies = count;
+    return done(check(p.pyr_set_movers(w.ctx, out.ptr, count)));
+}
+export fn pmc_particles(list: [*]p.Particle, count: u32, origin: *const [3]f64) c_int {
+    const w = world orelse return 1;
+    if (!w.opened) return 0;
+    const at = w.local(origin.*);
+    for (list[0..count]) |*q| for (&q.position, at) |*a, b| {
+        a.* += b;
+    };
+    return done(check(p.pyr_set_particles(w.ctx, list, count)));
+}
+/// Aus jedem Faden, ohne Welt
+export fn pmc_picture_bytes(size: u32) usize {
+    return p.pyr_texture_bytes(size, 1);
+}
+export fn pmc_press(size: u32, color: [*]const u8, surface: [*]const u8, out: [*]u8) c_int {
+    return p.pyr_compress_texture(size, @ptrCast(color), @ptrCast(surface), out);
+}
+/// Bild einer Bewegung; 0: ging nicht
+export fn pmc_add_picture(data: [*]const u8, bytes: usize) u32 {
+    var id: u32 = 0;
+    const w = world orelse return 0;
+    return if (done(check(p.pyr_add_texture(w.ctx, data, bytes, &id))) == 0) id else 0;
+}
+export fn pmc_show_picture(tile: u32, id: u32) c_int {
+    const w = world orelse return 1;
+    return done(w.kinds.show(w.ctx, tile, id));
+}
+export fn pmc_sprite(index: u32, size: u32, rgba: [*]const u8) c_int {
+    const w = world orelse return 1;
+    return done(check(p.pyr_set_sprite(w.ctx, index, size, @ptrCast(rgba))));
+}

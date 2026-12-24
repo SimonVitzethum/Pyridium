@@ -3,16 +3,14 @@
 	"id": "pyridium",
 	"version": "${version}",
 	"name": "Pyridium",
-	"description": "Ersetzt Minecrafts Renderer durch Pyrit: Sparse Voxel Hash-DAGs in CUDA, Pfadverfolgung, DLSS, Ausgabe direkt ueber Wayland. Keine Grafik-API.",
+	"description": "Minecraft mit Pyrit: Path Tracing auf RT-Kernen, die ganze Welt bis 512 Chunks als ein Feld aus Voxeln, ohne Stufen in der Ferne. Liest und schreibt Chunks wie Bobby.",
 	"authors": ["SimonVitzethum"],
 	"license": "GPL-3.0-or-later",
-	"environment": "*",
+	"environment": "client",
 	"entrypoints": {
-		"main": ["simon.pyridium.Pyridium"],
 		"client": ["simon.pyridium.client.PyridiumClient"]
 	},
 	"mixins": [
-		"pyridium.mixins.json",
 		{ "config": "pyridium.client.mixins.json", "environment": "client" }
 	],
 	"depends": {

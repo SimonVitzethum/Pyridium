@@ -29,193 +29,38 @@ java {
 	toolchain { languageVersion = JavaLanguageVersion.of(25) }
 }
 
-// ---- Native Seite (Zig): Pyrit + libpyridium.so / pyridium.dll ----
-// native/pyrit ist ein Schnappschuss von ~/Schreibtisch/Pyrit (dort wird nichts veraendert).
-// CUDA-only by default. DLSS (including Vulkan frame-generation interop)
-// is linked only when explicitly requested with -PdlssSdk=<path>.
-// Windows: Zig baut mit dem eingebetteten MinGW (kein MSVC nötig), Ausgabe
-// pyridium.dll unter natives/windows-x86_64. nvcc über PATH, CUDA_PATH oder
-// das Standard-Toolkit-Verzeichnis.
-def isWindows = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("windows")
-def nativeLib = isWindows ? "pyridium.dll" : "libpyridium.so"
-def dpcLib = isWindows ? "pyridium_dpc.dll" : "libpyridium_dpc.so"
-def nativesDir = isWindows ? "natives/windows-x86_64" : "natives/linux-x86_64"
-def nativeSrc = file("native/pyrit")
+// ---- Native Seite (Zig): libpyridium.so (Oberfläche, Ausgabe) und libpyridium_world.so (Pyrit) ----
+// native/renderer ist eine Kopie von Pyrit (tools/sync_pyrit.sh). Nur Linux mit NVIDIA.
 def nativeOut = file("$buildDir/native")
-def dlssSdk = project.findProperty("dlssSdk")
 tasks.register("buildNative", Exec) {
-	inputs.property("dlssSdk", dlssSdk ?: "disabled")
-	inputs.property("os", isWindows ? "windows" : "linux")
-	inputs.files(fileTree(nativeSrc) { exclude '.zig-cache/**', 'zig-out/**' }).withPropertyName("src").skipWhenEmpty(false)
-	outputs.file(isWindows ? "$nativeOut/bin/$nativeLib" : "$nativeOut/$nativeLib")
-	workingDir nativeSrc
-	def cmd = ["zig", "build", "pyridium", "--release=fast", "--prefix", nativeOut.absolutePath, "--prefix-lib-dir", nativeOut.absolutePath]
-	if (isWindows) cmd.add("-Dtarget=x86_64-windows-gnu")
-	if (dlssSdk != null) cmd.add("-Ddlss-sdk=" + dlssSdk)
-	commandLine cmd
+	inputs.files(fileTree("native") { exclude '**/.zig-cache/**', '**/zig-out/**' }).withPropertyName("src")
+	outputs.files("$nativeOut/libpyridium.so", "$nativeOut/libpyridium_world.so")
+	workingDir "native"
+	commandLine "zig", "build", "--prefix", nativeOut.absolutePath, "--prefix-lib-dir", nativeOut.absolutePath
 }
-// Fett-Jar: die jeweils andere OS-Lib per Cross-Compile dazu (Zig braucht dafür
-// kein SDK, alles CUDA-seitige ist dynamisch). Ein Jar läuft auf beiden OS.
-def crossIsWindows = !isWindows
-def crossLib = crossIsWindows ? "pyridium.dll" : "libpyridium.so"
-def crossDpcLib = crossIsWindows ? "pyridium_dpc.dll" : "libpyridium_dpc.so"
-def crossDir = crossIsWindows ? "windows-x86_64" : "linux-x86_64"
-def crossOut = file("$buildDir/native-cross")
-tasks.register("buildNativeCross", Exec) {
-	inputs.property("dlssSdk", dlssSdk ?: "disabled")
-	inputs.property("os", crossIsWindows ? "windows" : "linux")
-	inputs.files(fileTree(nativeSrc) { exclude '.zig-cache/**', 'zig-out/**' }).withPropertyName("src").skipWhenEmpty(false)
-	outputs.file(crossIsWindows ? "$crossOut/bin/$crossLib" : "$crossOut/$crossLib")
-	workingDir nativeSrc
-	def cmd = ["zig", "build", "pyridium", "--release=fast", "--prefix", crossOut.absolutePath, "--prefix-lib-dir", crossOut.absolutePath,
-		"-Dtarget=" + (crossIsWindows ? "x86_64-windows-gnu" : "x86_64-linux-gnu")]
-	if (dlssSdk != null) cmd.add("-Ddlss-sdk=" + dlssSdk)
-	commandLine cmd
+tasks.register("testNative", Exec) {
+	workingDir "native"
+	commandLine "zig", "build", "test"
 }
 processResources {
-    inputs.property("version", project.version)
-    filesMatching("fabric.mod.json") { expand(version: project.version) }
-	dependsOn("buildNative", "buildNativeCross")
+	inputs.property("version", project.version)
+	filesMatching("fabric.mod.json") { expand(version: project.version) }
+	dependsOn("buildNative")
 	from(nativeOut) {
-		include "**/" + nativeLib
-		include "**/" + dpcLib
-		eachFile { d -> d.path = nativesDir + "/" + d.name }
-		includeEmptyDirs = false
-	}
-	from(crossOut) {
-		include "**/" + crossLib
-		include "**/" + crossDpcLib
-		eachFile { d -> d.path = "natives/" + crossDir + "/" + d.name }
-		includeEmptyDirs = false
+		include "*.so"
+		into "natives/linux-x86_64"
 	}
 }
 tasks.named("runClient") {
 	dependsOn("buildNative")
 	jvmArgs("-Dpyridium.nativeDir=${nativeOut}", "--enable-native-access=ALL-UNNAMED")
-	if (project.hasProperty("quickWorld")) {
-		args("--quickPlaySingleplayer", project.property("quickWorld"))
-	}
+	if (project.hasProperty("quickWorld")) args("--quickPlaySingleplayer", project.property("quickWorld"))
+	if (project.hasProperty("quickServer")) args("--quickPlayMultiplayer", project.property("quickServer"))
 	if (project.hasProperty("pydSize")) {
 		def wh = project.property("pydSize").toString().split("x")
 		args("--width", wh[0], "--height", wh[1])
 	}
-	if (project.hasProperty("pydJvm")) {
-		jvmArgs(project.property("pydJvm").toString().split(" "))
-	}
-}
-
-// Dedizierter Server fuer Worldgen-Messungen: -PpydServerJvm="-Dpyridium.genBench=64 ..."
-tasks.named("runServer") {
-	jvmArgs("--enable-native-access=ALL-UNNAMED")
-	if (project.hasProperty("pydServerJvm")) {
-		jvmArgs(project.property("pydServerJvm").toString().split(" "))
-	}
-}
-
-// ---- CUDA-Kernels der exakten Worldgen (Server-Seite) ----
-// nvcc -ptx mit Exaktheits-Flags (kein FMA-Zusammenziehen, IEEE-Division/Wurzel, keine
-// Denormal-Spuelung), damit die GPU bitgleich zu Vanilla rechnet. Die .cu-Quellen liegen zusaetzlich
-// im Jar (NVRTC-Codegen in ExactCudaGen). Ohne nvcc wird uebersprungen (GPU-Terrain dann aus, Vanilla rechnet).
-def cudaSrc = file("src/main/resources/assets/pyridium/cuda")
-def cudaOut = file("$buildDir/cuda")
-def findExecutable = { String name ->
-	def names = [name]
-	if (isWindows) names.add(name + ".exe")
-	for (dir in (System.getenv("PATH") ?: "").split(File.pathSeparator)) {
-		for (n in names) {
-			def f = new File(dir, n)
-			if (f.canExecute()) return f.absolutePath
-		}
-	}
-	def cudaPath = System.getenv("CUDA_PATH")
-	if (cudaPath) {
-		for (n in names) {
-			def f = new File(new File(cudaPath, "bin"), n)
-			if (f.canExecute()) return f.absolutePath
-		}
-	}
-	if (isWindows) {
-		def kit = new File("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA")
-		if (kit.isDirectory()) {
-			for (v in kit.listFiles().toList().sort().reverse()) {
-				for (n in names) {
-					def f = new File(v, "bin/" + n)
-					if (f.canExecute()) return f.absolutePath
-				}
-			}
-		}
-	} else {
-		for (dir in ["/opt/cuda/bin", "/usr/local/cuda/bin"]) {
-			for (n in names) {
-				def f = new File(dir, n)
-				if (f.canExecute()) return f.absolutePath
-			}
-		}
-	}
-	return null
-}
-tasks.register("compileCuda") {
-	inputs.dir(cudaSrc)
-	inputs.property("cubin", project.findProperty("cubin") ?: "default")   // switching PTX-only / SASS must rebuild
-	outputs.dir(cudaOut)
-	doLast {
-		cudaOut.deleteDir()
-		cudaOut.mkdirs()
-		def nvcc = findExecutable("nvcc")
-		if (nvcc == null) {
-			logger.warn("nvcc nicht gefunden – CUDA-Kernels entfallen (Worldgen rechnet Vanilla)")
-			return
-		}
-		def units = cudaSrc.listFiles().findAll { it.name.endsWith(".cu") }
-		def pool = java.util.concurrent.Executors.newFixedThreadPool(Math.max(1, Runtime.runtime.availableProcessors()))
-		try {
-			def futures = units.collect { f ->
-				pool.submit({
-					// -Pcubin[=75,120]: Fatbin (PTX compute_75 + fertiger SASS je Architektur) statt reinem PTX. Der Treiber muss dann nicht beim
-					// ersten Laden jeden Kernel uebersetzen (JIT: ~30 s je grossem Modul, nur einmal je PTX-Hash, aber bei jeder Neuinstallation).
-					// Default: SASS for the common desktop architectures next to PTX (the driver JIT of the large exact kernels needs tens of GB of host RAM); -Pcubin=none for PTX only.
-					def sasm = project.hasProperty("cubin") ? (project.property("cubin").toString() == "true" ? "75,80,86,89,90,120" : (project.property("cubin").toString() == "none" ? null : project.property("cubin").toString().split(","))) : ["86", "89", "120"]
-					if (sasm instanceof String) sasm = sasm.split(",")
-					def arch = sasm == null ? ["-ptx", "-arch=compute_75"] : (["-fatbin", "-gencode", "arch=compute_75,code=compute_75"] + sasm.findAll { it != "75" || true }.collectMany { a -> ["-gencode", "arch=compute_${a},code=sm_${a}"] })
-					def cmd = ([nvcc] + arch + ["-std=c++17", "-fmad=false", "-prec-div=true", "-prec-sqrt=true", "-ftz=false",
-						"-I" + cudaSrc, "-o", new File(cudaOut, (f.name - ".cu") + ".ptx").toString(), f.toString()]).collect { it.toString() }
-					def proc = new ProcessBuilder(cmd as List<String>).redirectErrorStream(true).start()
-					def log = proc.inputStream.text
-					proc.waitFor()
-					if (proc.exitValue() != 0) throw new RuntimeException("nvcc ${f.name}:\n" + log)
-					return log
-				} as java.util.concurrent.Callable)
-			}
-			futures.each { it.get() }
-		} finally {
-			pool.shutdown()
-		}
-	}
-}
-processResources {
-	dependsOn("compileCuda")
-	from(cudaOut) { into "assets/pyridium/shaders/ptx" }
-}
-
-// ---- Strukturgenerierung: Testwerkzeug (Vanilla-Vergleich, nur Entwicklung) ----
-// ./gradlew structHarness -Pmode=place -Pseed=4711 -Pradius=300   (Ausgaben in build/scratch)
-tasks.register("structHarness", JavaExec) {
-	dependsOn("classes", "compileCuda")
-	classpath = sourceSets.main.output.classesDirs + configurations.runtimeClasspath
-	mainClass = "simon.pyridium.worldgen.structures.tools.StructureHarness"
-	workingDir = projectDir
-	jvmArgs("--enable-native-access=ALL-UNNAMED", "-Xmx3g")
-	["mode", "seed", "radius", "count", "structure", "out", "slots", "capStart", "capPieces", "dim", "module", "sets", "real", "pick", "nbt", "strict", "loose"].each { k ->
-		if (project.hasProperty(k)) systemProperty(k, project.property(k).toString())
-	}
-}
-
-// ---- Datenpaket: Vanilla-Bauanweisungen -> mitgelieferte Daten (Offline-Werkzeug, Ausgabe wird committet) ----
-tasks.register("exportPack", JavaExec) {
-	dependsOn("classes")
-	classpath = sourceSets.main.output.classesDirs + configurations.runtimeClasspath
-	mainClass = "simon.pyridium.worldgen.structures.PackExporter"
-	workingDir = projectDir
+	if (project.hasProperty("pydJvm")) jvmArgs(project.property("pydJvm").toString().split(" "))
 }
 
 // Nur ein GPU-Lauf zur Zeit (8 GB VRAM, mehrere Agenten): jeder JavaExec (Client, Server, Harnesse, Benches) nimmt vor dem Start die

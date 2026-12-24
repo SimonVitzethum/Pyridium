@@ -1,0 +1,194 @@
+package simon.pyridium.client.gpu;
+
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SymbolLookup;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * libpyridium_world (native/world): Pyrit und das Feld der Welt. Alle Aufrufe vom Render-Thread;
+ * Zeiger als long. Aufbau der Strukturen: native/world/world.zig.
+ */
+public final class WorldNative {
+	private static final ValueLayout.OfInt I = ValueLayout.JAVA_INT;
+	private static final ValueLayout.OfLong L = ValueLayout.JAVA_LONG;
+	private static SymbolLookup lib;
+	private static MethodHandle error, create, destroy, resize, enter, section, leave, frame, image, stats, mesh, freeMesh, bodies, particles, sprite, pictureBytes, press, addPicture, showPicture;
+
+	private WorldNative() {
+	}
+
+	private static void load() {
+		if (lib != null) return;
+		lib = SymbolLookup.libraryLookup(Native.locate("pyridium_world"), Arena.global());
+		error = fn("pmc_error", FunctionDescriptor.of(ValueLayout.ADDRESS));
+		create = fn("pmc_create", FunctionDescriptor.of(I, I, I, L));
+		destroy = fn("pmc_destroy", FunctionDescriptor.ofVoid());
+		resize = fn("pmc_resize", FunctionDescriptor.of(I, I, I));
+		enter = fn("pmc_enter", FunctionDescriptor.of(I, L, L, L, L, I, L));
+		section = fn("pmc_section", FunctionDescriptor.of(I, I, I, I, L, I));
+		leave = fn("pmc_leave", FunctionDescriptor.of(I, I, I));
+		frame = fn("pmc_frame", FunctionDescriptor.of(I, L));
+		image = fn("pmc_image", FunctionDescriptor.of(L));
+		stats = fn("pmc_stats", FunctionDescriptor.ofVoid(L));
+		mesh = fn("pmc_mesh", FunctionDescriptor.of(I, L, I));
+		freeMesh = fn("pmc_free_mesh", FunctionDescriptor.of(I, I));
+		bodies = fn("pmc_bodies", FunctionDescriptor.of(I, L, I, L));
+		particles = fn("pmc_particles", FunctionDescriptor.of(I, L, I, L));
+		pictureBytes = fn("pmc_picture_bytes", FunctionDescriptor.of(L, I));
+		press = fn("pmc_press", FunctionDescriptor.of(I, I, L, L, L));
+		addPicture = fn("pmc_add_picture", FunctionDescriptor.of(I, L, L));
+		showPicture = fn("pmc_show_picture", FunctionDescriptor.of(I, I, I));
+		sprite = fn("pmc_sprite", FunctionDescriptor.of(I, I, I, L));
+	}
+
+	/** Aufruf aus native/world, ohne Ausnahmen; gilt bis zum Ende des Spiels */
+	public static MemorySegment callback(MethodHandles.Lookup lookup, Class<?> owner, String name, FunctionDescriptor d) {
+		try {
+			return Linker.nativeLinker().upcallStub(lookup.findStatic(owner, name, d.toMethodType()), d, Arena.global());
+		} catch (ReflectiveOperationException e) {
+			throw new IllegalStateException(e);
+		}
+	}
+
+	private static MethodHandle fn(String name, FunctionDescriptor d) {
+		return Linker.nativeLinker().downcallHandle(lib.find(name).orElseThrow(() -> new IllegalStateException("libpyridium_world: " + name + " fehlt")), d);
+	}
+
+	private static RuntimeException wrap(Throwable t) {
+		return t instanceof RuntimeException r ? r : new RuntimeException(t);
+	}
+
+	private static void check(int r, String what) {
+		if (r != 0) throw new IllegalStateException("Pyrit " + what + ": " + error());
+	}
+
+	public static String error() {
+		try {
+			return ((MemorySegment)error.invokeExact()).reinterpret(512).getString(0);
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static void create(int width, int height, long look) {
+		load();
+		try {
+			check((int)create.invokeExact(width, height, look), "anlegen");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** Kachel für die GPU packen, aus jedem Faden; Länge des Ergebnisses: pictureBytes */
+	public static boolean press(int size, long color, long surface, long out) {
+		try {
+			return (int)press.invokeExact(size, color, surface, out) == 0;
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static long pictureBytes(int size) {
+		try {
+			return (long)pictureBytes.invokeExact(size);
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** Nummer des Bilds, 0: ging nicht */
+	public static int addPicture(long data, long bytes) {
+		try {
+			return (int)addPicture.invokeExact(data, bytes);
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static void showPicture(int tile, int id) {
+		try {
+			check((int)showPicture.invokeExact(tile, id), "Bild einer Kachel");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static void destroy() {
+		if (lib == null) return;
+		try {
+			destroy.invokeExact();
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static void resize(int width, int height) {
+		try {
+			check((int)resize.invokeExact(width, height), "Bildgröße");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** Neue Dimension. folder: Regionsdateien (nur gelesen), cache: fertiges Feld; leer = nicht. haze: null = Himmel */
+	public static void enter(String folder, String cache, boolean roof, float[] haze) {
+		try (Arena a = Arena.ofConfined()) {
+			byte[] f = folder.getBytes(StandardCharsets.UTF_8), c = cache.getBytes(StandardCharsets.UTF_8);
+			long h = haze == null ? 0L : a.allocateFrom(ValueLayout.JAVA_FLOAT, haze).address();
+			check((int)enter.invokeExact(a.allocateFrom(ValueLayout.JAVA_BYTE, f).address(), (long)f.length, a.allocateFrom(ValueLayout.JAVA_BYTE, c).address(), (long)c.length,
+				roof ? 1 : 0, h), "Dimension");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** y in Abschnitten ab -64; states: 4096 u16, x + 16 (z + 16 y), oder 0: alles one */
+	public static void section(int x, int y, int z, long states, int one) {
+		try {
+			check((int)section.invokeExact(x, y, z, states, one), "Abschnitt");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static void leave(int x, int z) {
+		try {
+			check((int)leave.invokeExact(x, z), "Chunk");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static void frame(long view) {
+		try {
+			check((int)frame.invokeExact(view), "Bild");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static long image() {
+		try {
+			return (long)image.invokeExact();
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static void stats(long out) {
+		try {
+			stats.invokeExact(out);
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** 0 = Fehler */
+	public static int mesh(long facets, int count) {
+		try {
+			return (int)mesh.invokeExact(facets, count);
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static void freeMesh(int mesh) {
+		try {
+			check((int)freeMesh.invokeExact(mesh), "Netz freigeben");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static void bodies(long list, int count, long origin) {
+		try {
+			check((int)bodies.invokeExact(list, count, origin), "Körper");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static void particles(long list, int count, long origin) {
+		try {
+			check((int)particles.invokeExact(list, count, origin), "Teilchen");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	public static void sprite(int index, int size, long rgba) {
+		try {
+			check((int)sprite.invokeExact(index, size, rgba), "Teilchenbild");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+}

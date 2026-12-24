@@ -1,136 +1,106 @@
 package simon.pyridium.client.world;
 
 import com.mojang.logging.LogUtils;
-import java.nio.ByteBuffer;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.block.BlockStateModelSet;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
-import net.minecraft.client.server.IntegratedServer;
+import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3f;
+import org.joml.Vector4f;
 import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
 import simon.pyridium.client.backend.PydTexture;
 import simon.pyridium.client.gpu.Native;
+import simon.pyridium.client.gpu.WorldNative;
 
-/** Brücke zu Pyrits Welt: Kamera aus Minecraft, Bild ins Hauptziel. */
+/** Die Welt durch Pyrit: Kamera, Sonne und Chunks des Spiels hinein, das Bild ins Hauptziel. */
 public final class PyritWorld {
 	private static final Logger LOGGER = LogUtils.getLogger();
-	private static final ByteBuffer CAM = MemoryUtil.memCalloc(96);
-	private static final ByteBuffer STATS = MemoryUtil.memCalloc(48);
-	private static boolean created;
-    private static int createdFeatures;
-    private static int requestedMode;
-	private static boolean failed;
-	private static volatile boolean ready;
-	private static long nextLog;
-	private static long camStart;
-	private static long worldFrames;
-
-	/** Diagnose: Weltframes seit Start der festen Testkamera */
-	public static long worldFrames() {
-		return worldFrames;
-	}
-
-
-	public static boolean isReady() {
-		return ready || failed;
-	}
+	private static final long VIEW = MemoryUtil.nmemCalloc(1, 80), STATS = MemoryUtil.nmemCalloc(1, 36);
 	private static final long START = System.nanoTime();
+	/** Höchstens so viel eines Bilds für geladene Chunks */
+	private static final long SYNC_NANOS = Long.getLong("pyridium.sectionNanos", 1_500_000L);
+	private static final float BUDGET_MS = Float.parseFloat(System.getProperty("pyridium.budgetMs", "8"));
+
+	private static boolean created, entered, failed;
+	private static BlockStateModelSet models; // nach neuen Ressourcen ein anderes Objekt
+	private static ClientLevel level;
+	private static volatile boolean ready;
+	private static long nextLog, camStart, worldFrames;
+	private static int frames;
+	private static double sumTrace, sumFilter, sumCpu, sumSync, sumBodies;
 
 	private PyritWorld() {
 	}
 
-	/** Weltwechsel/Verlassen: alles freigeben, beim naechsten Weltframe neu anlegen */
-	public static void levelChanged(Object level) {
-		if (created) {
-			LodGenerator.shutdown();
-			Native.worldDestroy();
-			LOGGER.info("Pyridium: Pyrit-Welt freigegeben");
-		}
-		created = false;
-		ready = false;
-		failed = false;
-        SectionSync.reset();
-        EntityScene.reset();
-        RendererTestFixture.reset();
+	/** Diagnose: Bilder seit Start der festen Testkamera */
+	public static long worldFrames() {
+		return worldFrames;
 	}
 
-	public static int mode() {
-		String m = System.getProperty("pyridium.mode", "rr");
-        // Ohne DLSS-RR: nativ mit eigenem Entrauscher und Jitter-TAA (schaerfer und guenstiger als TAAU in 1:1)
-        if (m.equals("rr") && !RendererSettings.enabled(RendererSettings.Feature.RAY_RECONSTRUCTION)) m = "native";
-		return switch (m) {
-			case "native" -> 0;
-			case "dlaa" -> 2;
-			case "dlss" -> 3;
-			case "rr" -> 4;
-			default -> 1;
-		};
+	public static boolean isReady() {
+		return ready || failed;
 	}
 
-	/** Terrain-Benchmark: der Renderer ruht, die GPU gehoert dem Generator (-Dpyridium.skipWorldRender=true) */
-	private static final boolean SKIP_WORLD = Boolean.getBoolean("pyridium.skipWorldRender");
-
-	public static void render(CameraRenderState camera) {
-		if (failed || !camera.initialized || SKIP_WORLD) {
-			return;
+	/** Weltwechsel oder Verlassen. Das Aussehen der Blöcke bleibt, das Feld wird geleert */
+	public static void levelChanged(ClientLevel next) {
+		if (next == level) return;
+		if (level != null) ChunkStore.left(level);
+		level = next;
+		SectionSync.reset();
+		entered = ready = failed = false;
+		if (next == null && created) try {
+			WorldNative.enter("", "", false, null);
+		} catch (RuntimeException e) {
+			LOGGER.warn("Pyridium: {}", e.toString());
 		}
-		Minecraft mc = Minecraft.getInstance();
-		try {
-            int features = RendererSettings.nativeFeatures();
-            if (created && (BlockPalette.resourcesChanged() || ((features ^ createdFeatures) & 4) != 0)) {
-                var loaded = new java.util.ArrayList<net.minecraft.world.level.chunk.LevelChunk>();
-                SectionSync.loadedChunks().forEach(loaded::add);
-                levelChanged(mc.level);
-                for (var chunk : loaded) SectionSync.chunkLoaded(mc.level, chunk);
-                LOGGER.info("Pyridium: Ressourcen oder RT-Core-Auswahl geaendert; Welt- und Material-Caches werden neu aufgebaut");
-            }
-			if (!created) {
-				long seed = 1L;
-				IntegratedServer server = mc.getSingleplayerServer();
-				if (server != null) {
-					seed = server.overworld().getSeed();
-				}
-				// Paletten/Materialien vor dem Generator, der sie benutzt
-                requestedMode = mode();
-                ShaderPacks.init();
-                Native.worldCreate(seed, requestedMode, features);
-                String packMessage = Native.packMessage();
-                if (!packMessage.isEmpty()) {
-                    LOGGER.warn("Pyridium: Shaderpack: {}", packMessage);
-                }
-                createdFeatures = features;
-                float targetFps = Float.parseFloat(System.getProperty("pyridium.targetFps", "165"));
-				// LOD unsichtbar: ein Voxel jeder Stufe hoechstens ~1 Pixel gross
-				Native.worldConfigure(Float.parseFloat(System.getProperty("pyridium.voxelPx", "1.0")),
-                    Integer.getInteger("pyridium.viewChunks", 1024), targetFps);
-                // Vanilla defaults to 120 FPS; that must not cap an explicit 165-FPS renderer target.
-                int limit = Math.clamp((int)(Math.ceil(targetFps / 10) * 10), 10, 260);
-                if (targetFps > 0 && mc.options.framerateLimit().get() < limit) mc.options.framerateLimit().set(limit);
-				SectionSync.tick(0);
-				if (server != null) {
-					LodGenerator.setup(server); // meist schon beim Serverstart geschehen
-				}
-				Native.setLodGenerator(LodGenerator.upcallStub());
-				created = true;
-				LOGGER.info("Pyridium: Pyrit-Welt angelegt (Samen {})", seed);
+	}
+
+	private static void prepare(Minecraft mc, int width, int height, Vector4f fog) {
+		if (created && models != mc.getModelManager().getBlockStateModelSet()) {
+			LOGGER.info("Pyridium: neue Ressourcen, alles wird neu gebaut");
+			EntityScene.reset();
+			ParticleScene.reset();
+			created = entered = false;
+			WorldNative.destroy();
+			SectionSync.again(mc.level);
+		}
+		if (!created) {
+			BlockLook.create(width, height, ChunkStore.cache());
+			models = mc.getModelManager().getBlockStateModelSet();
+			created = true;
+		}
+		if (!entered) {
+			ChunkStore.Places places = ChunkStore.enter(mc.level);
+			DimensionType type = mc.level.dimensionType();
+			float[] haze = null;
+			if (type.skybox() != DimensionType.Skybox.OVERWORLD) {
+				// Kein Himmel: Licht in der Farbe des Nebels von überall
+				haze = new float[]{fog.x, fog.y, fog.z};
+				for (int k = 0; k < 3; k++) haze[k] = .12f + .5f * (float)Math.pow(haze[k], 2.2);
 			}
-            if (features != createdFeatures) {
-                Native.worldSetFeatures(features);
-                createdFeatures = features;
-            }
-            int desiredMode = mode();
-            if (desiredMode != requestedMode) {
-                Native.worldSetMode(desiredMode);
-                requestedMode = desiredMode; // Do not overwrite a native fallback every frame.
-            }
-			ShaderPacks.poll();
-			SectionSync.tick(Integer.getInteger("pyridium.sectionsPerFrame", 2048));
+			WorldNative.enter(places.regions().toString(), places.cache().toString(), type.hasCeiling(), haze);
+			entered = true;
+		}
+		WorldNative.resize(width, height);
+	}
+
+	public static void render(CameraRenderState camera, Vector4f fog) {
+		Minecraft mc = Minecraft.getInstance();
+		if (failed || !camera.initialized || mc.level == null) return;
+		try {
+			if (level != mc.level) levelChanged(mc.level);
 			PydTexture target = (PydTexture)mc.gameRenderer.mainRenderTarget().getColorTexture();
-			long a = MemoryUtil.memAddress(CAM);
+			int width = target.getWidth(0), height = target.getHeight(0);
+			prepare(mc, width, height, fog);
+			long t0 = System.nanoTime();
+			BlockLook.animate(System.nanoTime() / 50_000_000L);
+			SectionSync.tick(ready ? SYNC_NANOS : 50_000_000L);
+			long t1 = System.nanoTime();
 			Vec3 p = camera.pos;
-			Vector3f f = camera.orientation.transform(new Vector3f(0, 0, -1));
-			Vector3f u = camera.orientation.transform(new Vector3f(0, 1, 0));
+			Vector3f f = camera.orientation.transform(new Vector3f(0, 0, -1)), u = camera.orientation.transform(new Vector3f(0, 1, 0));
 			// Diagnose: feste Kamera -Dpyridium.cam=x,y,z,yaw,pitch (Grad, Minecraft-Konvention)
 			String fixed = System.getProperty("pyridium.cam");
 			if (fixed != null) {
@@ -158,54 +128,49 @@ public final class PyritWorld {
 				}
 				u = new Vector3f(0, 1, 0);
 			}
-            EntityScene.render(camera, p);
-            MemoryUtil.memPutDouble(a, p.x);
-			MemoryUtil.memPutDouble(a + 8, p.y);
-			MemoryUtil.memPutDouble(a + 16, p.z);
-			MemoryUtil.memPutFloat(a + 24, f.x);
-			MemoryUtil.memPutFloat(a + 28, f.y);
-			MemoryUtil.memPutFloat(a + 32, f.z);
+			EntityScene.render(camera, p);
+			long t2 = System.nanoTime();
 			float m11 = camera.projectionMatrix.m11();
-			float fovY = m11 != 0 ? (float)(2.0 * Math.atan(1.0 / Math.abs(m11))) : 1.2f;
-			if (!(fovY > 0.05f && fovY < 3.0f)) {
-				fovY = 1.2f;
-			}
-			MemoryUtil.memPutFloat(a + 36, fovY);
-			// Simulationsbereich: dort kommen die echten Chunks vom Server, der Fernbereich rechnet sie nie
-			Native.simArea((int)Math.floor(p.x) >> 4, (int)Math.floor(p.z) >> 4, mc.options.simulationDistance().get());
-			// Pixel je Block in Entfernung 1: bestimmt, ab welcher Stufe Hoehlen nicht mehr sichtbar sind (LodGenerator)
-			LodGenerator.pixelsPerBlock = 0.5 * target.getHeight(0) / Math.tan(fovY * 0.5);
-			MemoryUtil.memPutFloat(a + 40, u.x);
-			MemoryUtil.memPutFloat(a + 44, u.y);
-			MemoryUtil.memPutFloat(a + 48, u.z);
-			MemoryUtil.memPutFloat(a + 52, (float)((System.nanoTime() - START) * 1e-9));
-			MemoryUtil.memPutInt(a + 56, target.getWidth(0));
-			MemoryUtil.memPutInt(a + 60, target.getHeight(0));
-			MemoryUtil.memPutLong(a + 64, target.ptr);
-			MemoryUtil.memPutFloat(a + 72, 0.9f);
-			MemoryUtil.memPutFloat(a + 76, 3.0f);
-			MemoryUtil.memPutInt(a + 80, (mc.player != null && mc.player.isSpectator() ? 1 : 0) |
-                (RendererSettings.spectatorPrebuild() ? 2 : 0));
-			if (System.currentTimeMillis() > nextLog) {
-				nextLog = System.currentTimeMillis() + 10000;
-				LOGGER.info("Pyridium: Kamera {} {} {} Blick {} {} {}", String.format("%.1f", p.x), String.format("%.1f", p.y), String.format("%.1f", p.z),
-					String.format("%.2f", f.x), String.format("%.2f", f.y), String.format("%.2f", f.z));
-				Native.worldStats(MemoryUtil.memAddress(STATS));
-				LOGGER.info("Pyridium: {} Chunks sichtbar, {} resident, {} offen; LOD {} px/Voxel, {} MiB, {} Ueberlaeufe",
-					STATS.getInt(0), STATS.getInt(4), STATS.getInt(8), STATS.getFloat(24), STATS.getLong(40) >> 20, STATS.getInt(20));
-			}
-			String timing = Native.timingReport();
-			if (timing != null) {
-				LOGGER.info("Pyridium: {}", timing);
-			}
-			if (Native.worldFrame(a) != 0) {
-				LOGGER.error("Pyridium: Weltframe fehlgeschlagen: {}", Native.error());
-			} else {
-				ready = true;
-			}
+			float fov = m11 != 0 ? (float)(2 * Math.atan(1 / Math.abs(m11))) : 1.2f;
+			if (!(fov > .05f && fov < 3)) fov = 1.2f;
+			// Die Bahn der Sonne ist etwas geneigt, damit Schatten nicht genau an den Blöcken entlang fallen
+			float angle = mc.gameRenderer.gameRenderState().levelRenderState.skyRenderState.sunAngle;
+			Vector3f sun = new Vector3f((float)-Math.sin(angle), (float)Math.cos(angle), .35f).normalize();
+			MemoryUtil.memPutDouble(VIEW, p.x);
+			MemoryUtil.memPutDouble(VIEW + 8, p.y);
+			MemoryUtil.memPutDouble(VIEW + 16, p.z);
+			f.getToAddress(VIEW + 24);
+			u.getToAddress(VIEW + 36);
+			MemoryUtil.memPutFloat(VIEW + 48, fov);
+			MemoryUtil.memPutFloat(VIEW + 52, (float)((System.nanoTime() - START) * 1e-9));
+			sun.getToAddress(VIEW + 56);
+			MemoryUtil.memPutFloat(VIEW + 72, BUDGET_MS);
+			WorldNative.frame(VIEW);
+			Native.worldImage(WorldNative.image(), target.ptr, width, height);
+			ready = true;
+			report((t1 - t0) * 1e-6, (t2 - t1) * 1e-6);
 		} catch (RuntimeException e) {
 			failed = true;
 			LOGGER.error("Pyridium: Welt abgeschaltet", e);
 		}
+	}
+
+	private static void report(double sync, double bodies) {
+		WorldNative.stats(STATS);
+		frames++;
+		sumTrace += MemoryUtil.memGetFloat(STATS);
+		sumFilter += MemoryUtil.memGetFloat(STATS + 4);
+		sumCpu += MemoryUtil.memGetFloat(STATS + 8);
+		sumSync += sync;
+		sumBodies += bodies;
+		long now = System.currentTimeMillis();
+		if (now < nextLog) return;
+		if (nextLog != 0) LOGGER.info(String.format(java.util.Locale.ROOT,
+			"Pyridium: Strahlen %.2f ms, Bild %.2f ms, CPU: Feld %.2f ms, Chunks %.2f ms, Wesen %.2f ms; %d Abschnitte, %d warten; %d Regionen offen, %d vom Feld auf der Platte; %d Körper, %d MiB frei",
+			sumTrace / frames, sumFilter / frames, sumCpu / frames, sumSync / frames, sumBodies / frames, MemoryUtil.memGetInt(STATS + 12), MemoryUtil.memGetInt(STATS + 16),
+			MemoryUtil.memGetInt(STATS + 20), MemoryUtil.memGetInt(STATS + 32), MemoryUtil.memGetInt(STATS + 28), MemoryUtil.memGetInt(STATS + 24)));
+		nextLog = now + 5000;
+		frames = 0;
+		sumTrace = sumFilter = sumCpu = sumSync = sumBodies = 0;
 	}
 }
