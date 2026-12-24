@@ -27,7 +27,7 @@ public final class Native {
 	private static final Linker LINKER = Linker.nativeLinker();
 
 	private static MethodHandle hInit, hError, hAlloc, hFree, hUpload, hUpload2d, hDownload2d, hCopy, hCopy2d, hSync, hFill,
-		hComposite, hPresentInit, hPresent, hMemInfo, hDeviceName, hWorldImage, hEvRecord, hEvWait, hEvFree;
+		hComposite, hPresentInit, hPresent, hMemInfo, hDeviceName, hWorldImage, hStream, hGuiTime, hEvRecord, hEvWait, hEvFree;
 
 	private Native() {
 	}
@@ -52,6 +52,8 @@ public final class Native {
 		hComposite = fn("pyd_composite", FunctionDescriptor.of(I, L, I, I, L, I, L, I, L));
 		hPresentInit = fn("pyd_present_init", FunctionDescriptor.of(I, L, L));
 		hPresent = fn("pyd_present", FunctionDescriptor.of(I, L, I, I, I, I, I));
+		hGuiTime = fn("pyd_gui_time", FunctionDescriptor.ofVoid(L));
+		hStream = fn("pyd_stream", FunctionDescriptor.of(L));
 		hWorldImage = fn("pyd_world_image", FunctionDescriptor.of(I, L, L, I, I));
 		hEvRecord = fn("pyd_event_record", FunctionDescriptor.of(L));
 		hEvWait = fn("pyd_event_wait", FunctionDescriptor.of(I, L, I));
@@ -200,6 +202,24 @@ public final class Native {
 	}
 
 	/** Pyrits Bild (BGRA, oben zuerst) in ein Ziel des Spiels (RGBA, unten zuerst) */
+	/** Zwei float: ms auf der Karte für GUI und Ausgabe, Zeichenaufrufe */
+	public static void guiTime(long out) {
+		try {
+			hGuiTime.invokeExact(out);
+		} catch (Throwable t) {
+			throw wrap(t);
+		}
+	}
+
+	/** Der CUDA-Strom, in dem GUI und Ausgabe laufen */
+	public static long stream() {
+		try {
+			return (long)hStream.invokeExact();
+		} catch (Throwable t) {
+			throw wrap(t);
+		}
+	}
+
 	public static void worldImage(long src, long dst, int w, int h) {
 		try {
 			check((int)hWorldImage.invokeExact(src, dst, w, h), "Weltbild");

@@ -18,7 +18,7 @@ public final class WorldNative {
 	private static final ValueLayout.OfInt I = ValueLayout.JAVA_INT;
 	private static final ValueLayout.OfLong L = ValueLayout.JAVA_LONG;
 	private static SymbolLookup lib;
-	private static MethodHandle error, create, destroy, resize, scale, enter, section, leave, frame, image, stats, mesh, freeMesh, bodies, particles, sprite, pictureBytes, press, addPicture, showPicture;
+	private static MethodHandle error, create, destroy, resize, scale, order, enter, section, leave, frame, image, stats, mesh, freeMesh, bodies, particles, sprite, pictureBytes, press, addPicture, showPicture;
 
 	private WorldNative() {
 	}
@@ -31,6 +31,7 @@ public final class WorldNative {
 		destroy = fn("pmc_destroy", FunctionDescriptor.ofVoid());
 		resize = fn("pmc_resize", FunctionDescriptor.of(I, I, I));
 		scale = fn("pmc_scale", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT));
+		order = fn("pmc_order", FunctionDescriptor.of(I, L));
 		enter = fn("pmc_enter", FunctionDescriptor.of(I, L, L, L, L, I, L));
 		section = fn("pmc_section", FunctionDescriptor.of(I, I, I, I, L, I));
 		leave = fn("pmc_leave", FunctionDescriptor.of(I, I, I));
@@ -118,6 +119,13 @@ public final class WorldNative {
 	public static void resize(int width, int height) {
 		try {
 			check((int)resize.invokeExact(width, height), "Bildgröße");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** Was in diesem CUDA-Strom folgt, wartet auf der Karte auf das Bild */
+	public static void order(long stream) {
+		try {
+			check((int)order.invokeExact(stream), "Reihenfolge");
 		} catch (Throwable t) { throw wrap(t); }
 	}
 

@@ -34,6 +34,7 @@ pub const Gpu = struct {
     dev: cuda.CUdevice = 0,
     ctx: cuda.CUcontext = null,
     stream: cuda.CUstream = null,
+    copies: cuda.CUstream = null, // Übertragung zum Bildschirm
     module: cuda.CUmodule = null,
     k_composite: cuda.CUfunction = null,
     k_fill: cuda.CUfunction = null,
@@ -119,6 +120,7 @@ export fn pyd_init() i32 {
     var hi: c_int = 0;
     _ = G.drv.cuCtxGetStreamPriorityRange(&lo, &hi);
     if (!ok(G.drv.cuStreamCreateWithPriority(&G.stream, cuda.CU_STREAM_NON_BLOCKING, hi), "Stream")) return -1;
+    if (!ok(G.drv.cuStreamCreateWithPriority(&G.copies, cuda.CU_STREAM_NON_BLOCKING, hi), "Stream")) return -1;
     // Speicherpool nicht ans System zurückgeben (sonst kostet jede Allokation)
     var pool: cuda.CUmemoryPool = null;
     if (G.drv.cuDeviceGetDefaultMemPool(&pool, G.dev) == cuda.CUDA_SUCCESS) {
@@ -171,8 +173,44 @@ export fn pyd_free(p: u64) void {
 export fn pyd_upload(dst: u64, src: ?*const anyopaque, n: u64) i32 {
     bind();
     if (n == 0) return 0;
-    return if (ok(G.drv.cuMemcpyHtoDAsync_v2(dst, src, n, G.stream), "Upload")) 0 else -1;
+    const from: ?*const anyopaque = Ring.put(@as([*]const u8, @ptrCast(src.?))[0..n]) orelse src;
+    return if (ok(G.drv.cuMemcpyHtoDAsync_v2(dst, from, n, G.stream), "Upload")) 0 else -1;
 }
+/// Aus gewöhnlichem Speicher wartet CUDA bei mehr als 64 KB, bis der Strom leer ist, hier also auf das ganze Bild.
+/// Deshalb liegt, was hinauf soll, erst in festem Speicher; zwei Hälften, jede frei, wenn die Karte damit fertig ist.
+const Ring = struct {
+    const half = 16 << 20;
+    var memory: ?[*]u8 = null;
+    var failed = false;
+    var fences: [2]cuda.CUevent = @splat(null);
+    var used: [2]bool = @splat(false);
+    var side: usize = 0;
+    var at: usize = 0;
+    fn put(data: []const u8) ?*const anyopaque {
+        if (failed or data.len > half) return null;
+        if (memory == null) {
+            var p: ?*anyopaque = null;
+            failed = G.drv.cuMemHostAlloc(&p, 2 * half, 0) != cuda.CUDA_SUCCESS or
+                G.drv.cuEventCreate(&fences[0], 0x1 | 0x2) != cuda.CUDA_SUCCESS or G.drv.cuEventCreate(&fences[1], 0x1 | 0x2) != cuda.CUDA_SUCCESS;
+            if (failed) return null;
+            memory = @ptrCast(p.?);
+        }
+        if (at + data.len > half) {
+            used[side] = G.drv.cuEventRecord(fences[side], G.stream) == cuda.CUDA_SUCCESS;
+            if (!used[side]) {
+                failed = true;
+                return null;
+            }
+            side ^= 1;
+            at = 0;
+            if (used[side]) _ = G.drv.cuEventSynchronize(fences[side]);
+        }
+        const to = memory.? + side * half + at;
+        @memcpy(to[0..data.len], data);
+        at = std.mem.alignForward(usize, at + data.len, 64);
+        return to;
+    }
+};
 
 fn copy2d(kind_src: c_int, src_host: ?*const anyopaque, src_dev: u64, spitch: u64, kind_dst: c_int, dst_host: ?*anyopaque, dst_dev: u64, dpitch: u64, wbytes: u64, rows: u64) i32 {
     var c = std.mem.zeroes(cuda.CUDA_MEMCPY2D);
@@ -226,13 +264,16 @@ var ev_free: [256]cuda.CUevent = undefined;
 var ev_nfree: usize = 0;
 
 export fn pyd_event_record() u64 {
+    return recordIn(G.stream);
+}
+fn recordIn(stream: cuda.CUstream) u64 {
     bind();
     var e: cuda.CUevent = undefined;
     if (ev_nfree > 0) {
         ev_nfree -= 1;
         e = ev_free[ev_nfree];
     } else if (!ok(G.drv.cuEventCreate(&e, 0x1 | 0x2), "Ereignis")) return 0; // blockierend warten, ohne Zeitmessung
-    if (!ok(G.drv.cuEventRecord(e, G.stream), "Ereignis setzen")) return 0;
+    if (!ok(G.drv.cuEventRecord(e, stream), "Ereignis setzen")) return 0;
     return @intFromPtr(e);
 }
 
@@ -256,6 +297,7 @@ export fn pyd_event_free(ev: u64) void {
 }
 
 pub fn launch(f: cuda.CUfunction, gx: u32, gy: u32, bx: u32, by: u32, args: []?*anyopaque, what: []const u8) i32 {
+    launches += 1;
     return if (ok(G.drv.cuLaunchKernel(f, gx, gy, 1, bx, by, 1, 0, G.stream, args.ptr, null), what)) 0 else -1;
 }
 
@@ -283,32 +325,121 @@ fn ensureScratch(bytes: usize) bool {
     return true;
 }
 
+/// Welche Sprites welche Kachel des Bilds berühren, der Reihe nach
+const Bins = struct {
+    tile: u32,
+    starts: []const u32, // Kacheln + 1
+    list: []const u32,
+
+    var room: std.ArrayList(u32) = .empty;
+    const gpa = std.heap.smp_allocator;
+
+    fn sort(sprites: []const t.Sprite, r: [4]i32) !Bins {
+        var tile: u32 = 32;
+        while (true) : (tile *= 2) {
+            const wide = (@as(usize, @intCast(r[2] - r[0])) + tile - 1) / tile;
+            const n = wide * ((@as(usize, @intCast(r[3] - r[1])) + tile - 1) / tile);
+            room.clearRetainingCapacity();
+            try room.appendNTimes(gpa, 0, n + 2);
+            var sum: usize = 0;
+            // erst zählen (um zwei versetzt), dann eintragen: danach stehen die Anfänge richtig
+            for (sprites) |*s| {
+                const b = span(s, r, tile) orelse continue;
+                for (b[1]..b[3]) |y| for (room.items[2 + y * wide + b[0] ..][0 .. b[2] - b[0]]) |*c| {
+                    c.* += 1;
+                };
+                sum += (b[2] - b[0]) * (b[3] - b[1]);
+            }
+            if (sum > 1 << 21 and n > 1) continue; // viele große: gröbere Kacheln
+            const starts = room.items[0 .. n + 2];
+            for (starts[1..], starts[0 .. n + 1]) |*c, before| c.* += before;
+            try room.resize(gpa, n + 2 + sum);
+            const to = room.items[1 .. n + 2];
+            const list = room.items[n + 2 ..];
+            for (sprites, 0..) |*s, i| {
+                const b = span(s, r, tile) orelse continue;
+                for (b[1]..b[3]) |y| for (to[y * wide + b[0] ..][0 .. b[2] - b[0]]) |*c| {
+                    list[c.*] = @intCast(i);
+                    c.* += 1;
+                };
+            }
+            return .{ .tile = tile, .starts = room.items[0 .. n + 1], .list = list };
+        }
+    }
+    fn span(s: *const t.Sprite, r: [4]i32, tile: u32) ?[4]usize {
+        const x0 = @max(s.bbox[0], r[0]);
+        const y0 = @max(s.bbox[1], r[1]);
+        const x1 = @min(s.bbox[2], r[2]);
+        const y1 = @min(s.bbox[3], r[3]);
+        if (x1 <= x0 or y1 <= y0) return null;
+        return .{ @as(usize, @intCast(x0 - r[0])) / tile, @as(usize, @intCast(y0 - r[1])) / tile, @as(usize, @intCast(x1 - r[0] - 1)) / tile + 1, @as(usize, @intCast(y1 - r[1] - 1)) / tile + 1 };
+    }
+};
+
 /// Sprites in Reihenfolge in ein RGBA8-Ziel blenden
 export fn pyd_composite(target: u64, tw: u32, th: u32, sprites: [*]const t.Sprite, count: u32, texs: [*]const t.Tex, ntex: u32, region: *const [4]i32) i32 {
     bind();
     if (count == 0) return 0;
-    const sb = @as(usize, count) * @sizeOf(t.Sprite);
-    const tb = @as(usize, @max(ntex, 1)) * @sizeOf(t.Tex);
-    const tex_off = std.mem.alignForward(usize, sb, 256);
-    if (!ensureScratch(tex_off + tb)) return -1;
-    if (pyd_upload(G.scratch, sprites, sb) != 0) return -1;
-    if (ntex > 0 and pyd_upload(G.scratch + tex_off, texs, @as(u64, ntex) * @sizeOf(t.Tex)) != 0) return -1;
     const rx0 = @max(region[0], 0);
     const ry0 = @max(region[1], 0);
     const rx1 = @min(region[2], @as(i32, @intCast(tw)));
     const ry1 = @min(region[3], @as(i32, @intCast(th)));
     if (rx1 <= rx0 or ry1 <= ry0) return 0;
-    var a = .{ target, tw, th, G.scratch, count, G.scratch + tex_off, rx0, ry0, rx1, ry1 };
-    var args: [10]?*anyopaque = undefined;
-    inline for (0..10) |i| args[i] = @ptrCast(&a[i]);
+    const bins = Bins.sort(sprites[0..count], .{ rx0, ry0, rx1, ry1 }) catch {
+        setError("kein Speicher für die Oberfläche", .{});
+        return -1;
+    };
+    const sb = @as(usize, count) * @sizeOf(t.Sprite);
+    const starts_off = std.mem.alignForward(usize, sb, 256);
+    const list_off = std.mem.alignForward(usize, starts_off + bins.starts.len * 4, 256);
+    const tex_off = std.mem.alignForward(usize, list_off + bins.list.len * 4, 256);
+    if (!ensureScratch(tex_off + @as(usize, @max(ntex, 1)) * @sizeOf(t.Tex))) return -1;
+    if (pyd_upload(G.scratch, sprites, sb) != 0) return -1;
+    if (pyd_upload(G.scratch + starts_off, bins.starts.ptr, bins.starts.len * 4) != 0) return -1;
+    if (bins.list.len != 0 and pyd_upload(G.scratch + list_off, bins.list.ptr, bins.list.len * 4) != 0) return -1;
+    if (ntex > 0 and pyd_upload(G.scratch + tex_off, texs, @as(u64, ntex) * @sizeOf(t.Tex)) != 0) return -1;
+    var a = .{ target, tw, th, G.scratch, G.scratch + starts_off, G.scratch + list_off, G.scratch + tex_off, rx0, ry0, rx1, ry1, bins.tile };
+    var args: [12]?*anyopaque = undefined;
+    inline for (0..12) |i| args[i] = @ptrCast(&a[i]);
     const gx: u32 = @intCast(@divFloor(rx1 - rx0 + 15, 16));
     const gy: u32 = @intCast(@divFloor(ry1 - ry0 + 15, 16));
     return launch(G.k_composite, gx, gy, 16, 16, &args, "Compositor");
 }
 
+// Was GUI und Ausgabe die Karte kosten: vom Weltbild bis zum Ende der Ausgabe
+var clock: [2][2]cuda.CUevent = @splat(@splat(null));
+var clock_at: u32 = 0;
+var clock_set: [2]u32 = @splat(0); // 1: angefangen, 2: vollständig
+var launches: u32 = 0;
+var launched: u32 = 0;
+var gui_ms: f32 = 0;
+fn clockStart() void {
+    clock_at ^= 1;
+    const k = clock_at;
+    for (&clock[k]) |*e| if (e.* == null) {
+        if (G.drv.cuEventCreate(e, 0) != cuda.CUDA_SUCCESS) return;
+    };
+    var ms: f32 = 0;
+    if (clock_set[k] == 2 and G.drv.cuEventElapsedTime(&ms, clock[k][0], clock[k][1]) == cuda.CUDA_SUCCESS) gui_ms = ms;
+    clock_set[k] = if (G.drv.cuEventRecord(clock[k][0], G.stream) == cuda.CUDA_SUCCESS) 1 else 0;
+    launched = launches;
+    launches = 0;
+}
+fn clockStop() void {
+    const k = clock_at;
+    if (clock_set[k] == 1 and G.drv.cuEventRecord(clock[k][1], G.stream) == cuda.CUDA_SUCCESS) clock_set[k] = 2;
+}
+/// out: ms und Zahl der Zeichenaufrufe eines der letzten Bilder
+export fn pyd_gui_time(out: *[2]f32) void {
+    out.* = .{ gui_ms, @floatFromInt(launched) };
+}
+export fn pyd_stream() ?*anyopaque {
+    return @ptrCast(G.stream);
+}
 /// Pyrit-Bild (oben zuerst) in ein Minecraft-Ziel (unten zuerst)
 export fn pyd_world_image(src: u64, dst: u64, w: u32, h: u32) i32 {
     bind();
+    clockStart();
     var a = .{ src, dst, w, h };
     var args: [4]?*anyopaque = .{ @ptrCast(&a[0]), @ptrCast(&a[1]), @ptrCast(&a[2]), @ptrCast(&a[3]) };
     return launch(G.k_flip, (w + 15) / 16, (h + 15) / 16, 16, 16, &args, "Umkopieren");
@@ -561,25 +692,26 @@ export fn pyd_present(src: u64, sw: u32, sh: u32, dw: u32, dh: u32, vsync: i32) 
     }
     const one = std.mem.alignForward(usize, @as(usize, dw * 4) * dh, std.heap.page_size_min);
     var dst: u64 = undefined;
-    if (O.registered) {
-        dst = O.mem_dev + one * k;
-    } else {
-        const need = @as(usize, dw * 4) * dh;
-        if (tmp_bytes < need) {
-            if (tmp_dev != 0) _ = G.drv.cuMemFreeAsync(tmp_dev, G.stream);
-            if (!ok(G.drv.cuMemAllocAsync(&tmp_dev, need, G.stream), "Ausgabepuffer")) return -1;
-            tmp_bytes = need;
-        }
-        dst = tmp_dev;
+    // erst in den Grafikspeicher: schriebe der Kernel selbst über PCIe, hielte er so lange die Rechenkerne besetzt
+    const need = @as(usize, dw * 4) * dh;
+    if (tmp_bytes < need) {
+        if (tmp_dev != 0) _ = G.drv.cuMemFreeAsync(tmp_dev, G.stream);
+        if (!ok(G.drv.cuMemAllocAsync(&tmp_dev, need, G.stream), "Ausgabepuffer")) return -1;
+        tmp_bytes = need;
     }
+    dst = tmp_dev;
     var a = .{ src, sw, sh, dst, dw, dh, dw * 4 };
     var args: [7]?*anyopaque = undefined;
     inline for (0..7) |i| args[i] = @ptrCast(&a[i]);
     if (launch(G.k_present, (dw + 15) / 16, (dh + 15) / 16, 16, 16, &args, "Ausgabe") != 0) return -1;
-    if (!O.registered) {
-        _ = G.drv.cuMemcpyDtoHAsync_v2(O.mem.ptr + one * k, dst, @as(usize, dw * 4) * dh, G.stream);
-    }
-    O.pending_ev = pyd_event_record();
+    clockStop();
+    // die Kopiereinheit überträgt, während die Karte schon weiterrechnet
+    const drawn = pyd_event_record();
+    if (drawn == 0) return -1;
+    defer pyd_event_free(drawn);
+    if (!ok(G.drv.cuStreamWaitEvent(G.copies, @ptrFromInt(drawn), 0), "Ausgabe")) return -1;
+    if (!ok(G.drv.cuMemcpyDtoHAsync_v2(O.mem.ptr + one * k, dst, @as(usize, dw * 4) * dh, G.copies), "Ausgabe")) return -1;
+    O.pending_ev = recordIn(G.copies);
     O.pending = k;
     O.pending_w = dw;
     O.pending_h = dh;

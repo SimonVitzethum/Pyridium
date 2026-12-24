@@ -18,7 +18,7 @@ import simon.pyridium.client.gpu.WorldNative;
 /** Die Welt durch Pyrit: Kamera, Sonne und Chunks des Spiels hinein, das Bild ins Hauptziel. */
 public final class PyritWorld {
 	private static final Logger LOGGER = LogUtils.getLogger();
-	private static final long VIEW = MemoryUtil.nmemCalloc(1, 80), STATS = MemoryUtil.nmemCalloc(1, 40);
+	private static final long VIEW = MemoryUtil.nmemCalloc(1, 80), STATS = MemoryUtil.nmemCalloc(1, 48);
 	private static final long START = System.nanoTime();
 	/** Höchstens so viel eines Bilds für geladene Chunks */
 	private static final long SYNC_NANOS = Long.getLong("pyridium.sectionNanos", 1_500_000L);
@@ -148,6 +148,7 @@ public final class PyritWorld {
 			sun.getToAddress(VIEW + 56);
 			MemoryUtil.memPutFloat(VIEW + 72, BUDGET_MS);
 			WorldNative.frame(VIEW);
+			WorldNative.order(Native.stream());
 			Native.worldImage(WorldNative.image(), target.ptr, width, height);
 			ready = true;
 			report((t1 - t0) * 1e-6, (t2 - t1) * 1e-6);
@@ -167,9 +168,10 @@ public final class PyritWorld {
 		sumBodies += bodies;
 		long now = System.currentTimeMillis();
 		if (now < nextLog) return;
+		Native.guiTime(STATS + 40);
 		if (nextLog != 0) LOGGER.info(String.format(java.util.Locale.ROOT,
-			"Pyridium: Strahlen %.2f ms (Maßstab %.2f), Bild %.2f ms, CPU: Feld %.2f ms, Chunks %.2f ms, Wesen %.2f ms; %d Abschnitte, %d warten; %d Regionen offen, %d vom Feld auf der Platte; %d Körper, %d MiB frei",
-			sumTrace / frames, MemoryUtil.memGetFloat(STATS + 36), sumFilter / frames, sumCpu / frames, sumSync / frames, sumBodies / frames, MemoryUtil.memGetInt(STATS + 12), MemoryUtil.memGetInt(STATS + 16),
+			"Pyridium: Strahlen %.2f ms (Maßstab %.2f), Bild %.2f ms, GUI %.2f ms (%d Aufrufe), CPU: Feld %.2f ms, Chunks %.2f ms, Wesen %.2f ms; %d Abschnitte, %d warten; %d Regionen offen, %d vom Feld auf der Platte; %d Körper, %d MiB frei",
+			sumTrace / frames, MemoryUtil.memGetFloat(STATS + 36), sumFilter / frames, MemoryUtil.memGetFloat(STATS + 40), (int)MemoryUtil.memGetFloat(STATS + 44), sumCpu / frames, sumSync / frames, sumBodies / frames, MemoryUtil.memGetInt(STATS + 12), MemoryUtil.memGetInt(STATS + 16),
 			MemoryUtil.memGetInt(STATS + 20), MemoryUtil.memGetInt(STATS + 32), MemoryUtil.memGetInt(STATS + 28), MemoryUtil.memGetInt(STATS + 24)));
 		nextLog = now + 5000;
 		frames = 0;

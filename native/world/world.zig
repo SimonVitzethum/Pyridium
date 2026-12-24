@@ -921,6 +921,12 @@ const World = struct {
     }
 
     fn frame(w: *World, v: *const View) !void {
+        // Das vorige Bild ist jetzt fertig oder fast; dieses wartet nicht auf sein Ende: während die
+        // Karte zeichnet, bereitet das Spiel das nächste vor
+        var s: p.RenderStats = undefined;
+        try check(p.pyr_finish_render(w.ctx, &s));
+        w.stats.trace_ms = s.trace_ms;
+        w.stats.filter_ms = s.filter_ms;
         const start = now();
         if (w.opened) for (w.base, [2]f64{ v.eye[0], v.eye[2] }) |b, e| {
             const d = e - @as(f64, @floatFromInt(b));
@@ -956,10 +962,6 @@ const World = struct {
         // `regions_left` stammt vom letzten Bild: erst nach dem Laden zählt es
         if (complete != 0 and w.dirty.count() == 0 and w.stats.regions_left == 0 and w.columns.count() != 0) w.settled = true;
         w.stats.cpu_ms = @floatCast(now() - start);
-        var s: p.RenderStats = undefined;
-        try check(p.pyr_finish_render(w.ctx, &s));
-        w.stats.trace_ms = s.trace_ms;
-        w.stats.filter_ms = s.filter_ms;
         w.stats.waiting = @intCast(w.dirty.count());
         w.lock.lock();
         defer w.lock.unlock();
@@ -1020,7 +1022,12 @@ export fn pmc_frame(view: *const View) c_int {
     const w = world orelse return 1;
     return done(w.frame(view));
 }
-/// Grafikspeicher mit dem Bild: BGRA, oben zuerst; gültig bis zur nächsten Größe
+/// Was in diesem CUDA-Strom folgt, wartet auf der Karte auf das Bild
+export fn pmc_order(stream: ?*anyopaque) c_int {
+    const w = world orelse return 1;
+    return done(check(p.pyr_follow_render(w.ctx, stream)));
+}
+/// Grafikspeicher mit dem Bild: BGRA, oben zuerst; nach jedem `pmc_frame` ein anderer
 export fn pmc_image() u64 {
     return if (world) |w| p.pyr_image_pointer(w.ctx) else 0;
 }

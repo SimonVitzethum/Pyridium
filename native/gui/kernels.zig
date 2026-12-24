@@ -13,10 +13,6 @@ pub const panic = std.debug.no_panic;
 
 const kernel: std.builtin.CallingConvention = .nvptx_kernel;
 
-inline fn barrier() void {
-    asm volatile ("bar.sync 0;" ::: .{ .memory = true });
-}
-
 inline fn unorm(v: u32, shift: u5) f32 {
     return @as(f32, @floatFromInt((v >> shift) & 0xff)) * (1.0 / 255.0);
 }
@@ -181,103 +177,94 @@ fn invBilinear(s: *const t.Sprite, px: f32, py: f32, out_u: *f32, out_v: *f32) b
     return true;
 }
 
-const chunk = 256;
-var sh_bb: [chunk][4]i32 addrspace(.shared) = undefined;
-
-/// Blendet `count` Sprites in Reihenfolge ins Ziel. Gitter: 16x16-Blöcke über
-/// das Rechteck region (x0, y0, x1, y1).
+/// Blendet Sprites in Reihenfolge ins Ziel, Gitter: 16x16-Blöcke über das Rechteck region (x0, y0, x1, y1).
+/// Welche Sprites eine Kachel aus `tile` Bildpunkten Kantenlänge berühren, steht in `list`, von starts[Kachel] bis
+/// starts[Kachel + 1]: Text sind Tausende kleine Sprites, von denen jeder Bildpunkt nur eine Handvoll ansehen muss.
 export fn pyd_k_composite(
     target: u64,
     tw: u32,
     th: u32,
     sprites: [*]const t.Sprite,
-    count: u32,
+    starts: [*]const u32,
+    list: [*]const u32,
     texs: [*]const t.Tex,
     rx0: i32,
     ry0: i32,
     rx1: i32,
     ry1: i32,
+    tile: u32,
 ) callconv(kernel) void {
-    const lx: i32 = @intCast(@workItemId(0));
-    const ly: i32 = @intCast(@workItemId(1));
-    const tid: u32 = @intCast(ly * 16 + lx);
-    const bx0 = rx0 + @as(i32, @intCast(@workGroupId(0))) * 16;
-    const by0 = ry0 + @as(i32, @intCast(@workGroupId(1))) * 16;
-    const px = bx0 + lx;
-    const py = by0 + ly;
-    const mine = px < rx1 and py < ry1 and px >= 0 and py >= 0 and px < tw and py < th;
-    const pix: *u32 = @ptrFromInt(target + (@as(u64, @intCast(@max(py, 0))) * tw + @as(u64, @intCast(@max(px, 0)))) * 4);
-    var dst: [4]f32 = if (mine) unpack(pix.*) else .{ 0, 0, 0, 0 };
+    const ax: u32 = @workGroupId(0) * 16 + @workItemId(0);
+    const ay: u32 = @workGroupId(1) * 16 + @workItemId(1);
+    const px = rx0 + @as(i32, @intCast(ax));
+    const py = ry0 + @as(i32, @intCast(ay));
+    if (px >= rx1 or py >= ry1 or px < 0 or py < 0 or px >= tw or py >= th) return;
+    const wide = (@as(u32, @intCast(rx1 - rx0)) + tile - 1) / tile;
+    const bin = ay / tile * wide + ax / tile;
+    var at = starts[bin];
+    const end = starts[bin + 1];
+    if (at == end) return;
+    const pix: *u32 = @ptrFromInt(target + (@as(u64, @intCast(py)) * tw + @as(u64, @intCast(px))) * 4);
+    var dst: [4]f32 = unpack(pix.*);
     var dirty = false;
     const fx: f32 = @as(f32, @floatFromInt(px)) + 0.5;
     const fy: f32 = @as(f32, @floatFromInt(py)) + 0.5;
-
-    var base: u32 = 0;
-    while (base < count) : (base += chunk) {
-        if (base + tid < count) sh_bb[tid] = sprites[base + tid].bbox;
-        barrier();
-        const n = @min(chunk, count - base);
-        var k: u32 = 0;
-        while (k < n) : (k += 1) {
-            const bb = sh_bb[k];
-            // ganzer Block außerhalb: alle Threads überspringen gemeinsam
-            if (bb[0] >= bx0 + 16 or bb[1] >= by0 + 16 or bb[2] <= bx0 or bb[3] <= by0) continue;
-            if (!mine or px < bb[0] or py < bb[1] or px >= bb[2] or py >= bb[3]) continue;
-            const s = &sprites[base + k];
-            var u: f32 = 0;
-            var v: f32 = 0;
-            if (s.flags & t.sprite_rect != 0) {
-                // achsenparallel: halboffene Kanten exakt über die Pixelmitte
-                const x0 = @min(s.x[0], s.x[2]);
-                const x1 = @max(s.x[0], s.x[2]);
-                const y0 = @min(s.y[0], s.y[2]);
-                const y1 = @max(s.y[0], s.y[2]);
-                if (!(fx >= x0 and fx < x1 and fy >= y0 and fy < y1)) continue;
-                if (!invBilinear(s, @min(@max(fx, x0), x1 - 1e-3), @min(@max(fy, y0), y1 - 1e-3), &u, &v)) continue;
-            } else if (!invBilinear(s, fx, fy, &u, &v)) continue;
-            // Farbe und UV bilinear über die Ecken
-            const w0 = (1 - u) * (1 - v);
-            const w1 = u * (1 - v);
-            const w2 = u * v;
-            const w3 = (1 - u) * v;
-            if (s.mode >= t.mode_copy) {
-                // Atlas-Aufbau: Texel kopieren (bzw. zwei Bilder überblenden), ohne Verwerfen
-                const cu = s.u[0] * w0 + s.u[1] * w1 + s.u[2] * w2 + s.u[3] * w3;
-                const cv = s.v[0] * w0 + s.v[1] * w1 + s.v[2] * w2 + s.v[3] * w3;
-                var a = sample(&texs[s.tex - 1], cu, cv);
-                if (s.mode == t.mode_interp and s.color[0] != 0) {
-                    const b = sample(&texs[s.color[0] - 1], cu, cv);
-                    const f: f32 = @bitCast(s.color[1]);
-                    for (0..4) |i| a[i] = a[i] + (b[i] - a[i]) * f;
-                }
-                dst = blend(s.blend, a, dst);
-                dirty = true;
-                continue;
+    while (at < end) : (at += 1) {
+        const s = &sprites[list[at]];
+        const bb = &s.bbox;
+        if (px < bb[0] or py < bb[1] or px >= bb[2] or py >= bb[3]) continue;
+        var u: f32 = 0;
+        var v: f32 = 0;
+        if (s.flags & t.sprite_rect != 0) {
+            // achsenparallel: halboffene Kanten exakt über die Pixelmitte
+            const x0 = @min(s.x[0], s.x[2]);
+            const x1 = @max(s.x[0], s.x[2]);
+            const y0 = @min(s.y[0], s.y[2]);
+            const y1 = @max(s.y[0], s.y[2]);
+            if (!(fx >= x0 and fx < x1 and fy >= y0 and fy < y1)) continue;
+            if (!invBilinear(s, @min(@max(fx, x0), x1 - 1e-3), @min(@max(fy, y0), y1 - 1e-3), &u, &v)) continue;
+        } else if (!invBilinear(s, fx, fy, &u, &v)) continue;
+        // Farbe und UV bilinear über die Ecken
+        const w0 = (1 - u) * (1 - v);
+        const w1 = u * (1 - v);
+        const w2 = u * v;
+        const w3 = (1 - u) * v;
+        if (s.mode >= t.mode_copy) {
+            // Atlas-Aufbau: Texel kopieren (bzw. zwei Bilder überblenden), ohne Verwerfen
+            const cu = s.u[0] * w0 + s.u[1] * w1 + s.u[2] * w2 + s.u[3] * w3;
+            const cv = s.v[0] * w0 + s.v[1] * w1 + s.v[2] * w2 + s.v[3] * w3;
+            var a = sample(&texs[s.tex - 1], cu, cv);
+            if (s.mode == t.mode_interp and s.color[0] != 0) {
+                const b = sample(&texs[s.color[0] - 1], cu, cv);
+                const f: f32 = @bitCast(s.color[1]);
+                for (0..4) |i| a[i] = a[i] + (b[i] - a[i]) * f;
             }
-            const c0 = unpack(s.color[0]);
-            const c1 = unpack(s.color[1]);
-            const c2 = unpack(s.color[2]);
-            const c3 = unpack(s.color[3]);
-            var col: [4]f32 = undefined;
-            for (0..4) |i| col[i] = c0[i] * w0 + c1[i] * w1 + c2[i] * w2 + c3[i] * w3;
-            const mode = s.mode;
-            if (mode == t.mode_color) {
-                if (col[3] <= 0.0) continue;
-            } else {
-                const tu = s.u[0] * w0 + s.u[1] * w1 + s.u[2] * w2 + s.u[3] * w3;
-                const tv = s.v[0] * w0 + s.v[1] * w1 + s.v[2] * w2 + s.v[3] * w3;
-                var tc: [4]f32 = if (s.tex != 0) sample(&texs[s.tex - 1], tu, tv) else .{ 1, 1, 1, 1 };
-                if (mode == t.mode_text_gray) tc = .{ tc[0], tc[0], tc[0], tc[0] };
-                for (0..4) |i| col[i] *= tc[i];
-                if (mode == t.mode_tex and col[3] <= 0.0) continue;
-                if ((mode == t.mode_text or mode == t.mode_text_gray) and col[3] < 0.1) continue;
-            }
-            dst = blend(s.blend, col, dst);
+            dst = blend(s.blend, a, dst);
             dirty = true;
+            continue;
         }
-        barrier();
+        const c0 = unpack(s.color[0]);
+        const c1 = unpack(s.color[1]);
+        const c2 = unpack(s.color[2]);
+        const c3 = unpack(s.color[3]);
+        var col: [4]f32 = undefined;
+        for (0..4) |i| col[i] = c0[i] * w0 + c1[i] * w1 + c2[i] * w2 + c3[i] * w3;
+        const mode = s.mode;
+        if (mode == t.mode_color) {
+            if (col[3] <= 0.0) continue;
+        } else {
+            const tu = s.u[0] * w0 + s.u[1] * w1 + s.u[2] * w2 + s.u[3] * w3;
+            const tv = s.v[0] * w0 + s.v[1] * w1 + s.v[2] * w2 + s.v[3] * w3;
+            var tc: [4]f32 = if (s.tex != 0) sample(&texs[s.tex - 1], tu, tv) else .{ 1, 1, 1, 1 };
+            if (mode == t.mode_text_gray) tc = .{ tc[0], tc[0], tc[0], tc[0] };
+            for (0..4) |i| col[i] *= tc[i];
+            if (mode == t.mode_tex and col[3] <= 0.0) continue;
+            if ((mode == t.mode_text or mode == t.mode_text_gray) and col[3] < 0.1) continue;
+        }
+        dst = blend(s.blend, col, dst);
+        dirty = true;
     }
-    if (mine and dirty) pix.* = pack(dst);
+    if (dirty) pix.* = pack(dst);
 }
 
 /// Rechteck eines Ziels mit einem Muster füllen (bis 16 Bytes je Pixel)
