@@ -22,6 +22,8 @@ import net.minecraft.client.renderer.item.ItemStackRenderState;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.state.level.BlockOutlineRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.PlayerRenderState;
+import net.minecraft.world.level.GameType;
 import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
 import net.minecraft.client.renderer.texture.UvMapping;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
@@ -101,6 +103,7 @@ public final class EntityScene {
             poses.popPose();
         }
         if (state.blockOutlineRenderState != null) collector.outline(state.blockOutlineRenderState, poses);
+        hand(mc, state.playerRenderState, camera, collector);
         ParticleScene.begin();
         for (var group : state.particlesRenderState.particles) if (group instanceof QuadParticleRenderState quads) ParticleScene.add(quads);
         ParticleScene.weather(state.weatherRenderState, camera.pos, state.gameTime % 72000 + state.worldPartialTicks);
@@ -128,6 +131,31 @@ public final class EntityScene {
         // These snapshots are consumed exactly once, just as Vanilla submitFeatures does.
         state.entityRenderStates.clear();
         state.blockEntityRenderStates.clear();
+    }
+
+    /**
+     * Die Hand hat ein eigenes Sichtfeld und wird zum Auge hin verkleinert: Im Bild ändert das
+     * nichts, aber sie bleibt innerhalb des Spielers und steckt nie in einer Wand.
+     */
+    private static final float HAND_SIZE = .35f;
+    private static void hand(Minecraft mc, PlayerRenderState player, CameraRenderState camera, Collector collector) {
+        var game = mc.gameRenderer.gameRenderState();
+        if (camera.isPanoramicMode || !player.hasPlayer || !game.optionsRenderState.cameraType.isFirstPerson()
+            || camera.entityRenderState.isSleeping || game.guiRenderState.isHudHidden
+            || mc.gameMode == null || mc.gameMode.getPlayerMode() == GameType.SPECTATOR) return;
+        float world = Math.abs(camera.projectionMatrix.m11());
+        float wide = world > 0 ? 1 / (world * (float)Math.tan(Math.toRadians(camera.hudFov) / 2)) : 1;
+        PoseStack poses = new PoseStack();
+        poses.mulPose(camera.viewRotationMatrix.invert(new Matrix4f()));
+        poses.mulPose(new Matrix4f().scaling(HAND_SIZE * wide, HAND_SIZE * wide, HAND_SIZE));
+        HandBob bob = (HandBob)mc.gameRenderer;
+        bob.pyridium$bobHurt(camera, poses);
+        if (game.optionsRenderState.bobView) bob.pyridium$bobView(camera, poses);
+        collector.blockEntity = true;
+        collector.owner = Long.MIN_VALUE + 1;
+        collector.occurrences.clear();
+        mc.gameRenderer.firstPersonHandsAndItemsRenderer.submitHandsWithItems(camera.cameraEntityPartialTicks, poses, collector,
+            player, player.firstPersonHandsAndItems);
     }
 
     private static final class Collector extends SubmitNodeCollection implements SubmitNodeCollector {

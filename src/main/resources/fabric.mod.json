@@ -8,6 +8,7 @@
 	"license": "GPL-3.0-or-later",
 	"environment": "client",
 	"entrypoints": {
+    "preLaunch": ["simon.pyridium.client.Settings"],
 		"client": ["simon.pyridium.client.PyridiumClient"]
 	},
 	"mixins": [

@@ -18,7 +18,7 @@ public final class WorldNative {
 	private static final ValueLayout.OfInt I = ValueLayout.JAVA_INT;
 	private static final ValueLayout.OfLong L = ValueLayout.JAVA_LONG;
 	private static SymbolLookup lib;
-	private static MethodHandle error, create, destroy, resize, scale, order, enter, section, leave, frame, image, stats, mesh, freeMesh, bodies, particles, sprite, pictureBytes, press, addPicture, showPicture;
+	private static MethodHandle error, create, destroy, resize, scale, haze, order, enter, section, leave, frame, image, stats, mesh, freeMesh, bodies, particles, sprite, pictureBytes, press, addPicture, showPicture;
 
 	private WorldNative() {
 	}
@@ -30,6 +30,7 @@ public final class WorldNative {
 		create = fn("pmc_create", FunctionDescriptor.of(I, I, I, L));
 		destroy = fn("pmc_destroy", FunctionDescriptor.ofVoid());
 		resize = fn("pmc_resize", FunctionDescriptor.of(I, I, I));
+		haze = fn("pmc_haze", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
 		scale = fn("pmc_scale", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT));
 		order = fn("pmc_order", FunctionDescriptor.of(I, L));
 		enter = fn("pmc_enter", FunctionDescriptor.of(I, L, L, L, L, I, L));
@@ -136,11 +137,18 @@ public final class WorldNative {
 		} catch (Throwable t) { throw wrap(t); }
 	}
 
-	/** Neue Dimension. folder: Regionsdateien (nur gelesen), cache: fertiges Feld; leer = nicht. haze: null = Himmel */
-	public static void enter(String folder, String cache, boolean roof, float[] haze) {
+	/** Licht von überall in Dimensionen ohne Himmel */
+	public static void haze(float r, float g, float b) {
+		try {
+			check((int)haze.invokeExact(r, g, b), "Licht");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** Neue Dimension. folder: Regionsdateien (nur gelesen), cache: fertiges Feld; leer = nicht. light: null = Himmel */
+	public static void enter(String folder, String cache, boolean roof, float[] light) {
 		try (Arena a = Arena.ofConfined()) {
 			byte[] f = folder.getBytes(StandardCharsets.UTF_8), c = cache.getBytes(StandardCharsets.UTF_8);
-			long h = haze == null ? 0L : a.allocateFrom(ValueLayout.JAVA_FLOAT, haze).address();
+			long h = light == null ? 0L : a.allocateFrom(ValueLayout.JAVA_FLOAT, light).address();
 			check((int)enter.invokeExact(a.allocateFrom(ValueLayout.JAVA_BYTE, f).address(), (long)f.length, a.allocateFrom(ValueLayout.JAVA_BYTE, c).address(), (long)c.length,
 				roof ? 1 : 0, h), "Dimension");
 		} catch (Throwable t) { throw wrap(t); }

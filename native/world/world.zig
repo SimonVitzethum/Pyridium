@@ -96,6 +96,7 @@ const World = struct {
     share: f32 = 1, // Strahlen je Bildpunkt entlang einer Kante
     fixed: bool = false, // vom Benutzer vorgegeben
     pace: f64 = 0, // Rechenzeit der letzten Bilder zusammen, ms
+    traced: f64 = 0, // davon die Strahlen
     paced: u32 = 0,
     settled: bool = false, // die Umgebung stand schon einmal ganz als Dreiecke da
     laid: bool = false, // das Feld gibt es; `base` darf sich ändern, solange es leer ist
@@ -258,16 +259,27 @@ const World = struct {
         w.roof = roof;
         w.haze = if (haze) |h| h.* else null;
         w.sun = @splat(0); // neu malen
-        const h: V3 = w.haze orelse {
-            try check(p.pyr_set_fog(w.ctx, 0.00042, 127, 90));
-            return;
-        };
-        const map = try gpa.alloc([4]f32, 16 * 16);
-        defer gpa.free(map);
-        @memset(map, .{ h[0], h[1], h[2], 1 });
+        try check(p.pyr_set_ambient(w.ctx, &.{ 0, 0, 0 }));
+        if (w.haze == null) return check(p.pyr_set_fog(w.ctx, 0.00042, 127, 90));
         try check(p.pyr_set_sun(w.ctx, &.{ 0, 1, 0 }, &.{ 0, 0, 0 }));
-        try check(p.pyr_set_environment(w.ctx, 16, @ptrCast(map.ptr)));
+        try w.glow(w.haze.?);
         try check(p.pyr_set_fog(w.ctx, if (roof) 0.006 else 0.0004, 0, 10_000)); // überall gleich dicht
+    }
+
+    /// Licht von überall; wandert mit der Gegend, z. B. zwischen den Biomen des Nethers
+    fn glow(w: *World, h: V3) !void {
+        const map = try gpa.alloc([4]f32, 64 * 64);
+        defer gpa.free(map);
+        for (map, 0..) |*q, i| {
+            // Ohne Dach: dunkler Rand, das Licht kommt weich von oben
+            const up = sky.direction(64, i % 64, i / 64)[1];
+            const c = h * @as(V3, @splat(if (w.roof) 1 else 0.3 + 7 * @exp((up - 1) * 6)));
+            q.* = .{ c[0], c[1], c[2], 1 };
+        }
+        try check(p.pyr_set_environment(w.ctx, 64, @ptrCast(map.ptr)));
+        // Unter dem Dach des Nethers kommt vom Himmel nichts an
+        if (w.roof) try check(p.pyr_set_ambient(w.ctx, &@as([3]f32, h * @as(V3, @splat(0.95)))));
+        w.haze = h;
     }
 
     // -------------------------------------------------------- geladene Chunks
@@ -899,19 +911,22 @@ const World = struct {
         const span = 60;
         if (w.fixed or w.columns.count() == 0) return;
         w.pace += w.stats.trace_ms + w.stats.filter_ms;
+        w.traced += w.stats.trace_ms;
         w.paced += 1;
         if (w.paced < span) return;
         const ms = w.pace / span;
+        const traced = w.traced / span;
         w.pace = 0;
+        w.traced = 0;
         w.paced = 0;
         const steps = [_]f32{ 1, 0.7, 0.5 };
         const at = std.mem.indexOfScalar(f32, &steps, w.share) orelse 0;
-        if (at == 0 and ms > 7 or at == 1 and ms > 13) return w.rays(steps[at + 1]);
+        if (at == 0 and ms > 7.5 or at == 1 and ms > 10) return w.rays(steps[at + 1]);
         // zurück nur, wenn es danach sicher reicht: die Zeit wächst mit der Zahl der Strahlen
         if (at != 0) {
             const more = steps[at - 1] / w.share;
-            const limit: f64 = if (at == 1) 5.5 else 10;
-            if (ms * more * more < limit) return w.rays(steps[at - 1]);
+            const limit: f64 = if (at == 1) 6.7 else 8.5;
+            if (traced * more * more + (ms - traced) * more < limit) return w.rays(steps[at - 1]);
         }
     }
     fn rays(w: *World, share: f32) !void {
@@ -1008,6 +1023,11 @@ export fn pmc_scale(share: f32) c_int {
 export fn pmc_enter(folder: [*]const u8, folder_len: usize, cache: [*]const u8, cache_len: usize, roof: c_int, haze: ?*const [3]f32) c_int {
     const w = world orelse return 1;
     return done(w.enter(folder[0..folder_len], cache[0..cache_len], roof != 0, haze));
+}
+/// Anderes Licht von überall, nur in Dimensionen ohne Himmel
+export fn pmc_haze(r: f32, g: f32, b: f32) c_int {
+    const w = world orelse return 1;
+    return if (w.haze == null) 0 else done(w.glow(.{ r, g, b }));
 }
 /// y in Abschnitten ab dem Boden (-64)
 export fn pmc_section(x: i32, y: i32, z: i32, states: ?*const [4096]u16, one: u32) c_int {

@@ -5,6 +5,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.block.BlockStateModelSet;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3f;
@@ -60,6 +61,17 @@ public final class PyritWorld {
 		}
 	}
 
+	private static float[] haze;
+
+	/** Kein Himmel: Licht in der Farbe des Nebels von überall */
+	private static float[] haze(Vector4f fog) {
+		float[] h = {fog.x, fog.y, fog.z};
+		// Unter einem Dach erreicht nur der Dunst selbst die Flächen, er muss also kräftiger leuchten
+		boolean roof = level.dimensionType().hasCeiling();
+		for (int k = 0; k < 3; k++) h[k] = roof ? .22f + 1.8f * (float)Math.pow(h[k], 1.6) : .02f + .9f * h[k];
+		return h;
+	}
+
 	private static void prepare(Minecraft mc, int width, int height, Vector4f fog) {
 		if (created && models != mc.getModelManager().getBlockStateModelSet()) {
 			LOGGER.info("Pyridium: neue Ressourcen, alles wird neu gebaut");
@@ -77,14 +89,18 @@ public final class PyritWorld {
 		if (!entered) {
 			ChunkStore.Places places = ChunkStore.enter(mc.level);
 			DimensionType type = mc.level.dimensionType();
-			float[] haze = null;
-			if (type.skybox() != DimensionType.Skybox.OVERWORLD) {
-				// Kein Himmel: Licht in der Farbe des Nebels von überall
-				haze = new float[]{fog.x, fog.y, fog.z};
-				for (int k = 0; k < 3; k++) haze[k] = .12f + .5f * (float)Math.pow(haze[k], 2.2);
-			}
+			haze = type.skybox() != DimensionType.Skybox.OVERWORLD ? haze(fog) : null;
 			WorldNative.enter(places.regions().toString(), places.cache().toString(), type.hasCeiling(), haze);
 			entered = true;
+		} else if (haze != null) {
+			// Die Nebelfarbe kommt verzögert und wandert zwischen den Biomen
+			float[] now = haze(fog);
+			float off = 0;
+			for (int k = 0; k < 3; k++) off = Math.max(off, Math.abs(now[k] - haze[k]) / haze[k]);
+			if (off > .03f) {
+				haze = now;
+				WorldNative.haze(now[0], now[1], now[2]);
+			}
 		}
 		WorldNative.resize(width, height);
 	}
@@ -136,7 +152,9 @@ public final class PyritWorld {
 			float fov = m11 != 0 ? (float)(2 * Math.atan(1 / Math.abs(m11))) : 1.2f;
 			if (!(fov > .05f && fov < 3)) fov = 1.2f;
 			// Die Bahn der Sonne ist etwas geneigt, damit Schatten nicht genau an den Blöcken entlang fallen
-			float angle = mc.gameRenderer.gameRenderState().levelRenderState.skyRenderState.sunAngle;
+			// Vanillas Himmelszustand bleibt leer, weil dessen SkyRenderer hier nie entsteht
+			float angle = sunAngle = (float)Math.toRadians(mc.gameRenderer.mainCamera().attributeProbe()
+				.getValue(EnvironmentAttributes.SUN_ANGLE, camera.cameraEntityPartialTicks));
 			Vector3f sun = new Vector3f((float)-Math.sin(angle), (float)Math.cos(angle), .35f).normalize();
 			MemoryUtil.memPutDouble(VIEW, p.x);
 			MemoryUtil.memPutDouble(VIEW + 8, p.y);
@@ -158,6 +176,8 @@ public final class PyritWorld {
 		}
 	}
 
+	private static float sunAngle;
+
 	private static void report(double sync, double bodies) {
 		WorldNative.stats(STATS);
 		frames++;
@@ -170,8 +190,8 @@ public final class PyritWorld {
 		if (now < nextLog) return;
 		Native.guiTime(STATS + 40);
 		if (nextLog != 0) LOGGER.info(String.format(java.util.Locale.ROOT,
-			"Pyridium: Strahlen %.2f ms (Maßstab %.2f), Bild %.2f ms, GUI %.2f ms (%d Aufrufe), CPU: Feld %.2f ms, Chunks %.2f ms, Wesen %.2f ms; %d Abschnitte, %d warten; %d Regionen offen, %d vom Feld auf der Platte; %d Körper, %d MiB frei",
-			sumTrace / frames, MemoryUtil.memGetFloat(STATS + 36), sumFilter / frames, MemoryUtil.memGetFloat(STATS + 40), (int)MemoryUtil.memGetFloat(STATS + 44), sumCpu / frames, sumSync / frames, sumBodies / frames, MemoryUtil.memGetInt(STATS + 12), MemoryUtil.memGetInt(STATS + 16),
+			"Pyridium: Strahlen %.2f ms (Maßstab %.2f, Sonne %.0f°), Bild %.2f ms, GUI %.2f ms (%d Aufrufe), CPU: Feld %.2f ms, Chunks %.2f ms, Wesen %.2f ms; %d Abschnitte, %d warten; %d Regionen offen, %d vom Feld auf der Platte; %d Körper, %d MiB frei",
+			sumTrace / frames, MemoryUtil.memGetFloat(STATS + 36), Math.toDegrees(sunAngle), sumFilter / frames, MemoryUtil.memGetFloat(STATS + 40), (int)MemoryUtil.memGetFloat(STATS + 44), sumCpu / frames, sumSync / frames, sumBodies / frames, MemoryUtil.memGetInt(STATS + 12), MemoryUtil.memGetInt(STATS + 16),
 			MemoryUtil.memGetInt(STATS + 20), MemoryUtil.memGetInt(STATS + 32), MemoryUtil.memGetInt(STATS + 28), MemoryUtil.memGetInt(STATS + 24)));
 		nextLog = now + 5000;
 		frames = 0;

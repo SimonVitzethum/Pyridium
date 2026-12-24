@@ -13,7 +13,8 @@
 		"LevelExtractorMixin",
 		"SpriteContentsAccessor",
 		"BiomeManagerAccessor",
-		"MinecraftMixin"
+		"MinecraftMixin",
+		"GameRendererMixin"
 	],
 	"injectors": { "defaultRequire": 1 }
 }
