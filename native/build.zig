@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
 
     // ---------------------------------------------------- Tests
     const tests = b.step("test", "Tests ohne GPU");
-    for ([_][]const u8{ "world/regions.zig", "world/cache.zig" }) |path| {
+    for ([_][]const u8{ "world/regions.zig", "world/cache.zig", "world/crowd.zig" }) |path| {
         const m = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize, .link_libc = true });
         m.addImport("pyrit", pyrit);
         tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);

@@ -11,6 +11,7 @@ const regions = @import("regions.zig");
 const sky = @import("sky.zig");
 const Cache = @import("cache.zig");
 const Kinds = @import("kinds.zig");
+const Crowd = @import("crowd.zig");
 const Data = Cache.Data;
 const Allocator = std.mem.Allocator;
 const tall = regions.tall;
@@ -42,11 +43,11 @@ pub const Look = extern struct {
 };
 pub const View = extern struct { eye: [3]f64, forward: [3]f32, up: [3]f32, fov_y: f32, time: f32, sun: [3]f32, day: f32, budget_ms: f32, rain: f32 };
 pub const Stats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0, cpu_ms: f32 = 0, sections: u32 = 0, waiting: u32 = 0, regions_left: u32 = 0, free_mb: u32 = 0, bodies: u32 = 0, from_disk: u32 = 0, share: f32 = 1 };
-pub const Body = extern struct { mesh: u32, id: u32, transform: [12]f32 };
 
 const gpa = std.heap.smp_allocator;
 var message: [512]u8 = @splat(0);
 var world: ?*World = null;
+var crowd = Crowd{ .gpa = gpa };
 
 fn check(rc: c_int) !void {
     try Kinds.check(rc);
@@ -1065,19 +1066,28 @@ export fn pmc_free_mesh(mesh: u32) c_int {
     const w = world orelse return 1;
     return done(check(p.pyr_destroy_mesh(w.ctx, mesh - 1)));
 }
-/// Alles Bewegte für das nächste Bild. Verschiebungen relativ zu `origin`
-export fn pmc_bodies(list: [*]const Body, count: u32, origin: *const [3]f64) c_int {
+/// Platz für `count` Wesen: das Feld ihrer Stellen, gültig bis zum nächsten Mal
+export fn pmc_crowd_room(count: u32) ?[*]Crowd.Place {
+    if (done(crowd.room(count)) != 0) return null;
+    return crowd.places.ptr;
+}
+export fn pmc_crowd_drop(slot: u32) c_int {
+    return done(crowd.drop(slot));
+}
+export fn pmc_crowd_clear() void {
+    crowd.clear();
+}
+/// Aus jedem Faden, für verschiedene Wesen zugleich; < 0: Fehler
+export fn pmc_crowd_pose(slot: u32, tick: u32, span: u32, rows: [*]const Crowd.Row, count: u32) f32 {
+    return crowd.pose(slot, tick, span, rows[0..count]) catch -1;
+}
+/// Alles Bewegte für das nächste Bild
+export fn pmc_crowd_show(tick: u32, partial: f32) c_int {
     const w = world orelse return 1;
     if (!w.opened) return 0;
-    const at = w.local(origin.*);
-    const out = gpa.alloc(p.Mover, count) catch |e| return done(e);
-    defer gpa.free(out);
-    for (out, list[0..count]) |*o, b| {
-        o.* = .{ .mesh = b.mesh - 1, .id = b.id, .transform = b.transform };
-        for (0..3) |i| o.transform[4 * i + 3] += at[i];
-    }
-    w.stats.bodies = count;
-    return done(check(p.pyr_set_movers(w.ctx, out.ptr, count)));
+    const list = crowd.show(tick, partial, .{ @floatFromInt(w.base[0]), -64, @floatFromInt(w.base[1]) }) catch |e| return done(e);
+    w.stats.bodies = @intCast(list.len);
+    return done(check(p.pyr_set_movers(w.ctx, list.ptr, @intCast(list.len))));
 }
 export fn pmc_particles(list: [*]p.Particle, count: u32, origin: *const [3]f64) c_int {
     const w = world orelse return 1;

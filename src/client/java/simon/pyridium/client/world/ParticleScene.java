@@ -111,7 +111,7 @@ final class ParticleScene {
 			if (o == 0) return;
 			for (int k = 0; k < 3; k++) {
 				MemoryUtil.memPutFloat(o + 4L * k, .5f * (p[k] + p[6 + k]));
-				MemoryUtil.memPutFloat(o + 32 + 4L * k, EntityScene.LINEAR[color >> 16 - 8 * k & 255]);
+				MemoryUtil.memPutFloat(o + 32 + 4L * k, Shapes.LINEAR[color >> 16 - 8 * k & 255]);
 			}
 			MemoryUtil.memPutFloat(o + 12, size);
 			MemoryUtil.memPutFloat(o + 28, 0);

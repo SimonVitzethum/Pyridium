@@ -18,7 +18,7 @@ public final class WorldNative {
 	private static final ValueLayout.OfInt I = ValueLayout.JAVA_INT;
 	private static final ValueLayout.OfLong L = ValueLayout.JAVA_LONG;
 	private static SymbolLookup lib;
-	private static MethodHandle error, create, destroy, resize, scale, haze, order, enter, section, leave, frame, image, stats, mesh, freeMesh, bodies, particles, sprite, pictureBytes, press, addPicture, showPicture;
+	private static MethodHandle error, create, destroy, resize, scale, haze, order, enter, section, leave, frame, image, stats, mesh, freeMesh, crowdRoom, dropCrowd, clearCrowd, pose, showCrowd, particles, sprite, pictureBytes, press, addPicture, showPicture;
 
 	private WorldNative() {
 	}
@@ -41,7 +41,11 @@ public final class WorldNative {
 		stats = fn("pmc_stats", FunctionDescriptor.ofVoid(L));
 		mesh = fn("pmc_mesh", FunctionDescriptor.of(I, L, I));
 		freeMesh = fn("pmc_free_mesh", FunctionDescriptor.of(I, I));
-		bodies = fn("pmc_bodies", FunctionDescriptor.of(I, L, I, L));
+		crowdRoom = fn("pmc_crowd_room", FunctionDescriptor.of(L, I));
+		dropCrowd = fn("pmc_crowd_drop", FunctionDescriptor.of(I, I));
+		clearCrowd = fn("pmc_crowd_clear", FunctionDescriptor.ofVoid());
+		pose = fn("pmc_crowd_pose", FunctionDescriptor.of(ValueLayout.JAVA_FLOAT, I, I, I, L, I));
+		showCrowd = fn("pmc_crowd_show", FunctionDescriptor.of(I, I, ValueLayout.JAVA_FLOAT));
 		particles = fn("pmc_particles", FunctionDescriptor.of(I, L, I, L));
 		pictureBytes = fn("pmc_picture_bytes", FunctionDescriptor.of(L, I));
 		press = fn("pmc_press", FunctionDescriptor.of(I, I, L, L, L));
@@ -198,12 +202,35 @@ public final class WorldNative {
 		} catch (Throwable t) { throw wrap(t); }
 	}
 
-	public static void bodies(long list, int count, long origin) {
+	/** Platz für so viele Wesen; Adresse des Feldes ihrer Stellen, gültig bis zum nächsten Mal */
+	public static long crowdRoom(int count) {
 		try {
-			check((int)bodies.invokeExact(list, count, origin), "Körper");
+			long at = (long)crowdRoom.invokeExact(count);
+			if (at == 0) throw new IllegalStateException("Pyrit Wesen: " + error());
+			return at;
 		} catch (Throwable t) { throw wrap(t); }
 	}
-
+	public static void dropCrowd(int slot) {
+		try {
+			check((int)dropCrowd.invokeExact(slot), "Wesen");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+	public static void clearCrowd() {
+		try {
+			if (clearCrowd != null) clearCrowd.invokeExact();
+		} catch (Throwable t) { throw wrap(t); }
+	}
+	/** Aus jedem Faden, für verschiedene Wesen zugleich */
+	public static float pose(int slot, int tick, int span, long rows, int count) {
+		try {
+			return (float)pose.invokeExact(slot, tick, span, rows, count);
+		} catch (Throwable t) { throw wrap(t); }
+	}
+	public static void showCrowd(int tick, float partial) {
+		try {
+			check((int)showCrowd.invokeExact(tick, partial), "Körper");
+		} catch (Throwable t) { throw wrap(t); }
+	}
 	public static void particles(long list, int count, long origin) {
 		try {
 			check((int)particles.invokeExact(list, count, origin), "Teilchen");
