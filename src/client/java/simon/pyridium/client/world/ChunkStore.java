@@ -106,7 +106,7 @@ public final class ChunkStore {
 		current = level;
 		folder = null;
 		Path regions;
-		if (server != null) {
+		if (server != null && !Boolean.getBoolean("pyridium.testBobby")) { // im Test gilt auch die eigene Welt als Server
 			Path root = server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
 			regions = DimensionType.getStorageFolder(level.dimension(), root).resolve("region");
 			cache = cache.resolve("welt").resolve(ESCAPER.escape(root.getFileName().toString()));

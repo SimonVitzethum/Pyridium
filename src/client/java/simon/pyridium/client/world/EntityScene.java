@@ -5,7 +5,10 @@ import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.logging.LogUtils;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import java.nio.ByteBuffer;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,11 +54,13 @@ public final class EntityScene {
     private static final Geometry LATER = new Geometry(0);
     private static final Logger LOG = LogUtils.getLogger();
     private static final Map<Object, Geometry> GEOMETRIES = new HashMap<>();
-    private static final Map<InstanceKey, Identity> IDENTITIES = new HashMap<>();
+    private static final Map<Look, Reference2ObjectOpenHashMap<ModelPart, Geometry>> LOOKS = new HashMap<>();
+    private static final Long2ObjectOpenHashMap<Owner> ENTITIES = new Long2ObjectOpenHashMap<>(), BLOCKS = new Long2ObjectOpenHashMap<>();
     private static ByteBuffer instances;
     private static long nextIdentity = 1, frame, nextLog;
     private static int instanceCount, made;
-    private record PartKey(ModelPart part, PydTexture texture, int tint, float u0, float u1, float v0, float v1) {}
+    /** Wie ein Modell bemalt ist; darunter je Teil sein Netz */
+    private record Look(PydTexture texture, int tint, float u0, float u1, float v0, float v1) {}
     private record ItemFace(BakedQuad quad, PydTexture texture, int tint) {}
     private record ItemKey(List<ItemFace> faces) {}
     private record CustomKey(RenderType type, List<Surface> faces) {}
@@ -66,14 +71,50 @@ public final class EntityScene {
         long seen;
         Geometry(int mesh) { this.mesh = mesh; }
     }
-    private record InstanceKey(boolean blockEntity, long owner, Object part, RenderType renderType, int occurrence) {}
-    private static final class Identity { final long id = nextIdentity++; long seen; }
+    /**
+     * Die Teile eines Wesens in der Reihenfolge, in der es sie zeigt, jedes mit bleibender Nummer.
+     * Meist ist sie dieselbe wie im Bild davor; sonst wird gesucht.
+     */
+    private static final class Owner {
+        Object[] parts = new Object[8];
+        RenderType[] types = new RenderType[8];
+        long[] ids = new long[8], used = new long[8];
+        int count, next;
+        long seen;
+
+        long id(Object part, RenderType type) {
+            if (seen != frame) {
+                seen = frame;
+                next = 0;
+            }
+            int at = -1;
+            if (next < count && parts[next].equals(part) && types[next] == type && used[next] != frame) at = next;
+            else for (int i = 0; i < count && at < 0; i++) if (used[i] != frame && types[i] == type && parts[i].equals(part)) at = i;
+            if (at < 0) {
+                at = count++;
+                if (at == ids.length) {
+                    parts = Arrays.copyOf(parts, 2 * at);
+                    types = Arrays.copyOf(types, 2 * at);
+                    ids = Arrays.copyOf(ids, 2 * at);
+                    used = Arrays.copyOf(used, 2 * at);
+                }
+                parts[at] = part;
+                types[at] = type;
+                ids[at] = nextIdentity++;
+            }
+            used[at] = frame;
+            next = at + 1;
+            return ids[at];
+        }
+    }
 
     private EntityScene() {}
 
     public static void reset() {
         GEOMETRIES.clear();
-        IDENTITIES.clear();
+        LOOKS.clear();
+        ENTITIES.clear();
+        BLOCKS.clear();
         frame = nextLog = 0;
     }
 
@@ -86,17 +127,14 @@ public final class EntityScene {
         Collector collector = new Collector(camera, renderPosition);
         PoseStack poses = new PoseStack();
         for (EntityRenderState entity : state.entityRenderStates) {
-            collector.blockEntity = false;
-            collector.owner = ((PyritEntityState)entity).pyridium$id();
-            collector.occurrences.clear();
-            if (collector.owner == 0) throw new IllegalStateException("Entity-Renderzustand ohne stabile Identität");
+            long id = ((PyritEntityState)entity).pyridium$id();
+            collector.own(ENTITIES, id);
+            if (id == 0) throw new IllegalStateException("Entity-Renderzustand ohne stabile Identität");
             mc.levelRenderer.entityRenderDispatcher().submit(entity, camera,
                 entity.x - camera.pos.x, entity.y - camera.pos.y, entity.z - camera.pos.z, poses, collector);
         }
         for (var block : state.blockEntityRenderStates) {
-            collector.blockEntity = true;
-            collector.owner = block.blockPos.asLong();
-            collector.occurrences.clear();
+            collector.own(BLOCKS, block.blockPos.asLong());
             poses.pushPose();
             poses.translate(block.blockPos.getX() - camera.pos.x, block.blockPos.getY() - camera.pos.y, block.blockPos.getZ() - camera.pos.z);
             mc.levelRenderer.blockEntityRenderDispatcher().submit(block, poses, collector, camera);
@@ -113,24 +151,33 @@ public final class EntityScene {
             origin.put(0, camera.pos.x).put(1, camera.pos.y).put(2, camera.pos.z);
             ParticleScene.show(MemoryUtil.memAddress(origin));
         }
-        IDENTITIES.entrySet().removeIf(e -> frame - e.getValue().seen > 120);
-        // Pyrit braucht ein Netz noch im Bild danach
-        if (frame % 60 == 0) GEOMETRIES.entrySet().removeIf(e -> {
-            if (frame - e.getValue().seen <= 240) return false;
-            if (e.getValue().mesh != 0) WorldNative.freeMesh(e.getValue().mesh);
-            return true;
-        });
+        if (frame % 60 == 0) {
+            ENTITIES.values().removeIf(o -> frame - o.seen > 120);
+            BLOCKS.values().removeIf(o -> frame - o.seen > 120);
+            GEOMETRIES.values().removeIf(EntityScene::old);
+            LOOKS.values().removeIf(parts -> {
+                parts.values().removeIf(EntityScene::old);
+                return parts.isEmpty();
+            });
+        }
         int unhandledGroups = 0;
         for (var phase : collector.allPhases()) if (!phase.isEmpty()) unhandledGroups++;
         if (System.currentTimeMillis() >= nextLog) {
             nextLog = System.currentTimeMillis() + 10000;
             LOG.info("Pyridium: {} Entities, {} Block-Entities, {} Modellteile, {} Netze; {} Item- und {} Custom-Instanzen; {} noch nicht übernommene Featuregruppen",
-                state.entityRenderStates.size(), state.blockEntityRenderStates.size(), instanceCount, GEOMETRIES.size(),
+                state.entityRenderStates.size(), state.blockEntityRenderStates.size(), instanceCount, GEOMETRIES.size() + LOOKS.values().stream().mapToInt(Map::size).sum(),
                 collector.itemInstances, collector.customInstances, unhandledGroups);
         }
         // These snapshots are consumed exactly once, just as Vanilla submitFeatures does.
         state.entityRenderStates.clear();
         state.blockEntityRenderStates.clear();
+    }
+
+    /** Pyrit braucht ein Netz noch im Bild danach */
+    private static boolean old(Geometry g) {
+        if (frame - g.seen <= 240) return false;
+        if (g.mesh != 0) WorldNative.freeMesh(g.mesh);
+        return true;
     }
 
     /**
@@ -151,10 +198,8 @@ public final class EntityScene {
         HandBob bob = (HandBob)mc.gameRenderer;
         bob.pyridium$bobHurt(camera, poses);
         if (game.optionsRenderState.bobView) bob.pyridium$bobView(camera, poses);
-        collector.blockEntity = true;
-        collector.owner = Long.MIN_VALUE + 1;
+        collector.own(BLOCKS, Long.MIN_VALUE + 1);
         collector.direct = true;
-        collector.occurrences.clear();
         mc.gameRenderer.firstPersonHandsAndItemsRenderer.submitHandsWithItems(camera.cameraEntityPartialTicks, poses, collector,
             player, player.firstPersonHandsAndItems);
         collector.direct = false;
@@ -163,11 +208,17 @@ public final class EntityScene {
     private static final class Collector extends SubmitNodeCollection implements SubmitNodeCollector {
         final CameraRenderState camera;
         final Vec3 renderPosition;
-        final Map<Object, Integer> occurrences = new HashMap<>();
         final Map<RenderType, PydTexture> textures = new HashMap<>();
-        boolean blockEntity, direct; // direct: nur vom Auge aus zu sehen
-        long owner;
+        boolean direct; // direct: nur vom Auge aus zu sehen
+        Owner owner;
         int itemInstances, customInstances;
+        Look last;
+        Reference2ObjectOpenHashMap<ModelPart, Geometry> painted;
+
+        void own(Long2ObjectOpenHashMap<Owner> all, long id) {
+            owner = all.get(id);
+            if (owner == null) all.put(id, owner = new Owner());
+        }
 
         Collector(CameraRenderState camera, Vec3 renderPosition) {
             super(false, new TranslucentFeatureRenderPhase());
@@ -188,6 +239,11 @@ public final class EntityScene {
             PydTexture texture = texture(renderType);
             if (texture == null) return;
             model.setupAnim(state);
+            var look = new Look(texture, tint, uv == null ? 0 : uv.getU(0), uv == null ? 1 : uv.getU(1), uv == null ? 0 : uv.getV(0), uv == null ? 1 : uv.getV(1));
+            if (!look.equals(last)) {
+                last = look;
+                painted = LOOKS.computeIfAbsent(look, k -> new Reference2ObjectOpenHashMap<>());
+            }
             visit(model.root(), poses, renderType, texture, tint, uv);
         }
 
@@ -197,10 +253,12 @@ public final class EntityScene {
             part.translateAndRotate(poses);
             ModelPartAccessor access = (ModelPartAccessor)(Object)part;
             if (!part.skipDraw && !access.pyridium$cubes().isEmpty()) {
-                PartKey key = new PartKey(part, texture, tint,
-                    uv == null ? 0 : uv.getU(0), uv == null ? 1 : uv.getU(1),
-                    uv == null ? 0 : uv.getV(0), uv == null ? 1 : uv.getV(1));
-                submitGeometry(geometry(key, () -> partSurfaces(access.pyridium$cubes(), texture, tint, uv)), part, type, poses);
+                Geometry geo = painted.get(part);
+                if (geo == null) {
+                    if (made++ >= NEW_PER_FRAME) geo = LATER;
+                    else painted.put(part, geo = new Geometry(createMesh(partSurfaces(access.pyridium$cubes(), texture, tint, uv))));
+                }
+                submitGeometry(geo, part, type, poses);
             }
             for (ModelPart child : access.pyridium$children().values()) visit(child, poses, type, texture, tint, uv);
             poses.popPose();
@@ -272,16 +330,10 @@ public final class EntityScene {
 
         private void submitGeometry(Geometry geo, Object part, RenderType type, PoseStack poses) {
             geo.seen = frame;
-            int occurrence = occurrences.merge(part, 1, Integer::sum);
+            long id = owner.id(part, type);
             if (geo.mesh == 0) return;
-            InstanceKey instance = new InstanceKey(blockEntity, owner, part, type, occurrence);
-            Identity identity = IDENTITIES.computeIfAbsent(instance, k -> new Identity());
-            identity.seen = frame;
-            Matrix4f transform = new Matrix4f(poses.last().pose());
-            transform.m30(transform.m30() + (float)(camera.pos.x - renderPosition.x));
-            transform.m31(transform.m31() + (float)(camera.pos.y - renderPosition.y));
-            transform.m32(transform.m32() + (float)(camera.pos.z - renderPosition.z));
-            append(identity.id, geo.mesh, transform, direct);
+            append(id, geo.mesh, poses.last().pose(), (float)(camera.pos.x - renderPosition.x), (float)(camera.pos.y - renderPosition.y),
+                (float)(camera.pos.z - renderPosition.z), direct);
         }
 
         /** Rahmen um den Block, auf den der Spieler zeigt */
@@ -291,9 +343,7 @@ public final class EntityScene {
                 state.shape().forAllEdges((x0, y0, z0, x1, y1, z1) -> bar(surfaces, (float)x0, (float)y0, (float)z0, (float)x1, (float)y1, (float)z1));
                 return surfaces;
             });
-            blockEntity = true;
-            owner = Long.MIN_VALUE;
-            occurrences.clear();
+            own(BLOCKS, Long.MIN_VALUE);
             poses.pushPose();
             poses.translate(state.pos().getX() - camera.pos.x, state.pos().getY() - camera.pos.y, state.pos().getZ() - camera.pos.z);
             direct = true;
@@ -484,15 +534,15 @@ public final class EntityScene {
         return (float)Math.sqrt(x * x + y * y + z * z);
     }
 
-    private static void append(long id, int mesh, Matrix4f m, boolean direct) {
+    private static void append(long id, int mesh, Matrix4f m, float x, float y, float z, boolean direct) {
         if (instanceCount >= MAX_BODIES) return;
         if ((instanceCount + 1) * BODY > instances.capacity()) instances = MemoryUtil.memRealloc(instances, instances.capacity() * 2);
         int o = instanceCount++ * BODY;
         instances.putInt(o, mesh);
         instances.putInt(o + 4, (int)(id % 0xFFFFFE) + 1 | (direct ? 0x80000000 : 0));
         // JOML-Spalten -> Zeilen 3 x 4
-        instances.putFloat(o + 8, m.m00()).putFloat(o + 12, m.m10()).putFloat(o + 16, m.m20()).putFloat(o + 20, m.m30());
-        instances.putFloat(o + 24, m.m01()).putFloat(o + 28, m.m11()).putFloat(o + 32, m.m21()).putFloat(o + 36, m.m31());
-        instances.putFloat(o + 40, m.m02()).putFloat(o + 44, m.m12()).putFloat(o + 48, m.m22()).putFloat(o + 52, m.m32());
+        instances.putFloat(o + 8, m.m00()).putFloat(o + 12, m.m10()).putFloat(o + 16, m.m20()).putFloat(o + 20, m.m30() + x);
+        instances.putFloat(o + 24, m.m01()).putFloat(o + 28, m.m11()).putFloat(o + 32, m.m21()).putFloat(o + 36, m.m31() + y);
+        instances.putFloat(o + 40, m.m02()).putFloat(o + 44, m.m12()).putFloat(o + 48, m.m22()).putFloat(o + 52, m.m32() + z);
     }
 }
