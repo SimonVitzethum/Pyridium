@@ -957,7 +957,7 @@ const World = struct {
         const eye = w.local(v.eye);
         try w.heaven(v);
         if (first) try check(p.pyr_commit(w.ctx, null));
-        const settings = p.Settings{ .exposure = 0.92, .adapt = 0.4, .time = v.time, .budget_ms = v.budget_ms };
+        const settings = p.Settings{ .exposure = 0.92, .adapt = 0.4, .time = v.time, .budget_ms = v.budget_ms, .flags = p.overlap };
         const camera = p.Camera{ .eye = eye, .forward = v.forward, .up = v.up, .fov_y = v.fov_y };
         try check(p.pyr_begin_render(w.ctx, &camera, &settings));
         // ab hier arbeitet die GPU, und die CPU macht das nächste Bild fertig
