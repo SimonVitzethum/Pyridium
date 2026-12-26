@@ -26,9 +26,10 @@ pub fn build(b: *std.Build) void {
     // ---------------------------------------------------- Welt: Pyrit, sein PTX geht nur durch den Präprozessor
     const pyrit = b.createModule(.{ .root_source_file = b.path("renderer/src/root.zig"), .target = target, .optimize = optimize, .link_libc = true });
     for (0..16) |i| { // je Fähigkeit ein Bit, siehe Gpu.enable
-        var defines: [5][]const u8 = undefined;
+        var defines: [6][]const u8 = undefined;
         defines[0] = "-DRAYS";
-        var n: usize = 1;
+        defines[1] = "-DSPLIT";
+        var n: usize = 2;
         for ([_][]const u8{ "-DTEXTURES", "-DMOVERS", "-DGLASS", "-DDUST" }, 0..) |d, k| if (i >> @intCast(k) & 1 != 0) {
             defines[n] = d;
             n += 1;
