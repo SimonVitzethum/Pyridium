@@ -123,8 +123,14 @@ pub const Params = extern struct {
     other_height: u32 = 0,
     ambient: [4]f32 = @splat(0), // Licht, das kein Dach aufhält
     bounce: Ptr = 0, // je Pixel, was auf sein Streulicht wartet, dann Marken, Liste und ihre Länge
-    pad1: u64 = 0,
+    wet: f32 = 0, // was offen unter dem Himmel liegt: 0 trocken, 1 voller Pfützen
+    drops: f32 = 0, // wie dicht Regentropfen darauf fallen
 };
+/// Was der Kernel `sway` bekommt
+pub const Sway = extern struct { from: Ptr, to: Ptr, count: u32, pixel: f32, eye: [3]f32, strength: [2]f32, direction: [2]f32, box: [4]f32, phase: [3]f32, phase_before: [3]f32, pad: u32 = 0 };
+comptime {
+    std.debug.assert(@sizeOf(Sway) == 96 and @offsetOf(Sway, "eye") == 24 and @offsetOf(Sway, "box") == 52 and @offsetOf(Sway, "phase_before") == 80);
+}
 /// Licht aus leuchtenden Teilchen, für ein Bild zusammengefasst
 pub const Glow = extern struct { position: [3]f32 = @splat(0), radius2: f32 = 0, color: [3]f32 = @splat(0), pad: f32 = 0 };
 comptime {
@@ -187,6 +193,7 @@ pub const Gpu = struct {
     kernel: u4 = 0, // Strahlkernel: 1 mit Texturen, 2 mit Bewegtem, 4 mit Glas, 8 mit Teilchen
     image_module: cuda.CUmodule = null,
     kernels: [program_count]cuda.CUfunction = @splat(null), // Bildfilter; [0] und [1] bleiben leer
+    sway_kernel: cuda.CUfunction = null,
     params: Ptr = 0,
     /// Was das nächste Bild nicht braucht, rechnet hier neben dessen Strahlen (`submit` mit `overlap`)
     late: cuda.CUstream = null,
@@ -200,6 +207,7 @@ pub const Gpu = struct {
     side: cuda.CUstream = null,
     haul: cuda.CUstream = null, // bringt Daten fürs nächste Bild, während die Karte noch zeichnet
     hauled: cuda.CUevent = null,
+    queued: cuda.CUevent = null, // was in `stream` vor Nebenarbeit steht
     hauling: bool = false,
     out: cuda.CUstream = null, // holt fertige Bilder ab
     order: [2]cuda.CUevent = @splat(null), // Instanzen liegen bereit; neue Szene fertig
@@ -271,6 +279,7 @@ pub const Gpu = struct {
         for (&g.events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         for (&g.order) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         try g.check(g.cu.cuEventCreate(&g.hauled, 0));
+        try g.check(g.cu.cuEventCreate(&g.queued, 0));
         for (&g.chore_events) |*e| try g.check(g.cu.cuEventCreate(e, 0));
         var ring: ?*anyopaque = null;
         try g.check(g.cu.cuMemHostAlloc(&ring, ring_size, 0));
@@ -319,7 +328,7 @@ pub const Gpu = struct {
         g.crew.stop();
         if (g.ring) |r| _ = g.cu.cuMemFreeHost(r);
         if (g.image_module != null) _ = g.cu.cuModuleUnload(g.image_module);
-        for (g.events ++ g.order ++ g.chore_events ++ g.late_events ++ [1]cuda.CUevent{g.hauled}) |e| if (e != null) {
+        for (g.events ++ g.order ++ g.chore_events ++ g.late_events ++ [2]cuda.CUevent{ g.hauled, g.queued }) |e| if (e != null) {
             _ = g.cu.cuEventDestroy_v2(e);
         };
         for ([_]cuda.CUstream{ g.stream, g.side, g.out, g.haul, g.late }) |x| if (x != null) {
@@ -461,7 +470,15 @@ pub const Gpu = struct {
     }
     /// Schreibt gleich: nur für Speicher, den kein laufendes Bild liest (`upload`).
     pub fn writeSide(g: *Gpu, dst: Ptr, bytes: []const u8) Error!void {
+        try g.lineUp();
         return g.send(if (g.drawing) g.stream else g.side, dst, bytes);
+    }
+    /// Zwischen zwei Bildern kommt Nebenarbeit erst nach dem, was schon in `stream` steht: dort warten
+    /// vielleicht noch Netze, die neben dem vorigen Bild aufgetragen wurden und aus `upload` lesen.
+    fn lineUp(g: *Gpu) Error!void {
+        if (g.drawing or !g.busy) return;
+        try g.check(g.cu.cuEventRecord(g.queued, g.stream));
+        try g.check(g.cu.cuStreamWaitEvent(g.side, g.queued, 0));
     }
     fn send(g: *Gpu, stream: cuda.CUstream, dst: Ptr, all: []const u8) Error!void {
         var to = dst;
@@ -734,6 +751,13 @@ pub const Gpu = struct {
             return error.Gpu;
         }
         inline for (@typeInfo(Program).@"enum".field_names[3..], g.kernels[3..]) |name, *k| try g.check(g.cu.cuModuleGetFunction(k, g.image_module, name));
+        try g.check(g.cu.cuModuleGetFunction(&g.sway_kernel, g.image_module, "sway"));
+    }
+
+    /// Biegt die Instanzen, die im Wind stehen, und schreibt sie von `from` nach `to`
+    pub fn sway(g: *Gpu, w: *const Sway) Error!void {
+        const args = [_]*const anyopaque{w};
+        try g.check(g.cu.cuLaunchKernel(g.sway_kernel, (w.count + 127) / 128, 1, 1, 128, 1, 1, 0, g.stream, &args, null));
     }
 
     /// Trägt alle Durchläufe auf, ohne zu warten. Mit `overlap` läuft alles nach dem ersten Filter in
@@ -855,6 +879,7 @@ pub const Gpu = struct {
         var first: usize = 0;
         var at = vertices;
         if (g.drawing) return g.buildLoose(boxes, vertices, counts, out);
+        try g.lineUp();
         while (first < counts.len) {
             var size: [batch]optix.AccelBufferSizes = undefined;
             var temp: usize = 0;
@@ -943,9 +968,14 @@ pub const Gpu = struct {
 
     pub fn buildTriangles(g: *Gpu, triangles: []const mesher.Triangle) Error!Accel {
         try g.upload.reserve(g, triangles.len * @sizeOf(mesher.Triangle));
-        try g.writeSide(g.upload.ptr, std.mem.sliceAsBytes(triangles));
         var a = [1]Accel{.{}};
         errdefer g.freeAccel(&a[0]);
+        if (g.busy and triangles.len <= 4096) { // zu klein, um darauf zu warten
+            try g.write(g.upload.ptr, std.mem.sliceAsBytes(triangles));
+            try g.buildLoose(false, g.upload.ptr, &.{@intCast(triangles.len)}, &a);
+            return a[0];
+        }
+        try g.writeSide(g.upload.ptr, std.mem.sliceAsBytes(triangles));
         try g.buildMeshes(g.upload.ptr, &.{@intCast(triangles.len)}, &a);
         return a[0];
     }

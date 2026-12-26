@@ -26,6 +26,7 @@ pub const Shape = extern struct {
     parts: u32, // 1: Undurchsichtiges, 2: Durchsichtiges, 0: leer
     solid: u32,
     liquid: u32, // siehe `Liquid`
+    sway: [2]f32, // so weit trägt der Wind Fuß und Spitze
 };
 /// Dreieck in der Zelle, 0..1; Stoff ab 1
 pub const Facet = extern struct { corners: [3][3]f32, stuff: u32 };
@@ -61,6 +62,7 @@ lock: std.atomic.Mutex = .unlocked,
 parts: []u8,
 solid: []bool,
 lamps: []Lamp,
+sway: [][2]f32,
 liquids: []Liquid,
 voxels: []?*[4096]u16, // bis zur Anmeldung
 awake: Set = .empty,
@@ -84,6 +86,7 @@ pub fn open(size: u32, painter: Painter, forms: u32, path: []const u8) !Kinds {
         .parts = try gpa.alloc(u8, most + 1),
         .solid = try gpa.alloc(bool, most + 1),
         .lamps = try gpa.alloc(Lamp, most + 1),
+        .sway = try gpa.alloc([2]f32, most + 1),
         .liquids = try gpa.alloc(Liquid, most + 1),
         .voxels = try gpa.alloc(?*[4096]u16, most + 1),
         .stuffs = try gpa.alloc(Material, 65535),
@@ -96,6 +99,7 @@ pub fn open(size: u32, painter: Painter, forms: u32, path: []const u8) !Kinds {
     @memset(q.parts, 0);
     @memset(q.solid, false);
     @memset(q.lamps, .{});
+    @memset(q.sway, .{ 0, 0 });
     @memset(q.liquids, .{});
     @memset(q.voxels, null);
     @memset(q.index, 0);
@@ -109,7 +113,7 @@ pub fn close(q: *Kinds) void {
     for (q.users.items) |*u| u.deinit(gpa);
     q.users.deinit(gpa);
     q.slopes.deinit(gpa);
-    inline for (.{ "known", "planned", "of", "parts", "solid", "lamps", "liquids", "voxels", "stuffs", "index" }) |f| gpa.free(@field(q, f));
+    inline for (.{ "known", "planned", "of", "parts", "solid", "lamps", "sway", "liquids", "voxels", "stuffs", "index" }) |f| gpa.free(@field(q, f));
 }
 
 /// Liest die Nummern vom letzten Mal. Nur ein Spiel zur Zeit darf sie fortschreiben
@@ -207,6 +211,7 @@ fn enter(q: *Kinds, form: u64, planned: u16, s: *const Shape) !u16 {
     v.* = s.voxels;
     q.solid[k] = s.solid != 0;
     q.lamps[k] = .{ .light = s.light, .color = s.color };
+    q.sway[k] = s.sway;
     q.liquids[k] = @bitCast(@as(u8, @intCast(s.liquid)));
     q.voxels[k] = v;
     q.parts[k] = @intCast(s.parts);
@@ -457,6 +462,8 @@ pub fn wake(q: *Kinds, ctx: *p.Context, list: []const u16) !void {
             }
             try check(p.pyr_create_shape(ctx, @ptrCast(spots.ptr), @intCast(3 * own.len), null, null, @intCast(own.len), mats.ptr, &v, &h));
         } else try check(p.pyr_create_cell(ctx, &v, &h));
+        // Ganz Gefülltes lehnt Pyrit ab, etwa Laub ohne Lücken: das bleibt dann eben stehen
+        if (h != 0 and (q.sway[k][0] != 0 or q.sway[k][1] != 0)) _ = p.pyr_set_sway(ctx, h, q.sway[k][0], q.sway[k][1]);
         try check(p.pyr_set_field_cell(ctx, k, h));
         q.awake.set(k);
         gpa.destroy(q.voxels[k].?);

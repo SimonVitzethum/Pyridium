@@ -19,7 +19,7 @@ import simon.pyridium.client.gpu.WorldNative;
 /** Die Welt durch Pyrit: Kamera, Sonne und Chunks des Spiels hinein, das Bild ins Hauptziel. */
 public final class PyritWorld {
 	private static final Logger LOGGER = LogUtils.getLogger();
-	private static final long VIEW = MemoryUtil.nmemCalloc(1, 80), STATS = MemoryUtil.nmemCalloc(1, 48);
+	private static final long VIEW = MemoryUtil.nmemCalloc(1, 88), STATS = MemoryUtil.nmemCalloc(1, 48);
 	private static final long START = System.nanoTime();
 	/** Höchstens so viel eines Bilds für geladene Chunks */
 	private static final long SYNC_NANOS = Long.getLong("pyridium.sectionNanos", 1_500_000L);
@@ -165,6 +165,11 @@ public final class PyritWorld {
 			MemoryUtil.memPutFloat(VIEW + 52, (float)((System.nanoTime() - START) * 1e-9));
 			sun.getToAddress(VIEW + 56);
 			MemoryUtil.memPutFloat(VIEW + 72, BUDGET_MS);
+			float rain = mc.level.getRainLevel(camera.cameraEntityPartialTicks);
+			var at = net.minecraft.core.BlockPos.containing(p);
+			boolean falls = mc.level.getBiome(at).value().getPrecipitationAt(at, mc.level.getSeaLevel()) == net.minecraft.world.level.biome.Biome.Precipitation.RAIN;
+			MemoryUtil.memPutFloat(VIEW + 76, rain);
+			MemoryUtil.memPutFloat(VIEW + 80, falls ? rain : 0);
 			WorldNative.frame(VIEW);
 			WorldNative.order(Native.stream());
 			Native.worldImage(WorldNative.image(), target.ptr, width, height);

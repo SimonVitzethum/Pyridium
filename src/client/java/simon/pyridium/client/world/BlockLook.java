@@ -34,9 +34,19 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.DoublePlantBlock;
+import net.minecraft.world.level.block.FlowerBedBlock;
+import net.minecraft.world.level.block.HangingRootsBlock;
+import net.minecraft.world.level.block.LanternBlock;
+import net.minecraft.world.level.block.LilyPadBlock;
 import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.world.level.block.MushroomBlock;
 import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.SaplingBlock;
+import net.minecraft.world.level.block.SweetBerryBushBlock;
+import net.minecraft.world.level.block.VegetationBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.material.FluidState;
 import org.slf4j.Logger;
@@ -90,6 +100,7 @@ final class BlockLook {
 			for (int t : s.tints) rest.add(t);
 			rest.add(s.fluid);
 			rest.add(bends(s.state) != 0 ? s.state.getBlock() : null);
+			rest.add(s.fluid != null ? 0 : Arrays.hashCode(sway(s.state)));
 			BakedQuad[] q = s.quads.toArray(BakedQuad[]::new);
 			int h = rest.hashCode();
 			for (BakedQuad x : q) h = h * 31 + System.identityHashCode(x);
@@ -145,7 +156,7 @@ final class BlockLook {
 	}
 
 	private static void give(BlockLook look, Source src, byte[] high, boolean full, MemorySegment to) {
-		MemorySegment out = to.reinterpret(8220);
+		MemorySegment out = to.reinterpret(8228);
 		out.fill((byte)0);
 		try {
 			FluidState f = src.state.getFluidState();
@@ -168,6 +179,9 @@ final class BlockLook {
 			if (s.light != null) for (int k = 0; k < 4; k++) out.set(FLOAT, 8192 + 4 * k, s.light[k]);
 			out.set(INT, 8208, parts);
 			out.set(INT, 8212, solid ? 1 : 0);
+			// Was im Wasser steht, teilt seine Zelle mit ihm und bleibt stehen
+			float[] sway = src.fluid != null ? null : sway(src.state);
+			if (sway != null) for (int k = 0; k < 2; k++) out.set(FLOAT, 8220 + 4 * k, sway[k]);
 			// Aufbau wie Liquid in native/world/kinds.zig
 			if (src.fluid != null) out.set(INT, 8216, (full ? 9 : f.getAmount()) | (f.is(FluidTags.LAVA) ? 16 : 0) | (src.quads.isEmpty() ? 0 : 32));
 		} catch (Throwable e) { // eine Ausnahme darf nicht durch den nativen Aufrufer
@@ -751,6 +765,19 @@ final class BlockLook {
 	}
 
 	/** Brechungsindex; 0 = nicht durchsichtig */
+	/** So weit (in Blöcken) trägt der Wind Fuß und Spitze; null: steht fest */
+	private static float[] sway(BlockState s) {
+		Block b = s.getBlock();
+		if (s.is(BlockTags.LEAVES)) return new float[] {.045f, .045f};
+		if (b instanceof LanternBlock) return s.getValue(LanternBlock.HANGING) ? new float[] {.05f, 0} : null;
+		if (b instanceof HangingRootsBlock) return new float[] {.1f, 0};
+		// die obere Hälfte setzt fort, was die untere anfängt
+		if (b instanceof DoublePlantBlock) return s.getValue(DoublePlantBlock.HALF) == DoubleBlockHalf.LOWER ? new float[] {0, .11f} : new float[] {.11f, .22f};
+		if (b instanceof MushroomBlock || b instanceof LilyPadBlock || b instanceof FlowerBedBlock) return null;
+		if (b instanceof SaplingBlock || b instanceof SweetBerryBushBlock) return new float[] {0, .08f};
+		return b instanceof VegetationBlock ? new float[] {0, .16f} : null;
+	}
+
 	private static float bends(BlockState s) {
 		String name = BuiltInRegistries.BLOCK.getKey(s.getBlock()).getPath();
 		if (name.equals("ice") || name.equals("frosted_ice")) return 1.31f;

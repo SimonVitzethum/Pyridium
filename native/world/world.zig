@@ -42,7 +42,7 @@ pub const Look = extern struct {
     table_bytes: u32,
     stone: u32, // eine volle Form: steht für Verborgenes
 };
-pub const View = extern struct { eye: [3]f64, forward: [3]f32, up: [3]f32, fov_y: f32, time: f32, sun: [3]f32, day: f32, budget_ms: f32, rain: f32 };
+pub const View = extern struct { eye: [3]f64, forward: [3]f32, up: [3]f32, fov_y: f32, time: f32, sun: [3]f32, day: f32, budget_ms: f32, rain: f32, drops: f32, pad: f32 = 0 }; // rain: wie bedeckt der Himmel ist, drops: ob es hier regnet
 pub const Stats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0, cpu_ms: f32 = 0, sections: u32 = 0, waiting: u32 = 0, regions_left: u32 = 0, free_mb: u32 = 0, bodies: u32 = 0, from_disk: u32 = 0, share: f32 = 1 };
 
 const gpa = std.heap.smp_allocator;
@@ -116,6 +116,10 @@ const World = struct {
     painted: std.atomic.Value(bool) = .init(false),
     canvas: ?[][4]f32 = null,
     paint_sun: V3 = @splat(0),
+    dull: f32 = 0, // so bedeckt ist der gemalte Himmel
+    paint_dull: f32 = 0,
+    wet: f32 = 0,
+    wet_time: f32 = 0,
     // Ferne
     folder: []u8 = &.{},
     cache: Cache = .{},
@@ -860,7 +864,7 @@ const World = struct {
 
     const sky_size = 1024;
     fn paint(w: *World) void {
-        w.canvas = sky.build(gpa, sky_size, w.paint_sun, 6) catch null;
+        w.canvas = sky.build(gpa, sky_size, w.paint_sun, 6, w.paint_dull) catch null;
         w.painted.store(true, .release);
     }
     /// Der Himmel folgt der Sonne: neu gemalt wird er nebenher, sobald sie weit genug gewandert ist
@@ -874,10 +878,15 @@ const World = struct {
                 defer gpa.free(map);
                 w.canvas = null;
                 w.sun = w.paint_sun;
+                w.dull = w.paint_dull;
                 try w.shine(map);
             }
         };
-        if (w.painter == null and @reduce(.Add, s * w.sun) < 0.99996) {
+        const dull = std.math.clamp(v.rain, 0, 1);
+        // auch das letzte Stück bis ganz klar oder ganz bedeckt
+        const turned = @abs(dull - w.dull) > 0.06 or (dull != w.dull and (dull == 0 or dull == 1));
+        if (w.painter == null and (turned or @reduce(.Add, s * w.sun) < 0.99996)) {
+            w.paint_dull = dull;
             const first = @reduce(.Add, w.sun * w.sun) == 0;
             w.paint_sun = s;
             w.painted.store(false, .monotonic);
@@ -898,7 +907,7 @@ const World = struct {
             for (q[0..3], [3]f32{ 0.0016, 0.0024, 0.0048 }) |*c, n| c.* = if (std.math.isFinite(c.*)) @max(c.*, 0) + n else n;
         }
         const dir: [3]f32 = flat / @as(V3, @splat(@sqrt(@reduce(.Add, flat * flat))));
-        try check(p.pyr_set_sun(w.ctx, &dir, &@as([3]f32, color)));
+        try check(p.pyr_set_sun(w.ctx, &dir, &@as([3]f32, color * @as(V3, @splat(1 - 0.9 * w.dull)))));
         try check(p.pyr_set_environment(w.ctx, sky_size, @ptrCast(map.ptr)));
     }
 
@@ -955,6 +964,14 @@ const World = struct {
         const eye = w.local(v.eye);
         try w.heaven(v);
         if (first) try check(p.pyr_commit(w.ctx, null));
+        // Im Freien weht es immer ein wenig, bei Regen kräftig; unter einer Decke und im Leeren nicht
+        try check(p.pyr_set_wind(w.ctx, &.{ 1, 0.35 }, if (w.haze == null) 0.7 + 0.8 * std.math.clamp(v.rain, 0, 1) else 0, v.time));
+        // Nach einer halben Minute Regen ist alles nass, zum Trocknen braucht es zwei
+        const dt = std.math.clamp(v.time - w.wet_time, 0, 1);
+        w.wet_time = v.time;
+        w.wet = std.math.clamp(w.wet + if (v.drops > 0) dt * v.drops / 30 else -dt / 120, 0, 1);
+        const outside = w.haze == null;
+        try check(p.pyr_set_wet(w.ctx, if (outside) w.wet else 0, if (outside) std.math.clamp(v.drops, 0, 1) * 0.8 else 0));
         const settings = p.Settings{ .exposure = 0.92, .adapt = 0.4, .time = v.time, .budget_ms = v.budget_ms, .flags = p.overlap };
         const camera = p.Camera{ .eye = eye, .forward = v.forward, .up = v.up, .fov_y = v.fov_y };
         try check(p.pyr_begin_render(w.ctx, &camera, &settings));

@@ -460,6 +460,24 @@ pub export fn pyr_set_environment(c: *Context, size: u32, rgba: [*]const [4]f32)
     return result(c.r.setSky(size, rgba[0 .. @as(usize, size) * size]));
 }
 
+/// Nässe auf allem mit Textur, was offen unter dem Himmel liegt, und wie dicht Tropfen in Wasser und Pfützen fallen, je 0..1
+pub export fn pyr_set_wet(c: *Context, wet: f32, drops: f32) c_int {
+    if (!(wet >= 0 and wet <= 1 and drops >= 0 and drops <= 1)) return bad("Nässe und Tropfen gehen von 0 bis 1");
+    c.r.params.wet = wet;
+    c.r.params.drops = drops;
+    return 0;
+}
+/// Zelle, die im Wind schwankt: um so viel ihr Fuß und ihre Spitze bei Stärke 1
+pub export fn pyr_set_sway(c: *Context, cell: u32, low: f32, high: f32) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(c.world.setSway(cell, low, high));
+}
+pub export fn pyr_set_wind(c: *Context, direction: *const [2]f32, strength: f32, time: f64) c_int {
+    c.g.push() catch |e| return code(e);
+    defer c.g.pop();
+    return result(c.world.setWind(direction.*, strength, time));
+}
 pub export fn pyr_set_fog(c: *Context, density: f32, base_height: f32, half_height: f32) c_int {
     if (!(density >= 0) or !(half_height > 0) or !std.math.isFinite(density + base_height)) return bad("ungültiger Nebel");
     c.r.settle = renderer.settle_frames;
@@ -503,12 +521,15 @@ fn checkCommitted(c: *Context) !void {
 pub export fn pyr_render(c: *Context, camera: *const Camera, settings: ?*const Settings, stats: ?*RenderStats) c_int {
     return result(render(c, camera, settings orelse &.{}, stats));
 }
+fn joinWorld(c: *Context, camera: *const Camera) !void {
+    try c.world.join(camera.eye, 2 * @tan(camera.fov_y / 2) / @as(f32, @floatFromInt(@max(1, c.r.params.height))));
+}
 fn render(c: *Context, camera: *const Camera, settings: *const Settings, stats: ?*RenderStats) !void {
     try checkCommitted(c);
     try c.g.push();
     defer c.g.pop();
     try c.world.gatherLenses();
-    try c.world.join();
+    try joinWorld(c, camera);
     try c.r.begin(&c.world, camera, settings);
     const s = try c.r.finish();
     if (stats) |x| x.* = s;
@@ -521,7 +542,7 @@ fn begin(c: *Context, camera: *const Camera, settings: *const Settings) !void {
     try c.g.push();
     defer c.g.pop();
     try c.world.gatherLenses();
-    try c.world.join();
+    try joinWorld(c, camera);
     try c.r.begin(&c.world, camera, settings);
 }
 /// stream: CUstream desselben Kontexts
@@ -545,7 +566,7 @@ fn reference(c: *Context, camera: *const Camera, settings: *const Settings, fram
     try checkCommitted(c);
     try c.g.push();
     defer c.g.pop();
-    try c.world.join();
+    try joinWorld(c, camera);
     try c.r.reference(&c.world, camera, settings, frames);
 }
 
