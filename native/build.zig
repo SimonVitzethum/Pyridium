@@ -1,7 +1,7 @@
 const std = @import("std");
 
 //   zig build          libpyridium.so (Oberfläche und Ausgabe) und libpyridium_world.so (Pyrit und die
-//                      Brücke zu Minecraft)
+//                      Brücke zu Minecraft); mit -Dtarget=x86_64-windows-gnu die DLLs für Windows
 //   zig build test     Tests ohne GPU
 
 pub fn build(b: *std.Build) void {
@@ -44,7 +44,7 @@ pub fn build(b: *std.Build) void {
 
     // ---------------------------------------------------- Tests
     const tests = b.step("test", "Tests ohne GPU");
-    for ([_][]const u8{ "world/regions.zig", "world/cache.zig", "world/crowd.zig" }) |path| {
+    for ([_][]const u8{ "world/files.zig", "world/regions.zig", "world/cache.zig", "world/crowd.zig" }) |path| {
         const m = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize, .link_libc = true });
         m.addImport("pyrit", pyrit);
         tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);

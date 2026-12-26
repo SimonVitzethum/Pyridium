@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const p = @import("pyrit");
+const files = @import("files.zig");
 const regions = @import("regions.zig");
 const sky = @import("sky.zig");
 const Cache = @import("cache.zig");
@@ -62,11 +63,8 @@ fn done(r: anyerror!void) c_int {
     };
     return 0;
 }
-fn now() f64 {
-    var t: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &t);
-    return @as(f64, @floatFromInt(t.sec)) * 1e3 + @as(f64, @floatFromInt(t.nsec)) * 1e-6;
-}
+const now = files.now;
+const rest = files.sleep;
 
 const Lock = struct {
     m: std.atomic.Mutex = .unlocked,
@@ -557,7 +555,7 @@ const World = struct {
             const r = [2]i32{ @divExact(w.base[0], 512) + @as(i32, @intCast(i)), @divExact(w.base[1], 512) + @as(i32, @intCast(j)) };
             var path: [4200]u8 = undefined;
             const name = try std.fmt.bufPrintSentinel(&path, "{s}/r.{d}.{d}.mca", .{ w.folder, r[0], r[1] }, 0);
-            if (std.c.access(name, 4) == 0) try w.todo.append(gpa, r);
+            if (files.stamp(name) != null) try w.todo.append(gpa, r);
         };
         const Order = struct {
             fn d(e: [3]f64, r: [2]i32) f64 {
@@ -985,10 +983,6 @@ const World = struct {
         w.stats.regions_left = @intCast(w.todo.items.len + w.ready.items.len + w.busy.load(.monotonic));
     }
 };
-fn rest(ms: u32) void {
-    const t = std.c.timespec{ .sec = 0, .nsec = @as(i64, ms) * 1_000_000 };
-    _ = std.c.nanosleep(&t, null);
-}
 
 // ------------------------------------------------------------ C
 

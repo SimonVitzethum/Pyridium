@@ -38,6 +38,6 @@ public class PyridiumClient implements ClientModInitializer {
 				}
 			});
 		}
-		LOGGER.info("Pyridium: Renderer = Pyrit (OptiX und CUDA), Ausgabe über Wayland");
+		LOGGER.info("Pyridium: Renderer = Pyrit (OptiX und CUDA)");
 	}
 }

@@ -30,13 +30,21 @@ java {
 }
 
 // ---- Native Seite (Zig): libpyridium.so (Oberfläche, Ausgabe) und libpyridium_world.so (Pyrit) ----
-// native/renderer ist eine Kopie von Pyrit (tools/sync_pyrit.sh). Nur Linux mit NVIDIA.
+// native/renderer ist eine Kopie von Pyrit (tools/sync_pyrit.sh). Linux und Windows mit NVIDIA RTX.
+// Die DLLs für Windows entstehen auf Linux mit (Zig übersetzt für beide), ein Jar läuft auf beiden.
 def nativeOut = file("$buildDir/native")
 tasks.register("buildNative", Exec) {
 	inputs.files(fileTree("native") { exclude '**/.zig-cache/**', '**/zig-out/**' }).withPropertyName("src")
 	outputs.files("$nativeOut/libpyridium.so", "$nativeOut/libpyridium_world.so")
 	workingDir "native"
 	commandLine "zig", "build", "--prefix", nativeOut.absolutePath, "--prefix-lib-dir", nativeOut.absolutePath
+}
+def windowsOut = file("$buildDir/native-windows")
+tasks.register("buildNativeWindows", Exec) {
+	inputs.files(fileTree("native") { exclude '**/.zig-cache/**', '**/zig-out/**' }).withPropertyName("src")
+	outputs.files("$windowsOut/pyridium.dll", "$windowsOut/pyridium_world.dll")
+	workingDir "native"
+	commandLine "zig", "build", "-Dtarget=x86_64-windows-gnu", "-Dcpu=x86_64_v3", "--prefix", windowsOut.absolutePath, "--prefix-exe-dir", windowsOut.absolutePath, "--prefix-lib-dir", windowsOut.absolutePath
 }
 tasks.register("testNative", Exec) {
 	workingDir "native"
@@ -49,6 +57,11 @@ processResources {
 	from(nativeOut) {
 		include "*.so"
 		into "natives/linux-x86_64"
+	}
+	dependsOn("buildNativeWindows")
+	from(windowsOut) {
+		include "*.dll"
+		into "natives/windows-x86_64"
 	}
 }
 tasks.named("runClient") {

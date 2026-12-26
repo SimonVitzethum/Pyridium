@@ -48,7 +48,7 @@ if [[ -n "${PYRIDIUM_TEST_BOBBY:-}" ]]; then
     set -- "$@" -Dpyridium.testBobby=true
 fi
 jvm="-Dpyridium.headless=true -Dpyridium.autoQuit=${PYRIDIUM_TEST_SECONDS:-90} -Dpyridium.testTimeout=${PYRIDIUM_TEST_TIMEOUT:-300}"
-jvm="$jvm -Dpyridium.shotDir=$test_dir/shots -Dpyridium.shotEvery=${PYRIDIUM_TEST_SHOT_EVERY:-15000} $*"
+jvm="$jvm -Dpyridium.shotDir=$test_dir/shots -Dpyridium.shotEvery=${PYRIDIUM_TEST_SHOT_EVERY:-15000}${*:+ $*}"
 [[ -n "${PYRIDIUM_TEST_COMMANDS:-}" ]] && jvm="$jvm -Dpyridium.testCommands=$(realpath -- "$PYRIDIUM_TEST_COMMANDS")"
 echo "Testordner: $test_dir"
 

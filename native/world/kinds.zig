@@ -7,7 +7,8 @@
 const std = @import("std");
 const p = @import("pyrit");
 const regions = @import("regions.zig");
-const c = std.c;
+const files = @import("files.zig");
+const File = files.File;
 const gpa = std.heap.smp_allocator;
 const Kinds = @This();
 
@@ -70,7 +71,7 @@ next: [2]u16 = .{ 1, first_clear }, // Undurchsichtiges, Durchsichtiges
 users: std.ArrayList(std.ArrayList([2]u32)) = .empty, // je Kachel alle Stoffe und Seiten damit
 home: std.ArrayList([2]u32) = .empty, // je Kachel Stoff und Seite, die das Bild haben
 // Datei
-file: c_int = -1,
+file: ?File = null,
 seed: u64 = 0, // 0: keine Datei, dann taugen die Nummern nicht für die Platte
 
 pub fn open(size: u32, painter: Painter, forms: u32, path: []const u8) !Kinds {
@@ -102,7 +103,7 @@ pub fn open(size: u32, painter: Painter, forms: u32, path: []const u8) !Kinds {
     return q;
 }
 pub fn close(q: *Kinds) void {
-    if (q.file >= 0) _ = c.close(q.file);
+    if (q.file) |f| f.close();
     for (q.voxels) |v| if (v) |x| gpa.destroy(x);
     q.home.deinit(gpa);
     for (q.users.items) |*u| u.deinit(gpa);
@@ -115,17 +116,11 @@ pub fn close(q: *Kinds) void {
 fn table(q: *Kinds, path: []const u8) void {
     var buf: [4200]u8 = undefined;
     const name = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return;
-    const f = c.open(name, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(c.mode_t, 0o644));
-    if (f < 0) return;
-    if (c.flock(f, 2 | 4) != 0) { // allein, ohne Warten
-        _ = c.close(f);
-        return;
-    }
+    const f = File.alone(name) orelse return;
     q.file = f;
     var seed: u64 = 0;
-    if (c.pread(f, std.mem.asBytes(&seed), 8, 0) == 8 and seed != 0) {
-        const got = c.pread(f, std.mem.sliceAsBytes(q.of[1..]).ptr, most * 8, 8);
-        const n: usize = if (got > 0) @as(usize, @intCast(got)) / 8 else 0;
+    if (f.read(std.mem.asBytes(&seed), 0) == 8 and seed != 0) {
+        const n = f.read(std.mem.sliceAsBytes(q.of[1..])[0 .. most * 8], 8) / 8;
         for (q.of[1..][0..n], 1..) |form, k| {
             if (@as(Slope, @bitCast(form)).mark) {
                 q.slopes.put(gpa, form, @intCast(k)) catch break;
@@ -144,11 +139,9 @@ fn table(q: *Kinds, path: []const u8) void {
         q.slopes.clearRetainingCapacity();
         q.count = 0;
     }
-    if (c.ftruncate(f, 0) != 0) return;
-    var t: c.timespec = undefined;
-    _ = c.clock_gettime(.REALTIME, &t);
-    seed = std.hash.Wyhash.hash(@bitCast(@as(i64, t.nsec)), std.mem.asBytes(&t.sec)) | 1;
-    if (c.pwrite(f, std.mem.asBytes(&seed), 8, 0) == 8) q.seed = seed;
+    if (!f.cut(0)) return;
+    seed = files.chance() | 1;
+    if (f.write(std.mem.asBytes(&seed), 0)) q.seed = seed;
 }
 
 /// Einmal, bevor es Zellen gibt
@@ -206,7 +199,7 @@ fn enter(q: *Kinds, form: u64, planned: u16, s: *const Shape) !u16 {
     if (k == 0) {
         if (q.count == most) return 1; // so viele zeigt keine Welt
         k = q.count + 1;
-        if (q.seed != 0 and c.pwrite(q.file, std.mem.asBytes(&form), 8, 8 * @as(c.off_t, k)) != 8) q.seed = 0;
+        if (q.seed != 0 and !q.file.?.write(std.mem.asBytes(&form), 8 * @as(u64, k))) q.seed = 0;
         q.count = k;
         q.of[k] = form;
     }

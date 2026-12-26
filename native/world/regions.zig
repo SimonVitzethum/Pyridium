@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const c = std.c;
+const File = @import("files.zig").File;
 
 pub const tall = 384;
 pub const Chunk = [tall * 256]u16; // x + 16 (z + 16 y)
@@ -147,16 +147,16 @@ pub const Scratch = struct {
     window: [std.compress.flate.max_window_len]u8,
     head: [1024]u32, // Verzeichnis der zuletzt benutzten Region
     region: ?[2]i32,
-    file: c_int,
+    file: ?File,
 
     pub fn create(gpa: Allocator) !*Scratch {
         const s = try gpa.create(Scratch);
         s.region = null;
-        s.file = -1;
+        s.file = null;
         return s;
     }
     pub fn destroy(s: *Scratch, gpa: Allocator) void {
-        if (s.file >= 0) _ = c.close(s.file);
+        if (s.file) |f| f.close();
         gpa.destroy(s);
     }
 
@@ -164,17 +164,18 @@ pub const Scratch = struct {
     pub fn read(s: *Scratch, folder: []const u8, cx: i32, cz: i32, names: *const Names, out: *Chunk) !bool {
         const r = [2]i32{ cx >> 5, cz >> 5 };
         if (s.region == null or !std.meta.eql(s.region.?, r)) {
-            if (s.file >= 0) _ = c.close(s.file);
+            if (s.file) |f| f.close();
             var path: [4200]u8 = undefined;
-            s.file = c.open(try std.fmt.bufPrintSentinel(&path, "{s}/r.{d}.{d}.mca", .{ folder, r[0], r[1] }, 0), .{});
+            s.file = null;
+            s.file = File.open(try std.fmt.bufPrintSentinel(&path, "{s}/r.{d}.{d}.mca", .{ folder, r[0], r[1] }, 0));
             s.region = r;
-            const got = if (s.file < 0) 0 else c.pread(s.file, @ptrCast(&s.head), 4096, 0);
+            const got = if (s.file) |f| f.read(std.mem.asBytes(&s.head), 0) else 0;
             if (got != 4096) @memset(&s.head, 0);
         }
         const o = std.mem.bigToNative(u32, s.head[@intCast((cx & 31) + 32 * (cz & 31))]);
         if (o == 0) return false;
         const length = @min(s.raw.len, @as(usize, o & 255) * 4096);
-        const got = c.pread(s.file, &s.raw, length, @as(i64, o >> 8) * 4096);
+        const got = s.file.?.read(s.raw[0..length], @as(u64, o >> 8) * 4096);
         if (got < 5) return false;
         const n = std.mem.readInt(u32, s.raw[0..4], .big);
         if (s.raw[4] != 2 or n < 2 or n + 4 > got) return error.BadChunk;

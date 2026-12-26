@@ -533,10 +533,7 @@ fn pump(timeout_ms: i32) void {
 /// display/surface: wl_display* und wl_surface* aus SDL
 export fn pyd_present_init(display: ?*anyopaque, surface: ?*anyopaque) i32 {
     bind();
-    // Windows: kein Wayland-shm-Pfad. Die Ausgabe läuft über die
-    // SDL-Fensteroberfläche auf Java-Seite (PydSurface, reiner Software-Blit);
-    // nativ gibt es hier nichts zu initialisieren.
-    if (comptime builtin.os.tag == .windows) return 0;
+    if (comptime builtin.os.tag == .windows) return 0; // das Fenster kommt mit jedem Bild, siehe pyd_present_window
     if (O.ready) return 0;
     O.c = wl.Client.load() catch {
         setError("libwayland-client nicht ladbar", .{});
@@ -628,8 +625,87 @@ fn resize(w: u32, h: u32) !void {
 var tmp_dev: u64 = 0;
 var tmp_bytes: usize = 0;
 
-/// Minecraft-Ziel (RGBA8, unten zuerst, sw x sh) in einem dw x dh großen
-/// Fensterpuffer anzeigen. vsync: auf den Frame-Callback des Compositors warten.
+/// Zeichnet das Ziel für ein Fenster (BGRX, oben zuerst) nach `tmp_dev`
+fn draw(src: u64, sw: u32, sh: u32, dw: u32, dh: u32) bool {
+    const need = @as(usize, dw * 4) * dh;
+    if (tmp_bytes < need) {
+        if (tmp_dev != 0) _ = G.drv.cuMemFreeAsync(tmp_dev, G.stream);
+        tmp_dev = 0;
+        tmp_bytes = 0;
+        if (!ok(G.drv.cuMemAllocAsync(&tmp_dev, need, G.stream), "Ausgabepuffer")) return false;
+        tmp_bytes = need;
+    }
+    var a = .{ src, sw, sh, tmp_dev, dw, dh, dw * 4 };
+    var args: [7]?*anyopaque = undefined;
+    inline for (0..7) |i| args[i] = @ptrCast(&a[i]);
+    return launch(G.k_present, (dw + 15) / 16, (dh + 15) / 16, 16, 16, &args, "Ausgabe") == 0;
+}
+
+/// Windows: das Bild geht über GDI ins Fenster, wie unter Wayland um ein Bild versetzt
+const Window = struct {
+    const Header = extern struct { size: u32 = 40, width: i32, height: i32, planes: u16 = 1, bits: u16 = 32, rest: [6]u32 = @splat(0) };
+    const Rect = extern struct { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 };
+    extern "user32" fn GetDC(*anyopaque) callconv(.winapi) ?*anyopaque;
+    extern "user32" fn ReleaseDC(*anyopaque, *anyopaque) callconv(.winapi) c_int;
+    extern "user32" fn GetClientRect(*anyopaque, *Rect) callconv(.winapi) c_int;
+    extern "gdi32" fn StretchDIBits(*anyopaque, i32, i32, i32, i32, i32, i32, i32, i32, *const anyopaque, *const Header, u32, u32) callconv(.winapi) c_int;
+    extern "dwmapi" fn DwmFlush() callconv(.winapi) c_long;
+
+    var mem: [2]?*anyopaque = @splat(null);
+    var bytes: usize = 0;
+    var turn: usize = 0;
+    var waiting: u64 = 0;
+    var size: [2]u32 = undefined; // des wartenden Bildes
+
+    fn show(window: *anyopaque, vsync: bool) bool {
+        if (waiting == 0) return true;
+        const done = pyd_event_wait(waiting, 1) == 1;
+        pyd_event_free(waiting);
+        waiting = 0;
+        if (!done) return false;
+        var r = Rect{};
+        if (GetClientRect(window, &r) == 0 or r.right <= 0 or r.bottom <= 0) return true; // verkleinert
+        const dc = GetDC(window) orelse return true;
+        defer _ = ReleaseDC(window, dc);
+        if (vsync) _ = DwmFlush();
+        const w: i32 = @intCast(size[0]);
+        const h: i32 = @intCast(size[1]);
+        _ = StretchDIBits(dc, 0, 0, r.right, r.bottom, 0, 0, w, h, mem[turn].?, &.{ .width = w, .height = -h }, 0, 0x00CC0020);
+        return true;
+    }
+    fn present(window: *anyopaque, src: u64, sw: u32, sh: u32, dw: u32, dh: u32, vsync: bool) bool {
+        if (!show(window, vsync)) return false;
+        const need = @as(usize, dw * 4) * dh;
+        if (bytes < need) {
+            for (&mem) |*m| {
+                if (m.*) |p| _ = G.drv.cuMemFreeHost(p);
+                m.* = null;
+            }
+            bytes = 0;
+            for (&mem) |*m| if (!ok(G.drv.cuMemHostAlloc(m, need, 0), "Fensterpuffer")) return false;
+            bytes = need;
+        }
+        if (!draw(src, sw, sh, dw, dh)) return false;
+        clockStop();
+        turn ^= 1;
+        const drawn = pyd_event_record();
+        if (drawn == 0) return false;
+        defer pyd_event_free(drawn);
+        if (!ok(G.drv.cuStreamWaitEvent(G.copies, @ptrFromInt(drawn), 0), "Ausgabe")) return false;
+        if (!ok(G.drv.cuMemcpyDtoHAsync_v2(mem[turn].?, tmp_dev, need, G.copies), "Ausgabe")) return false;
+        waiting = recordIn(G.copies);
+        size = .{ dw, dh };
+        return waiting != 0;
+    }
+};
+/// Wie `pyd_present`, für ein Fenster von Windows (HWND)
+export fn pyd_present_window(window: ?*anyopaque, src: u64, sw: u32, sh: u32, dw: u32, dh: u32, vsync: i32) i32 {
+    if (comptime builtin.os.tag != .windows) return -1;
+    bind();
+    if (dw == 0 or dh == 0) return 0;
+    return if (Window.present(window orelse return -1, src, sw, sh, dw, dh, vsync != 0)) 0 else -1;
+}
+
 /// Das eingereihte Bild an den Compositor geben (wartet nur auf dessen Ereignis)
 fn commitPending() void {
     const k = O.pending;
@@ -650,14 +726,11 @@ fn commitPending() void {
     _ = O.c.display_flush(O.display);
 }
 
+/// Minecraft-Ziel (RGBA8, unten zuerst, sw x sh) in einem dw x dh großen
+/// Fensterpuffer anzeigen. vsync: auf den Frame-Callback des Compositors warten.
 export fn pyd_present(src: u64, sw: u32, sh: u32, dw: u32, dh: u32, vsync: i32) i32 {
     bind();
-    // Windows: Ausgabe per SDL-Oberfläche auf Java-Seite; dieser
-    // Wayland-shm-Pfad existiert dort nicht.
-    if (comptime builtin.os.tag == .windows) {
-        setError("Anzeige auf Windows nur über SDL-Oberfläche (Java)", .{});
-        return -1;
-    }
+    if (comptime builtin.os.tag == .windows) return -1;
     if (!O.ready or dw == 0 or dh == 0) return -1;
     resize(dw, dh) catch |e| {
         setError("Fensterpuffer: {s}", .{@errorName(e)});
@@ -691,26 +764,15 @@ export fn pyd_present(src: u64, sw: u32, sh: u32, dw: u32, dh: u32, vsync: i32) 
         return 0;
     }
     const one = std.mem.alignForward(usize, @as(usize, dw * 4) * dh, std.heap.page_size_min);
-    var dst: u64 = undefined;
     // erst in den Grafikspeicher: schriebe der Kernel selbst über PCIe, hielte er so lange die Rechenkerne besetzt
-    const need = @as(usize, dw * 4) * dh;
-    if (tmp_bytes < need) {
-        if (tmp_dev != 0) _ = G.drv.cuMemFreeAsync(tmp_dev, G.stream);
-        if (!ok(G.drv.cuMemAllocAsync(&tmp_dev, need, G.stream), "Ausgabepuffer")) return -1;
-        tmp_bytes = need;
-    }
-    dst = tmp_dev;
-    var a = .{ src, sw, sh, dst, dw, dh, dw * 4 };
-    var args: [7]?*anyopaque = undefined;
-    inline for (0..7) |i| args[i] = @ptrCast(&a[i]);
-    if (launch(G.k_present, (dw + 15) / 16, (dh + 15) / 16, 16, 16, &args, "Ausgabe") != 0) return -1;
+    if (!draw(src, sw, sh, dw, dh)) return -1;
     clockStop();
     // die Kopiereinheit überträgt, während die Karte schon weiterrechnet
     const drawn = pyd_event_record();
     if (drawn == 0) return -1;
     defer pyd_event_free(drawn);
     if (!ok(G.drv.cuStreamWaitEvent(G.copies, @ptrFromInt(drawn), 0), "Ausgabe")) return -1;
-    if (!ok(G.drv.cuMemcpyDtoHAsync_v2(O.mem.ptr + one * k, dst, @as(usize, dw * 4) * dh, G.copies), "Ausgabe")) return -1;
+    if (!ok(G.drv.cuMemcpyDtoHAsync_v2(O.mem.ptr + one * k, tmp_dev, @as(usize, dw * 4) * dh, G.copies), "Ausgabe")) return -1;
     O.pending_ev = recordIn(G.copies);
     O.pending = k;
     O.pending_w = dw;

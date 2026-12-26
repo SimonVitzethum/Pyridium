@@ -4,13 +4,13 @@
 
 const std = @import("std");
 const p = @import("pyrit");
-const c = std.c;
+const files = @import("files.zig");
 const Allocator = std.mem.Allocator;
 const Cache = @This();
 
 const version = 2;
 const magic: u64 = 0x646c_6566_7472_6970; // "pirtfeld"
-const page = std.heap.page_size_min;
+const page = files.page;
 
 /// Gepackter Abschnitt; leer: Luft
 pub const Data = struct {
@@ -63,7 +63,7 @@ pub fn at(s: *Cache, gpa: Allocator, folder: []const u8, roof: bool) !void {
 }
 /// Gibt die Dateien her
 pub fn forget(s: *Cache) void {
-    for (s.maps.items) |m| _ = c.munmap(@constCast(m.ptr), m.len);
+    for (s.maps.items) |m| files.unmap(m);
     s.maps.clearRetainingCapacity();
 }
 pub fn close(s: *Cache, gpa: Allocator) void {
@@ -82,22 +82,13 @@ pub fn key(s: *const Cache, regions: []const u8, r: [2]i32) u64 {
         var x = r[0] - 1;
         while (x <= r[0] + 1) : (x += 1) {
             var path: [4200]u8 = undefined;
-            var stamp: [3]i64 = @splat(-1); // Zeit und Größe
-            if (std.fmt.bufPrintSentinel(&path, "{s}/r.{d}.{d}.mca", .{ regions, x, z }, 0)) |text| {
-                stamp = regionStamp(text);
-            } else |_| {}
+            const none: [3]i64 = @splat(-1);
+            const stamp = if (std.fmt.bufPrintSentinel(&path, "{s}/r.{d}.{d}.mca", .{ regions, x, z }, 0)) |text| files.stamp(text) orelse none else |_| none;
             h.update(std.mem.asBytes(&stamp));
         }
     }
     return h.final();
 }
-fn regionStamp(file: [*:0]const u8) [3]i64 {
-    var st: std.os.linux.Statx = undefined;
-    const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, file, 0, .{ .MTIME = true, .SIZE = true }, &st);
-    if (@as(isize, @bitCast(rc)) < 0) return @splat(-1);
-    return .{ @intCast(st.mtime.sec), st.mtime.nsec, @bitCast(st.size) };
-}
-
 fn name(s: *const Cache, buf: []u8, r: [2]i32, end: []const u8) ![:0]u8 {
     return std.fmt.bufPrintSentinel(buf, "{s}/r.{d}.{d}.feld{s}", .{ s.folder, r[0], r[1], end }, 0);
 }
@@ -114,51 +105,66 @@ pub fn store(s: *Cache, gpa: Allocator, r: [2]i32, k: u64, made: []const Made, l
         e.* = .{ .at = m.at, .len = @intCast(m.data.bytes.len), .from = n };
         n += std.mem.alignForward(u64, m.data.bytes.len, 8);
     }
-    const f = c.fopen(part, "wb") orelse return error.CannotWrite;
+    const f = files.File.create(part) orelse return error.CannotWrite;
+    errdefer files.remove(part);
     {
-        errdefer _ = c.unlink(part);
-        errdefer _ = c.fclose(f);
+        defer f.close();
+        var out = Out{ .f = f };
         const head = Head{ .key = k, .entries = @intCast(made.len), .lamps = @intCast(lamps.len), .bytes = n };
-        try put(f, std.mem.asBytes(&head));
-        try put(f, std.mem.sliceAsBytes(entries));
-        const l = std.mem.sliceAsBytes(lamps);
-        try put(f, l);
-        try put(f, zeros[0 .. std.mem.alignForward(usize, l.len, 8) - l.len]);
-        for (made) |m| {
-            try put(f, m.data.bytes);
-            try put(f, zeros[0 .. std.mem.alignForward(usize, m.data.bytes.len, 8) - m.data.bytes.len]);
+        try out.put(std.mem.asBytes(&head));
+        try out.put(std.mem.sliceAsBytes(entries));
+        try out.put(std.mem.sliceAsBytes(lamps));
+        for (made) |m| try out.put(m.data.bytes);
+        try out.flush();
+    }
+    if (!files.replace(part, path)) return error.CannotWrite;
+}
+/// Schreibt alles auf Vielfache von acht Bytes hintereinander
+const Out = struct {
+    f: files.File,
+    at: u64 = 0,
+    n: usize = 0,
+    buf: [1 << 16]u8 = undefined,
+
+    fn put(o: *Out, x: []const u8) !void {
+        const whole = std.mem.alignForward(usize, x.len, 8);
+        if (o.n + whole > o.buf.len) try o.flush();
+        if (whole > o.buf.len) {
+            if (!o.f.write(x, o.at)) return error.CannotWrite;
+            o.at += x.len;
+            @memset(o.buf[0 .. whole - x.len], 0);
+        } else {
+            @memcpy(o.buf[o.n..][0..x.len], x);
+            @memset(o.buf[o.n + x.len .. o.n + whole], 0);
+            o.n += whole;
+            return;
         }
+        o.n = whole - x.len;
     }
-    if (c.fclose(f) != 0 or c.rename(part, path) != 0) {
-        _ = c.unlink(part);
-        return error.CannotWrite;
+    fn flush(o: *Out) !void {
+        if (!o.f.write(o.buf[0..o.n], o.at)) return error.CannotWrite;
+        o.at += o.n;
+        o.n = 0;
     }
-}
-const zeros: [8]u8 = @splat(0);
-fn put(f: *c.FILE, x: []const u8) !void {
-    if (x.len != 0 and c.fwrite(x.ptr, 1, x.len, f) != x.len) return error.CannotWrite;
-}
+};
 
 /// Null, wenn es die Datei nicht gibt oder sie nicht mehr passt. Was sie liefert, gilt bis `forget`
 pub fn load(s: *Cache, gpa: Allocator, r: [2]i32, k: u64) !?File {
     var a: [4200]u8 = undefined;
     const path = try s.name(&a, r, "");
-    const fd = c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-    if (fd < 0) return null;
-    defer _ = c.close(fd);
-    const size: usize = std.math.cast(usize, c.lseek(fd, 0, c.SEEK.END)) orelse return null;
+    const disk = files.File.open(path) orelse return null;
+    defer disk.close();
+    const size: usize = @intCast(disk.length() orelse return null);
     if (size < @sizeOf(Head)) return null;
-    const got = c.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
-    if (got == c.MAP_FAILED) return null;
-    const m: []align(page) const u8 = @as([*]align(page) const u8, @ptrCast(@alignCast(got)))[0..size];
+    const m = files.map(disk, size) orelse return null;
     const f = check(m, k) orelse {
-        _ = c.munmap(@constCast(m.ptr), m.len);
+        files.unmap(m);
         return null;
     };
     while (!s.lock.tryLock()) std.Thread.yield() catch {};
     defer s.lock.unlock();
     s.maps.append(gpa, m) catch |e| {
-        _ = c.munmap(@constCast(m.ptr), m.len);
+        files.unmap(m);
         return e;
     };
     _ = s.hits.fetchAdd(1, .monotonic);
@@ -203,8 +209,8 @@ test "Schreiben, Lesen, veraltet, abgeschnitten" {
     var path: [4200]u8 = undefined;
     const file = try s.name(&path, .{ 0, -1 }, "");
     s.forget();
-    const fd = c.open(file, .{ .ACCMODE = .RDWR });
-    defer _ = c.close(fd);
-    try std.testing.expect(c.ftruncate(fd, 60) == 0);
+    const cut = files.File.alone(file).?;
+    try std.testing.expect(cut.cut(60));
+    cut.close();
     try std.testing.expect(try s.load(gpa, .{ 0, -1 }, 42) == null);
 }

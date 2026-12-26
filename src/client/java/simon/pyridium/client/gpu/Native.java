@@ -20,14 +20,14 @@ import java.nio.file.StandardCopyOption;
 public final class Native {
 	private static final ValueLayout.OfLong L = ValueLayout.JAVA_LONG;
 	private static final ValueLayout.OfInt I = ValueLayout.JAVA_INT;
-	/** true auf Windows (pyridium.dll statt libpyridium.so, SDL- statt Wayland-Ausgabe). */
+	/** true auf Windows (pyridium.dll statt libpyridium.so, GDI- statt Wayland-Ausgabe). */
 	public static final boolean WINDOWS = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win");
 
     private static SymbolLookup lib;
 	private static final Linker LINKER = Linker.nativeLinker();
 
 	private static MethodHandle hInit, hError, hAlloc, hFree, hUpload, hUpload2d, hDownload2d, hCopy, hCopy2d, hSync, hFill,
-		hComposite, hPresentInit, hPresent, hMemInfo, hDeviceName, hWorldImage, hStream, hGuiTime, hEvRecord, hEvWait, hEvFree;
+		hComposite, hPresentInit, hPresent, hPresentWindow, hMemInfo, hDeviceName, hWorldImage, hStream, hGuiTime, hEvRecord, hEvWait, hEvFree;
 
 	private Native() {
 	}
@@ -52,6 +52,7 @@ public final class Native {
 		hComposite = fn("pyd_composite", FunctionDescriptor.of(I, L, I, I, L, I, L, I, L));
 		hPresentInit = fn("pyd_present_init", FunctionDescriptor.of(I, L, L));
 		hPresent = fn("pyd_present", FunctionDescriptor.of(I, L, I, I, I, I, I));
+		hPresentWindow = fn("pyd_present_window", FunctionDescriptor.of(I, L, L, I, I, I, I, I));
 		hGuiTime = fn("pyd_gui_time", FunctionDescriptor.ofVoid(L));
 		hStream = fn("pyd_stream", FunctionDescriptor.of(L));
 		hWorldImage = fn("pyd_world_image", FunctionDescriptor.of(I, L, L, I, I));
@@ -247,6 +248,15 @@ public final class Native {
 	public static int present(long src, int sw, int sh, int dw, int dh, boolean vsync) {
 		try {
 			return (int)hPresent.invokeExact(src, sw, sh, dw, dh, vsync ? 1 : 0);
+		} catch (Throwable t) {
+			throw wrap(t);
+		}
+	}
+
+	/** Windows: wie present, in das Fenster mit diesem HWND */
+	public static int presentWindow(long window, long src, int sw, int sh, int dw, int dh, boolean vsync) {
+		try {
+			return (int)hPresentWindow.invokeExact(window, src, sw, sh, dw, dh, vsync ? 1 : 0);
 		} catch (Throwable t) {
 			throw wrap(t);
 		}

@@ -16,8 +16,8 @@ Pyrit (`native/renderer`), an engine written in Zig and hand-written PTX (CUDA +
 
 ## Requirements
 
-Linux x86_64, NVIDIA RTX GPU with a current driver, JDK 25, Zig 0.17.1, Minecraft 26.3, Fabric Loader 0.19.5.
-Neither the CUDA toolkit nor the OptiX SDK is needed. There is no Windows build at the moment.
+Linux (Wayland) or Windows, x86_64 with AVX2, NVIDIA RTX GPU with a current driver, JDK 25, Zig 0.17.1, Minecraft 26.3, Fabric Loader 0.19.5.
+Neither the CUDA toolkit nor the OptiX SDK is needed. One jar holds the libraries for both systems; the Windows ones are cross-compiled on Linux and tested under Wine only.
 
 ## Build, run, test
 

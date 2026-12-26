@@ -1,0 +1,225 @@
+//! Dateien, wie Welt und Zwischenspeicher sie brauchen: lesen und schreiben an einer Stelle, einblenden,
+//! ersetzen. Namen sind UTF-8. Andere dürfen jede Datei nebenher lesen, schreiben und löschen.
+
+const std = @import("std");
+const c = std.c;
+const windows = @import("builtin").os.tag == .windows;
+
+const w = struct {
+    const Handle = *anyopaque;
+    const invalid: usize = std.math.maxInt(usize);
+    const Overlapped = extern struct { internal: usize = 0, internal_high: usize = 0, from: u64, event: ?Handle = null };
+    const Attributes = extern struct { attributes: u32, created: [2]u32, read: [2]u32, written: [2]u32, size_high: u32, size_low: u32 };
+    extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?Handle) callconv(.winapi) usize;
+    extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) c_int;
+    extern "kernel32" fn ReadFile(Handle, [*]u8, u32, *u32, ?*Overlapped) callconv(.winapi) c_int;
+    extern "kernel32" fn WriteFile(Handle, [*]const u8, u32, *u32, ?*Overlapped) callconv(.winapi) c_int;
+    extern "kernel32" fn SetFilePointerEx(Handle, i64, ?*i64, u32) callconv(.winapi) c_int;
+    extern "kernel32" fn SetEndOfFile(Handle) callconv(.winapi) c_int;
+    extern "kernel32" fn GetFileSizeEx(Handle, *i64) callconv(.winapi) c_int;
+    extern "kernel32" fn GetFileAttributesExW([*:0]const u16, u32, *Attributes) callconv(.winapi) c_int;
+    extern "kernel32" fn MoveFileExW([*:0]const u16, [*:0]const u16, u32) callconv(.winapi) c_int;
+    extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.winapi) c_int;
+    extern "kernel32" fn CreateFileMappingW(Handle, ?*anyopaque, u32, u32, u32, ?[*:0]const u16) callconv(.winapi) ?Handle;
+    extern "kernel32" fn MapViewOfFile(Handle, u32, u32, u32, usize) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn UnmapViewOfFile(*const anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn GetSystemTimeAsFileTime(*u64) callconv(.winapi) void;
+    extern "kernel32" fn QueryPerformanceFrequency(*i64) callconv(.winapi) c_int;
+    extern "kernel32" fn QueryPerformanceCounter(*i64) callconv(.winapi) c_int;
+    extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
+
+    /// Der Name in UTF-16; null, wenn er zu lang oder kaputt ist
+    fn wide(buf: *[4200:0]u16, name: [:0]const u8) ?[*:0]const u16 {
+        if (name.len > buf.len) return null;
+        const n = std.unicode.utf8ToUtf16Le(buf, name) catch return null;
+        buf[n] = 0;
+        return buf;
+    }
+    fn open(name: [:0]const u8, access: u32, share: u32, how: u32) ?File {
+        var buf: [4200:0]u16 = undefined;
+        const h = CreateFileW(wide(&buf, name) orelse return null, access, share, null, how, 0x80, null);
+        return if (h == invalid) null else .{ .f = @ptrFromInt(h) };
+    }
+};
+
+pub const File = struct {
+    f: if (windows) w.Handle else c_int,
+
+    /// Zum Lesen; null, wenn es sie nicht gibt
+    pub fn open(name: [:0]const u8) ?File {
+        if (windows) return w.open(name, 0x8000_0000, 7, 3);
+        const f = c.open(name, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        return if (f < 0) null else .{ .f = f };
+    }
+    /// Zum Lesen und Schreiben, neu angelegt, wenn nötig; null auch, wenn sie schon jemand so geöffnet hat
+    pub fn alone(name: [:0]const u8) ?File {
+        if (windows) return w.open(name, 0xc000_0000, 0, 4);
+        const f = c.open(name, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(c.mode_t, 0o644));
+        if (f < 0) return null;
+        if (c.flock(f, 2 | 4) == 0) return .{ .f = f };
+        _ = c.close(f);
+        return null;
+    }
+    /// Leer zum Schreiben
+    pub fn create(name: [:0]const u8) ?File {
+        if (windows) return w.open(name, 0x4000_0000, 1, 2);
+        const f = c.open(name, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c.mode_t, 0o644));
+        return if (f < 0) null else .{ .f = f };
+    }
+    pub fn close(q: File) void {
+        _ = if (windows) w.CloseHandle(q.f) else c.close(q.f);
+    }
+    /// So viele Bytes wie da sind, höchstens `to.len`
+    pub fn read(q: File, to: []u8, from: u64) usize {
+        var n: usize = 0;
+        while (n < to.len) {
+            if (windows) {
+                var o = w.Overlapped{ .from = from + n };
+                var got: u32 = 0;
+                if (w.ReadFile(q.f, to.ptr + n, @intCast(@min(to.len - n, 1 << 30)), &got, &o) == 0 or got == 0) break;
+                n += got;
+            } else {
+                const got = c.pread(q.f, to.ptr + n, to.len - n, @intCast(from + n));
+                if (got <= 0) break;
+                n += @intCast(got);
+            }
+        }
+        return n;
+    }
+    pub fn write(q: File, x: []const u8, at: u64) bool {
+        var n: usize = 0;
+        while (n < x.len) {
+            if (windows) {
+                var o = w.Overlapped{ .from = at + n };
+                var put: u32 = 0;
+                if (w.WriteFile(q.f, x.ptr + n, @intCast(@min(x.len - n, 1 << 30)), &put, &o) == 0 or put == 0) return false;
+                n += put;
+            } else {
+                const put = c.pwrite(q.f, x.ptr + n, x.len - n, @intCast(at + n));
+                if (put <= 0) return false;
+                n += @intCast(put);
+            }
+        }
+        return true;
+    }
+    pub fn cut(q: File, size: u64) bool {
+        if (windows) return w.SetFilePointerEx(q.f, @intCast(size), null, 0) != 0 and w.SetEndOfFile(q.f) != 0;
+        return c.ftruncate(q.f, @intCast(size)) == 0;
+    }
+    pub fn length(q: File) ?u64 {
+        var n: i64 = -1;
+        if (windows) {
+            if (w.GetFileSizeEx(q.f, &n) == 0) return null;
+        } else n = c.lseek(q.f, 0, c.SEEK.END);
+        return if (n < 0) null else @intCast(n);
+    }
+};
+
+pub const page = std.heap.page_size_min;
+/// Blendet eine Datei zum Lesen ein; die Seiten gehören dem Dateispeicher des Systems
+pub fn map(q: File, size: usize) ?[]align(page) const u8 {
+    if (windows) {
+        const m = w.CreateFileMappingW(q.f, null, 2, 0, 0, null) orelse return null;
+        defer _ = w.CloseHandle(m);
+        return @as([*]align(page) const u8, @ptrCast(@alignCast(w.MapViewOfFile(m, 4, 0, 0, size) orelse return null)))[0..size];
+    }
+    const got = c.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, q.f, 0);
+    return if (got == c.MAP_FAILED) null else @as([*]align(page) const u8, @ptrCast(@alignCast(got)))[0..size];
+}
+pub fn unmap(m: []align(page) const u8) void {
+    _ = if (windows) w.UnmapViewOfFile(m.ptr) else c.munmap(@constCast(m.ptr), m.len);
+}
+
+/// Setzt `from` an die Stelle von `to`
+pub fn replace(from: [:0]const u8, to: [:0]const u8) bool {
+    if (!windows) return c.rename(from, to) == 0;
+    var a: [4200:0]u16 = undefined;
+    var b: [4200:0]u16 = undefined;
+    return w.MoveFileExW(w.wide(&a, from) orelse return false, w.wide(&b, to) orelse return false, 1) != 0;
+}
+pub fn remove(name: [:0]const u8) void {
+    if (!windows) {
+        _ = c.unlink(name);
+        return;
+    }
+    var a: [4200:0]u16 = undefined;
+    _ = w.DeleteFileW(w.wide(&a, name) orelse return);
+}
+
+/// Zeit der letzten Änderung und Größe; null, wenn es sie nicht gibt
+pub fn stamp(name: [:0]const u8) ?[3]i64 {
+    if (windows) {
+        var a: [4200:0]u16 = undefined;
+        var x: w.Attributes = undefined;
+        if (w.GetFileAttributesExW(w.wide(&a, name) orelse return null, 0, &x) == 0) return null;
+        return .{ x.written[1], x.written[0], @bitCast(@as(u64, x.size_high) << 32 | x.size_low) };
+    }
+    const l = std.os.linux;
+    var st: l.Statx = undefined;
+    if (@as(isize, @bitCast(l.statx(l.AT.FDCWD, name, 0, .{ .MTIME = true, .SIZE = true }, &st))) < 0) return null;
+    return .{ @intCast(st.mtime.sec), st.mtime.nsec, @bitCast(st.size) };
+}
+
+/// Millisekunden einer Uhr, die nie springt
+pub fn now() f64 {
+    if (windows) {
+        var f: i64 = 1;
+        var t: i64 = 0;
+        _ = w.QueryPerformanceFrequency(&f);
+        _ = w.QueryPerformanceCounter(&t);
+        return @as(f64, @floatFromInt(t)) * 1e3 / @as(f64, @floatFromInt(f));
+    }
+    var t: c.timespec = undefined;
+    _ = c.clock_gettime(.MONOTONIC, &t);
+    return @as(f64, @floatFromInt(t.sec)) * 1e3 + @as(f64, @floatFromInt(t.nsec)) * 1e-6;
+}
+/// Eine Zahl, die bei jedem Aufruf anders ist
+pub fn chance() u64 {
+    if (windows) {
+        var t: u64 = 0;
+        var n: i64 = 0;
+        w.GetSystemTimeAsFileTime(&t);
+        _ = w.QueryPerformanceCounter(&n);
+        return std.hash.Wyhash.hash(@bitCast(n), std.mem.asBytes(&t));
+    }
+    var t: c.timespec = undefined;
+    _ = c.clock_gettime(.REALTIME, &t);
+    return std.hash.Wyhash.hash(@bitCast(@as(i64, t.nsec)), std.mem.asBytes(&t.sec));
+}
+pub fn sleep(ms: u32) void {
+    if (windows) return w.Sleep(ms);
+    _ = c.nanosleep(&.{ .sec = 0, .nsec = @as(i64, ms) * 1_000_000 }, null);
+}
+
+test "schreiben, ersetzen, einblenden, kürzen" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var x: [256]u8 = undefined;
+    var y: [256]u8 = undefined;
+    const a = try std.fmt.bufPrintSentinel(&x, ".zig-cache/tmp/{s}/ä b", .{tmp.sub_path}, 0);
+    const b = try std.fmt.bufPrintSentinel(&y, ".zig-cache/tmp/{s}/ö", .{tmp.sub_path}, 0);
+    try std.testing.expect(stamp(a) == null and File.open(a) == null);
+    for ([_][]const u8{ "alt", "neuer" }) |text| {
+        const f = File.create(a).?;
+        try std.testing.expect(f.write(text, 0));
+        f.close();
+        try std.testing.expect(replace(a, b));
+    }
+    try std.testing.expect(stamp(a) == null);
+    try std.testing.expectEqual(5, stamp(b).?[2]);
+    {
+        const f = File.open(b).?;
+        defer f.close();
+        const m = map(f, 5).?;
+        defer unmap(m);
+        try std.testing.expectEqualStrings("neuer", m);
+    }
+    const f = File.alone(b).?;
+    try std.testing.expect(File.alone(b) == null);
+    var got: [8]u8 = undefined;
+    try std.testing.expectEqual(4, f.read(&got, 1));
+    try std.testing.expect(f.cut(2) and f.length().? == 2);
+    f.close();
+    remove(b);
+    try std.testing.expect(stamp(b) == null);
+}
