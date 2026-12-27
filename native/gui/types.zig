@@ -39,9 +39,20 @@ pub const mode_text_gray: u32 = 3;
 /// Atlas: Textur kopieren / zwei Bilder überblenden (color[0] = Textur 2 + 1, color[1] = f32-Anteil)
 pub const mode_copy: u32 = 4;
 pub const mode_interp: u32 = 5;
+/// Masken: nur die Deckung der Textur (volle bleibt weg) / die Eckfarbe, auch mit Alpha 0
+pub const mode_coverage: u32 = 6;
+pub const mode_raw: u32 = 7;
+/// Graustufen, auch im Alpha
+pub const mode_gray: u32 = 8;
+/// Bild auf Hintergrund unter Umriss: color[0] färbt den Hintergrund, color[1] = Textur des Bilds + 1 und
+/// darüber die des Umrisses + 1, color[2] färbt den Umriss (Alpha 0: keiner), color[3] alles.
+/// Die UV des Bilds stehen im folgenden Sprite, das selbst leer ist.
+pub const mode_icon: u32 = 9;
 
 pub const blend_enable: u32 = 1 << 22;
 pub const sprite_rect: u32 = 1;
+/// Dreieck aus den ersten drei Ecken
+pub const sprite_tri: u32 = 2;
 
 comptime {
     if (@sizeOf(Sprite) != 112) @compileError("Sprite-Layout");

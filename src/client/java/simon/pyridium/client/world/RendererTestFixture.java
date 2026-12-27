@@ -49,7 +49,32 @@ public final class RendererTestFixture {
 				mc.options.setCameraType(net.minecraft.client.CameraType.valueOf(command.substring(6)));
 				continue;
 			}
+			if (command.startsWith("taste ")) { // Taste nach (einem Teil) ihres Namens drücken
+				for (var k : mc.options.keyMappings) {
+					if (k.getName().contains(command.substring(6))) {
+						LOGGER.info("Pyridium: Test: Taste {}", k.getName());
+						mc.gui.setScreen(null);
+						press(mc, com.mojang.blaze3d.platform.InputConstants.getKey(k.saveString()).getValue());
+						break;
+					}
+				}
+				continue;
+			}
+			if (command.equals("tasten")) {
+				for (var k : mc.options.keyMappings) LOGGER.info("Pyridium: Test: Taste {} {}", k.getName(), k.saveString());
+				continue;
+			}
 			server.execute(() -> server.getCommands().performPrefixedCommand(server.createCommandSourceStack(), command));
+		}
+	}
+
+	private static void press(Minecraft mc, int key) {
+		try {
+			var on = net.minecraft.client.KeyboardHandler.class.getDeclaredMethod("keyPress", long.class, int.class, net.minecraft.client.input.KeyEvent.class);
+			on.setAccessible(true);
+			for (int action = 1; action >= 0; action--) on.invoke(mc.keyboardHandler, mc.getWindow().handle(), action, new net.minecraft.client.input.KeyEvent(key, 0, 0, false));
+		} catch (ReflectiveOperationException e) {
+			LOGGER.error("Pyridium: Test: Taste", e);
 		}
 	}
 }
