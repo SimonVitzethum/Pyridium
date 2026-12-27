@@ -19,7 +19,7 @@ import java.util.Map;
  * Pyrit, der Rest wird ausgelassen.
  */
 public class PydPipeline implements BackendRenderPipeline {
-	public enum Kind { COLOR, TEX, TEXT, TEXT_GRAY, ITEM, SPRITE_BLIT, SPRITE_INTERP, COVERAGE, RAW, GRAY, ICON, SKIP }
+	public enum Kind { COLOR, TEX, TEXT, TEXT_GRAY, ITEM, ENTITY, SPRITE_BLIT, SPRITE_INTERP, COVERAGE, RAW, GRAY, ICON, SKIP }
 
 	public final BackendRenderPipeline.CreateInfo info;
 	public final Kind kind;
@@ -156,6 +156,8 @@ public class PydPipeline implements BackendRenderPipeline {
 			} else if (f.equals("core/item") && uo >= 0 && si >= 0 && co >= 0) {
 				// GUI-Items (Atlas der Gegenstaende): Modell-Vierecke als Sprites, flaechig beleuchtet
 				k = Kind.ITEM;
+			} else if (f.equals("core/entity") && uo >= 0 && si >= 0 && co >= 0) {
+				k = Kind.ENTITY; // Figuren in Menüs; die der Welt zeichnet Pyrit
 			} else if (f.equals("core/text") && uo >= 0 && si >= 0 && pn.startsWith("pipeline/gui_text")) {
 				k = pn.contains("grayscale") ? Kind.TEXT_GRAY : Kind.TEXT;
 			}

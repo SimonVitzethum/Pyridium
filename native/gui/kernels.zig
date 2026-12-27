@@ -197,6 +197,19 @@ inline fn mix4(v: *const [4]f32, w: *const [4]f32) f32 {
     return v[0] * w[0] + v[1] * w[1] + v[2] * w[2] + v[3] * w[3];
 }
 
+fn passes(how: u32, z: f32, old: f32) bool {
+    return switch (how) {
+        1 => z < old,
+        2 => z <= old,
+        3 => z == old,
+        4 => z != old,
+        5 => z >= old,
+        6 => z > old,
+        7 => false,
+        else => true,
+    };
+}
+
 /// `top` über `under`, beide mit vorab multipliziertem Alpha
 fn over(top: [4]f32, under: [4]f32) [4]f32 {
     var r: [4]f32 = undefined;
@@ -242,6 +255,8 @@ export fn pyd_k_composite(
     rx1: i32,
     ry1: i32,
     tile: u32,
+    depth: u64,
+    depth_step: u32,
 ) callconv(kernel) void {
     const ax: u32 = @workGroupId(0) * 16 + @workItemId(0);
     const ay: u32 = @workGroupId(1) * 16 + @workItemId(1);
@@ -256,6 +271,10 @@ export fn pyd_k_composite(
     const pix: *u32 = @ptrFromInt(target + (@as(u64, @intCast(py)) * tw + @as(u64, @intCast(px))) * 4);
     var dst: [4]f32 = unpack(pix.*);
     var dirty = false;
+    const deep: *f32 = @ptrFromInt(if (depth != 0) depth + (@as(u64, @intCast(py)) * tw + @as(u64, @intCast(px))) * depth_step else 4);
+    var near: f32 = 0;
+    var known = false;
+    var nearer = false;
     const fx: f32 = @as(f32, @floatFromInt(px)) + 0.5;
     const fy: f32 = @as(f32, @floatFromInt(py)) + 0.5;
     while (at < end) : (at += 1) {
@@ -282,6 +301,16 @@ export fn pyd_k_composite(
         const w1 = w[1];
         const w2 = w[2];
         const w3 = w[3];
+        var z: f32 = 0;
+        var writes = false;
+        if (s.flags & t.sprite_deep != 0 and depth != 0) {
+            const more = &sprites[list[at] + 1];
+            z = mix4(&more.x, &w);
+            if (!known) near = deep.*;
+            known = true;
+            if (!passes(more.mode, z, near)) continue;
+            writes = more.tex != 0;
+        }
         if (s.mode == t.mode_icon) {
             dst = blend(s.blend, icon(s, &sprites[list[at] + 1], texs, &w), dst);
             dirty = true;
@@ -330,7 +359,12 @@ export fn pyd_k_composite(
         }
         dst = blend(s.blend, col, dst);
         dirty = true;
+        if (writes) {
+            near = z;
+            nearer = true;
+        }
     }
+    if (nearer) deep.* = near;
     if (dirty) pix.* = pack(dst);
 }
 

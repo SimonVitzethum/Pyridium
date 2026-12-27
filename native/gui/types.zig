@@ -53,6 +53,9 @@ pub const blend_enable: u32 = 1 << 22;
 pub const sprite_rect: u32 = 1;
 /// Dreieck aus den ersten drei Ecken
 pub const sprite_tri: u32 = 2;
+/// Gegen den Tiefenpuffer prüfen. Im folgenden, selbst leeren Sprite stehen die Tiefen der Ecken (x), der Vergleich
+/// (mode, wie CompareOp) und ob geschrieben wird (tex).
+pub const sprite_deep: u32 = 4;
 
 comptime {
     if (@sizeOf(Sprite) != 112) @compileError("Sprite-Layout");

@@ -49,7 +49,7 @@ public final class Native {
 		hCopy2d = fn("pyd_copy2d", FunctionDescriptor.of(I, L, L, L, L, L, L));
 		hSync = fn("pyd_sync", FunctionDescriptor.of(I));
 		hFill = fn("pyd_fill", FunctionDescriptor.of(I, L, I, I, I, I, I, I, L));
-		hComposite = fn("pyd_composite", FunctionDescriptor.of(I, L, I, I, L, I, L, I, L));
+		hComposite = fn("pyd_composite", FunctionDescriptor.of(I, L, I, I, L, I, L, I, L, L, I));
 		hPresentInit = fn("pyd_present_init", FunctionDescriptor.of(I, L, L));
 		hPresent = fn("pyd_present", FunctionDescriptor.of(I, L, I, I, I, I, I));
 		hPresentWindow = fn("pyd_present_window", FunctionDescriptor.of(I, L, L, I, I, I, I, I));
@@ -229,9 +229,9 @@ public final class Native {
 		}
 	}
 
-	public static void composite(long target, int tw, int th, long sprites, int count, long texs, int ntex, long region) {
+	public static void composite(long target, int tw, int th, long sprites, int count, long texs, int ntex, long region, long depth, int depthStep) {
 		try {
-			check((int)hComposite.invokeExact(target, tw, th, sprites, count, texs, ntex, region), "composite");
+			check((int)hComposite.invokeExact(target, tw, th, sprites, count, texs, ntex, region, depth, depthStep), "composite");
 		} catch (Throwable t) {
 			throw wrap(t);
 		}

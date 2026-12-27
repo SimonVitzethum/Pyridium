@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.GpuQueryPool;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
+import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.textures.AddressMode;
@@ -38,6 +39,8 @@ public class PydRenderPass implements RenderPassBackend {
 
 	private final @Nullable PydTexture color;
 	private final long colorPtr;
+	private long depthPtr;
+	private int depthStep;
 	private final int tw, th;
 	private final int areaX, areaY, areaW, areaH;
 	private int scX, scY, scW, scH;
@@ -81,7 +84,16 @@ public class PydRenderPass implements RenderPassBackend {
 		this.areaY = ra.y();
 		this.areaW = ra.width();
 		this.areaH = ra.height();
+		this.depth(d.depthAttachment() != null ? (PydTextureView)d.depthAttachment().textureView() : null);
 		this.disableScissor();
+	}
+
+	private void depth(@Nullable PydTextureView view) {
+		PydTexture t = view != null ? view.pyd() : null;
+		boolean fits = t != null && (t.getFormat() == GpuFormat.D32_FLOAT || t.getFormat() == GpuFormat.D32_FLOAT_S8_UINT)
+			&& view.baseMipLevel() == 0 && t.getWidth(0) == this.tw && t.getHeight(0) == this.th;
+		this.depthPtr = fits ? t.ptr : 0L;
+		this.depthStep = fits ? t.bpp : 0;
 	}
 
 	private static PydTexture c(PydTextureView v) {
@@ -154,6 +166,7 @@ public class PydRenderPass implements RenderPassBackend {
 		if (p.kind == PydPipeline.Kind.SPRITE_BLIT || p.kind == PydPipeline.Kind.SPRITE_INTERP) {
 			return this.uniforms[p.animIndex] instanceof GpuBufferSlice;
 		}
+		if (p.kind == PydPipeline.Kind.ENTITY && this.depthPtr == 0L) return false;
 		return this.vertex[0] != null && this.uniforms[p.projIndex] instanceof GpuBufferSlice;
 	}
 
@@ -285,6 +298,9 @@ public class PydRenderPass implements RenderPassBackend {
 			sprites = MemoryUtil.memRealloc(sprites, sprites.capacity() * 2);
 		}
 		long s = MemoryUtil.memAddress(sprites) + (long)this.count * SPRITE;
+		boolean solid = p.kind == PydPipeline.Kind.ITEM || p.kind == PydPipeline.Kind.ENTITY;
+		DepthStencilState ds = p.info.depthStencilState();
+		boolean deep = solid && this.depthPtr != 0L && ds != null;
 		float minx = Float.MAX_VALUE, miny = Float.MAX_VALUE, maxx = -Float.MAX_VALUE, maxy = -Float.MAX_VALUE;
 		for (int k = 0; k < 4; k++) {
 			long vp = vbase + (long)vs[k] * stride;
@@ -300,6 +316,7 @@ public class PydRenderPass implements RenderPassBackend {
 			}
 			float px = (cx / cw * 0.5f + 0.5f) * this.tw;
 			float py = (cy / cw * 0.5f + 0.5f) * this.th;
+			if (deep) MemoryUtil.memPutFloat(s + SPRITE + 4L * k, (m[2] * x + m[6] * y + m[10] * z + m[14]) / cw);
 			MemoryUtil.memPutFloat(s + 4L * k, px);
 			MemoryUtil.memPutFloat(s + 16 + 4L * k, py);
 			minx = Math.min(minx, px);
@@ -314,20 +331,18 @@ public class PydRenderPass implements RenderPassBackend {
 			MemoryUtil.memPutFloat(s + 32 + 4L * k, u);
 			MemoryUtil.memPutFloat(s + 48 + 4L * k, v);
 			int col = p.colorOffset >= 0 ? MemoryUtil.memGetInt(vp + p.colorOffset) : 0xffffffff;
-			if (p.kind == PydPipeline.Kind.ITEM) {
-				col = this.itemLight(vp, col);
-			}
-			MemoryUtil.memPutInt(s + 64 + 4L * k, p.kind == PydPipeline.Kind.RAW ? col : modulate(col, this.mod));
+			if (!solid) MemoryUtil.memPutInt(s + 64 + 4L * k, p.kind == PydPipeline.Kind.RAW ? col : modulate(col, this.mod));
 		}
-		if (p.cull && p.kind == PydPipeline.Kind.ITEM) {
-			// Rueckseiten weglassen (Maler-Reihenfolge ohne Tiefenpuffer)
+		if (solid) {
 			float ax = MemoryUtil.memGetFloat(s), ay = MemoryUtil.memGetFloat(s + 16);
 			float bx = MemoryUtil.memGetFloat(s + 4), by = MemoryUtil.memGetFloat(s + 20);
 			float cx2 = MemoryUtil.memGetFloat(s + 8), cy2 = MemoryUtil.memGetFloat(s + 24);
 			float dx = MemoryUtil.memGetFloat(s + 12), dy = MemoryUtil.memGetFloat(s + 28);
 			float area = (ax * by - bx * ay) + (bx * cy2 - cx2 * by) + (cx2 * dy - dx * cy2) + (dx * ay - ax * dy);
-			if (area <= 0f) {
-				return;
+			if (p.cull && area <= 0f) return; // Rückseiten
+			for (int k = 0; k < 4; k++) {
+				long vp = vbase + (long)vs[k] * stride;
+				MemoryUtil.memPutInt(s + 64 + 4L * k, modulate(this.itemLight(vp, MemoryUtil.memGetInt(vp + p.colorOffset), area <= 0f), this.mod));
 			}
 		}
 		int bx0 = Math.max((int)Math.floor(minx), this.scX);
@@ -358,7 +373,7 @@ public class PydRenderPass implements RenderPassBackend {
 			case TEX -> 1;
 			case TEXT -> 2;
 			case TEXT_GRAY -> 3;
-			case ITEM -> 2;
+			case ITEM, ENTITY -> 2;
 			case COVERAGE -> 6;
 			case RAW -> 7;
 			case GRAY -> 8;
@@ -370,7 +385,13 @@ public class PydRenderPass implements RenderPassBackend {
 		float x0 = MemoryUtil.memGetFloat(s), x1 = MemoryUtil.memGetFloat(s + 4), x2 = MemoryUtil.memGetFloat(s + 8), x3 = MemoryUtil.memGetFloat(s + 12);
 		float y0 = MemoryUtil.memGetFloat(s + 16), y1 = MemoryUtil.memGetFloat(s + 20), y2 = MemoryUtil.memGetFloat(s + 24), y3 = MemoryUtil.memGetFloat(s + 28);
 		boolean rect = (x0 == x1 && x2 == x3 && y0 == y3 && y1 == y2) || (y0 == y1 && y2 == y3 && x0 == x3 && x1 == x2);
-		MemoryUtil.memPutInt(s + 108, tri ? 2 : rect ? 1 : 0);
+		MemoryUtil.memPutInt(s + 108, (tri ? 2 : rect ? 1 : 0) | (deep ? 4 : 0));
+		if (deep) {
+			MemoryUtil.memSet(s + SPRITE + 16, 0, SPRITE - 16);
+			MemoryUtil.memPutInt(s + SPRITE + 96, ds.writeDepth() ? 1 : 0);
+			MemoryUtil.memPutInt(s + SPRITE + 100, ds.depthTest().ordinal());
+			this.count++;
+		}
 		if (p.kind == PydPipeline.Kind.ICON) {
 			if (tex == 0 || !this.icon(s, vbase, vs)) return;
 			this.count++; // die UV des Bilds, siehe mode_icon
@@ -482,14 +503,15 @@ public class PydRenderPass implements RenderPassBackend {
 	}
 
 	/** minecraft_mix_light: zwei Lichtrichtungen, 0,4 Umgebung + 0,6 diffus */
-	private int itemLight(long vp, int abgr) {
+	private int itemLight(long vp, int abgr, boolean back) {
 		PydPipeline p = this.pipeline;
 		if (p.normalOffset < 0 || p.lightIndex < 0 || !(this.uniforms[p.lightIndex] instanceof GpuBufferSlice ls)) {
 			return abgr;
 		}
-		float nx = MemoryUtil.memGetByte(vp + p.normalOffset) / 127f;
-		float ny = MemoryUtil.memGetByte(vp + p.normalOffset + 1) / 127f;
-		float nz = MemoryUtil.memGetByte(vp + p.normalOffset + 2) / 127f;
+		float to = back ? -1f / 127f : 1f / 127f; // von hinten gesehen zählt die Gegenseite
+		float nx = MemoryUtil.memGetByte(vp + p.normalOffset) * to;
+		float ny = MemoryUtil.memGetByte(vp + p.normalOffset + 1) * to;
+		float nz = MemoryUtil.memGetByte(vp + p.normalOffset + 2) * to;
 		long a = ((PydBuffer)ls.buffer()).address() + ls.offset();
 		float d0 = Math.max(0f, nx * MemoryUtil.memGetFloat(a) + ny * MemoryUtil.memGetFloat(a + 4) + nz * MemoryUtil.memGetFloat(a + 8));
 		float d1 = Math.max(0f, nx * MemoryUtil.memGetFloat(a + 16) + ny * MemoryUtil.memGetFloat(a + 20) + nz * MemoryUtil.memGetFloat(a + 24));
@@ -596,7 +618,7 @@ public class PydRenderPass implements RenderPassBackend {
 			MemoryUtil.memPutInt(r + 8, this.rx1);
 			MemoryUtil.memPutInt(r + 12, this.ry1);
 			Native.composite(this.colorPtr, this.tw, this.th, MemoryUtil.memAddress(sprites), this.count, MemoryUtil.memAddress(texs),
-				this.texIndex.size(), r);
+				this.texIndex.size(), r, this.depthPtr, this.depthStep);
 		}
 		this.count = 0;
 	}
