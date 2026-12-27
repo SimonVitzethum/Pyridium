@@ -16,7 +16,10 @@ import simon.pyridium.client.gpu.WorldNative;
 
 /** Die Teilchen des Spiels und das Wetter, als Teilchen von Pyrit: beleuchtet, mit Schatten und Spiegelbild. */
 final class ParticleScene {
-	private static final int SIZE = 64, MOST = 262144, IMAGES = 1023;
+	private static final int SIZE = 64, MOST = 262144, IMAGES = 999;
+	/** Schneekristalle, die Bilder nach denen des Spiels: jede Form gerade und in Schräglagen */
+	private static final int CRYSTALS = 6, TILTS = 4;
+	private static boolean drawn;
 	private static long list;
 	private static int count, room;
 
@@ -36,6 +39,7 @@ final class ParticleScene {
 		SPRITES.clear();
 		java.util.Arrays.fill(TAKEN, null);
 		next = 1;
+		drawn = false;
 	}
 
 	static void begin() {
@@ -185,8 +189,9 @@ final class ParticleScene {
 	/** Regen und Schnee in denselben Säulen wie im Spiel, aber als einzelne Tropfen und Flocken */
 	static void weather(WeatherRenderState w, Vec3 camera, float time) {
 		if (w.intensity <= 0) return;
-		int drops = Math.max(1, Math.round(8 * w.intensity)), flakes = Math.max(1, Math.round(10 * w.intensity));
+		int drops = Math.max(1, Math.round(8 * w.intensity)), flakes = Math.max(1, Math.round(16 * w.intensity));
 		for (var c : w.rainColumns) for (int i = 0; i < drops; i++) fall(c.x(), c.z(), c.bottomY(), c.topY(), i, camera, time, 1.1f, true);
+		if (!w.snowColumns.isEmpty() && !drawn) crystals();
 		for (var c : w.snowColumns) for (int i = 0; i < flakes; i++) fall(c.x(), c.z(), c.bottomY(), c.topY(), i, camera, time, .07f, false);
 	}
 
@@ -199,17 +204,75 @@ final class ParticleScene {
 		double y = -((time * speed * (.85 + .3 * c)) + c * span * 7) % span;
 		y = Math.floor((high - y) / span) * span + y; // der höchste Durchgang unter der Decke
 		if (y < low || y > high) return;
-		float sway = rain ? 0 : .25f * (float)Math.sin(time * .05f + 6.28f * a);
+		float sway = rain ? 0 : .25f * (float)Math.sin(time * .05f + 6.28f * a), swing = rain ? 0 : .2f * (float)Math.sin(time * (.035f + .02f * b) + 6.28f * c);
 		long o = add();
 		if (o == 0) return;
 		MemoryUtil.memPutFloat(o, (float)(x + a + sway - camera.x));
 		MemoryUtil.memPutFloat(o + 4, (float)(y - camera.y));
-		MemoryUtil.memPutFloat(o + 8, (float)(z + b + sway - camera.z));
-		MemoryUtil.memPutFloat(o + 12, rain ? .018f : .045f);
+		MemoryUtil.memPutFloat(o + 8, (float)(z + b + swing - camera.z));
+		MemoryUtil.memPutFloat(o + 12, rain ? .018f : .038f + .0115f * b); // unter 0,05: sonst zeigten Spiegel sie als Kugeln
 		if (rain) MemoryUtil.memPutFloat(o + 20, -.45f);
+		else { // dreht sich im Fallen, jede anders herum und verschieden schnell
+			MemoryUtil.memPutFloat(o + 28, 6.28f * a + time * (.05f * c - .025f) + .5f * sway);
+			MemoryUtil.memPutInt(o + 56, IMAGES + 1 + (h >>> 8) % (CRYSTALS * TILTS));
+		}
 		for (int k = 0; k < 3; k++) MemoryUtil.memPutFloat(o + 32 + 4L * k, rain ? .55f + .1f * k : .9f);
-		MemoryUtil.memPutFloat(o + 44, rain ? .35f : .9f);
-		MemoryUtil.memPutFloat(o + 52, rain ? .6f : .3f);
+		MemoryUtil.memPutFloat(o + 44, rain ? .35f : 1);
+		MemoryUtil.memPutFloat(o + 52, rain ? .6f : 0);
 		MemoryUtil.memPutInt(o + 60, (h & 0x7fffff) | 0x800000);
+	}
+
+	private static void crystals() {
+		drawn = true;
+		int size = 64, fine = 4;
+		long out = MemoryUtil.nmemAlloc(4L * size * size);
+		try {
+			for (int kind = 0; kind < CRYSTALS; kind++) for (int tilt = 0; tilt < TILTS; tilt++) {
+				float squash = (float)Math.cos(tilt * .4);
+				for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) {
+					int hits = 0;
+					float light = 0;
+					for (int k = 0; k < fine * fine; k++) {
+						float v = ice(kind, ((x + (k % fine + .5f) / fine) / size * 2 - 1) * 1.04f, ((y + (k / fine + .5f) / fine) / size * 2 - 1) * 1.04f / squash);
+						if (v > 0) {
+							hits++;
+							light += v;
+						}
+					}
+					int g = hits == 0 ? 235 : Math.round(255 * light / hits);
+					MemoryUtil.memPutInt(out + 4L * (y * size + x), 255 * hits / (fine * fine) << 24 | 255 << 16 | Math.min(255, g + 6) << 8 | g);
+				}
+				WorldNative.sprite(IMAGES + 1 + kind * TILTS + tilt, size, out);
+			}
+		} finally {
+			MemoryUtil.nmemFree(out);
+		}
+	}
+
+	/** Je Form: Dicke der Arme, Platte in der Mitte, dann Paare aus Ort und Länge der Zweige */
+	private static final float[][] ARMS = {
+		{.085f, .2f, .38f, .3f, .6f, .24f, .8f, .13f},
+		{.1f, .36f, .55f, .26f, .78f, .14f},
+		{.08f, .15f, .28f, .2f, .46f, .34f, .66f, .22f, .84f, .1f},
+		{.13f, .5f, .72f, .22f},
+		{.1f, .2f, .7f, .28f, .5f, .16f},
+		{.09f, .3f, .42f, .4f, .74f, .18f},
+	};
+
+	/** Helligkeit eines Kristalls an einer Stelle in -1 .. 1, 0: daneben. Ein halber Arm genügt, der Rest ist gespiegelt */
+	private static float ice(int kind, float x, float y) {
+		float r = (float)Math.sqrt(x * x + y * y), third = (float)(Math.PI / 3);
+		float angle = (float)Math.atan2(y, x), turn = Math.abs(angle - third * Math.round(angle / third));
+		float along = r * (float)Math.cos(turn), off = r * (float)Math.sin(turn);
+		float[] arm = ARMS[kind];
+		if (off < arm[0] * (1.15f - .5f * along) && along < 1) return off < .35f * arm[0] ? 1 : .9f; // Grat und Flanken
+		// Sechseck, die Ecken an den Armen
+		float edge = r * (float)Math.cos(third / 2 - turn);
+		if (edge < arm[1]) return edge > .8f * arm[1] ? .97f : .84f;
+		for (int i = 2; i < arm.length; i += 2) { // Zweige unter 60 Grad nach außen
+			float a = along - arm[i], t = .5f * a + .866f * off, d = Math.abs(.866f * a - .5f * off);
+			if (t > 0 && t < arm[i + 1] && d < .75f * arm[0] * (1 - .4f * t / arm[i + 1])) return .93f;
+		}
+		return 0;
 	}
 }
