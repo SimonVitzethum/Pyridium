@@ -62,7 +62,7 @@ final class ParticleScene {
 	static void add(QuadParticleRenderState state) {
 		var textures = Minecraft.getInstance().getTextureManager();
 		for (SingleQuadParticle.Layer layer : state.layers())
-			if (textures.getTexture(layer.textureAtlasLocation()).getTexture() instanceof PydTexture t && !t.isClosed())
+			if (textures.getTexture(layer.textureAtlasLocation()).textureView().texture() instanceof PydTexture t && !t.isClosed())
 				state.buildLayer(layer, new Quads(t, layer.textureAtlasLocation().equals(net.minecraft.client.renderer.texture.TextureAtlas.LOCATION_PARTICLES)));
 	}
 

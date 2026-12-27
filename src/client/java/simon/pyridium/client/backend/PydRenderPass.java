@@ -35,9 +35,9 @@ public class PydRenderPass implements RenderPassBackend {
 	static final int SPRITE = 112;
 	static final int TEX = 32;
 
-	private final @Nullable PydTexture color;
-	private final long colorPtr;
-	private final int tw, th;
+	private @Nullable PydTexture color;
+	private long colorPtr;
+	private int tw, th;
 	private final int areaX, areaY, areaW, areaH;
 	private int scX, scY, scW, scH;
 	private @Nullable PydPipeline pipeline;
@@ -54,37 +54,61 @@ public class PydRenderPass implements RenderPassBackend {
 	private final Map<Object, Integer> texIndex = new java.util.HashMap<>();
 	private int rx0 = Integer.MAX_VALUE, ry0 = Integer.MAX_VALUE, rx1 = Integer.MIN_VALUE, ry1 = Integer.MIN_VALUE;
 
+	private final RenderPassDescriptor descriptor;
+	private int subpass;
+	private int vpX, vpY, vpW, vpH;
+
 	public PydRenderPass(RenderPassDescriptor d) {
-		PydTexture c = null;
-		PydTextureView cv0 = null;
-		for (RenderPassDescriptor.Attachment<java.util.Optional<org.joml.Vector4fc>> a : d.colorAttachments()) {
-			if (a != null) {
-				c = ((PydTextureView)a.textureView()).pyd();
-				PydTextureView v = (PydTextureView)a.textureView();
-				cv0 = v;
-				a.clearValue().ifPresent(cv -> PydCommandEncoder.fillColor(c(v), v.baseMipLevel(), cv, 0, 0, v.getWidth(0), v.getHeight(0)));
-				break;
+		this.descriptor = d;
+		var ra = d.renderArea();
+		for (RenderPassDescriptor.Attachment a : d.attachments()) {
+			if (a.clearValue() == null) continue;
+			PydTextureView v = (PydTextureView)a.textureView();
+			if (v.pyd().getFormat().hasColorAspect()) {
+				PydCommandEncoder.fillColor(v.pyd(), v.baseMipLevel(), a.clearValue().color(), ra.x(), ra.y(), ra.width(), ra.height()); // nur der Ausschnitt: im Atlas der Gegenstände liegen daneben andere
+			} else {
+				PydCommandEncoder.fillDepth(v.pyd(), a.clearValue().depth());
 			}
 		}
-		if (d.depthAttachment() != null) {
-			PydTextureView dv = (PydTextureView)d.depthAttachment().textureView();
-			d.depthAttachment().clearValue().ifPresent(v -> PydCommandEncoder.fillDepth(dv.pyd(), v));
-		}
-		this.color = c != null && c.getFormat() == GpuFormat.RGBA8_UNORM ? c : null;
-		int lvl = cv0 != null ? cv0.baseMipLevel() : 0;
-		this.colorPtr = c != null ? c.levelLayer(lvl, 0) : 0L;
-		this.tw = c != null ? c.getWidth(lvl) : 0;
-		this.th = c != null ? c.getHeight(lvl) : 0;
-		var ra = d.renderArea();
 		this.areaX = ra.x();
 		this.areaY = ra.y();
 		this.areaW = ra.width();
 		this.areaH = ra.height();
+		this.target();
+	}
+
+	/** Das erste Farbziel des Abschnitts, in dem der Pass gerade ist */
+	private void target() {
+		PydTextureView view = null;
+		for (byte at : this.descriptor.layout().subpass(this.subpass).colorAttachments()) {
+			if (at >= 0) {
+				view = (PydTextureView)this.descriptor.attachments().get(at).textureView();
+				break;
+			}
+		}
+		PydTexture c = view != null ? view.pyd() : null;
+		int lvl = view != null ? view.baseMipLevel() : 0;
+		this.color = c != null && c.getFormat() == GpuFormat.RGBA8_UNORM ? c : null;
+		this.colorPtr = c != null ? c.levelLayer(lvl, 0) : 0L;
+		this.tw = c != null ? c.getWidth(lvl) : 0;
+		this.th = c != null ? c.getHeight(lvl) : 0;
+		this.setViewport(0, 0, this.tw, this.th);
 		this.disableScissor();
 	}
 
-	private static PydTexture c(PydTextureView v) {
-		return v.pyd();
+	@Override
+	public void nextSubpass() {
+		this.finish();
+		this.subpass++;
+		this.target();
+	}
+
+	@Override
+	public void setViewport(int x, int y, int width, int height) {
+		this.vpX = x;
+		this.vpY = y;
+		this.vpW = width;
+		this.vpH = height;
 	}
 
 	@Override
@@ -271,8 +295,8 @@ public class PydRenderPass implements RenderPassBackend {
 			if (cw <= 1e-6f) {
 				return;
 			}
-			float px = (cx / cw * 0.5f + 0.5f) * this.tw;
-			float py = (cy / cw * 0.5f + 0.5f) * this.th;
+			float px = (cx / cw * 0.5f + 0.5f) * this.vpW + this.vpX;
+			float py = (cy / cw * 0.5f + 0.5f) * this.vpH + this.vpY;
 			MemoryUtil.memPutFloat(s + 4L * k, px);
 			MemoryUtil.memPutFloat(s + 16 + 4L * k, py);
 			minx = Math.min(minx, px);
@@ -387,7 +411,7 @@ public class PydRenderPass implements RenderPassBackend {
 			float cx = proj[0] * sx + proj[4] * sy + proj[8] * sz + proj[12] * sw;
 			float cy = proj[1] * sx + proj[5] * sy + proj[9] * sz + proj[13] * sw;
 			float cw = proj[3] * sx + proj[7] * sy + proj[11] * sz + proj[15] * sw;
-			float px = (cx / cw * 0.5f + 0.5f) * this.tw, py = (cy / cw * 0.5f + 0.5f) * this.th;
+			float px = (cx / cw * 0.5f + 0.5f) * this.vpW + this.vpX, py = (cy / cw * 0.5f + 0.5f) * this.vpH + this.vpY;
 			MemoryUtil.memPutFloat(s + 4L * k, px);
 			MemoryUtil.memPutFloat(s + 16 + 4L * k, py);
 			MemoryUtil.memPutFloat(s + 32 + 4L * k, x + pu * (x * 2 - 1));
@@ -540,5 +564,7 @@ public class PydRenderPass implements RenderPassBackend {
 				this.texIndex.size(), r);
 		}
 		this.count = 0;
+		this.rx0 = this.ry0 = Integer.MAX_VALUE;
+		this.rx1 = this.ry1 = Integer.MIN_VALUE;
 	}
 }

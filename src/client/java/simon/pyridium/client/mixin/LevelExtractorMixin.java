@@ -4,7 +4,6 @@ import net.minecraft.client.renderer.extract.LevelExtractor;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
-import net.minecraft.util.Mth;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.world.entity.Entity;
@@ -25,7 +24,7 @@ public class LevelExtractorMixin {
     @Inject(method = "extractVisibleEntities", at = @At("HEAD"), cancellable = true)
     private void pyridium$entities(Camera camera, Frustum frustum, DeltaTracker delta, LevelRenderState output, CallbackInfo ci) {
         Minecraft mc = Minecraft.getInstance();
-        Entity.setViewScale(Mth.clamp(mc.options.getEffectiveRenderDistance() / 8.0, 1.0, 2.5) * mc.options.entityDistanceScaling().get());
+        Entity.setViewScale(Math.clamp(mc.options.getEffectiveRenderDistance() / 8.0, 1.0, 2.5) * mc.options.entityDistanceScaling().get());
         output.lastEntityRenderStateCount = EntityScene.shown();
         ci.cancel();
     }

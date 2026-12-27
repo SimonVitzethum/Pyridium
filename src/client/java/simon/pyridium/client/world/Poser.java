@@ -265,7 +265,7 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
         mesh(poses, mesh, tints, 0xB10D, false);
     }
     @Override
-    public void submitItem(PoseStack poses, ItemDisplayContext display, int light, int overlay, int outline, int[] tints, ItemQuads quads, MeshView mesh,
+    public void submitItem(PoseStack poses, ItemDisplayContext display, int light, int overlay, int outline, int[] tints, ItemQuads quads, Mesh mesh,
         ItemStackRenderState.FoilType foil) {
         if (!quads.all().isEmpty()) submitItem(poses, display, light, overlay, outline, tints, quads, foil);
         mesh(poses, mesh, tints, 0x17E40000 + display.ordinal(), foil != ItemStackRenderState.FoilType.NONE);
@@ -341,7 +341,7 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
         if (aside()) return;
         var atlas = Minecraft.getInstance().getAtlasManager();
         TextureAtlasSprite[] fires = {atlas.get(ModelBakery.FIRE_0), atlas.get(ModelBakery.FIRE_1)};
-        PydTexture texture = usable(Minecraft.getInstance().getTextureManager().getTexture(fires[0].atlasLocation()).getTextureView());
+        PydTexture texture = usable(Minecraft.getInstance().getTextureManager().getTexture(fires[0].atlasLocation()).textureView());
         if (texture == null) return;
         poses.pushPose();
         float s = state.boundingBoxWidth * 1.4f, h = state.boundingBoxHeight / s;

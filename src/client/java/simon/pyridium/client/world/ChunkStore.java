@@ -44,7 +44,6 @@ import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.storage.LevelResource;
 import org.slf4j.Logger;
-import simon.pyridium.client.mixin.BiomeManagerAccessor;
 
 /**
  * Woher die Ferne kommt. Einzelspieler: aus den Regionsdateien der Welt, die nur gelesen werden.
@@ -141,7 +140,7 @@ public final class ChunkStore {
 
 	// ------------------------------------------------------------ Bobbys Ordner und Format
 
-	/** .bobby/<Server>/<Samen der Biome>/<Namensraum>/<Dimension>; neuere Fassungen schreiben 0 statt des Samens */
+	/** .bobby/<Server>/0/<Namensraum>/<Dimension>; die 0 war einmal der Samen der Biome, den Server nicht mehr nennen */
 	private static Path bobby(Path base, ClientLevel level) {
 		ServerData data = Minecraft.getInstance().getConnection() == null ? null : Minecraft.getInstance().getConnection().getServerData();
 		String name = data == null ? "unknown" : data.isRealm() ? "realms" : data.ip.replace(':', '_');
@@ -154,9 +153,7 @@ public final class ChunkStore {
 			// anders benannt
 		}
 		if (server == null) server = base.resolve(ESCAPER.escape(name));
-		Path seed = server.resolve(Long.toString(((BiomeManagerAccessor)level.getBiomeManager()).pyridium$biomeZoomSeed()));
-		if (!Files.isDirectory(seed) && Files.isDirectory(server.resolve("0"))) seed = server.resolve("0");
-		return child(child(seed, level.dimension().identifier().getNamespace()), level.dimension().identifier().getPath());
+		return child(child(server.resolve("0"), level.dimension().identifier().getNamespace()), level.dimension().identifier().getPath());
 	}
 
 	private static boolean usable(Path dir) {

@@ -1,14 +1,14 @@
 package simon.pyridium.client.backend;
 
 import com.mojang.renderpearl.api.GpuFormat;
-import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.BlendEquation;
 import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
+import com.mojang.renderpearl.api.pipeline.SpvModule;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
-import com.mojang.renderpearl.backend.api.SpvModule;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -21,7 +21,7 @@ import java.util.Map;
 public class PydPipeline implements BackendRenderPipeline {
 	public enum Kind { COLOR, TEX, TEXT, TEXT_GRAY, ITEM, SPRITE_BLIT, SPRITE_INTERP, SKIP }
 
-	public final BackendRenderPipeline.CreateInfo info;
+	public final CompiledRenderPipeline.CreateInfo info;
 	public final Kind kind;
 	public final String name;
 	public final int stride;
@@ -33,16 +33,16 @@ public class PydPipeline implements BackendRenderPipeline {
 	public final PrimitiveTopology topology;
 	private boolean closed;
 
-	public PydPipeline(BackendRenderPipeline.CreateInfo info) {
+	public PydPipeline(CompiledRenderPipeline.CreateInfo info) {
 		this.info = info;
 		this.name = info.name();
 		this.topology = info.primitiveTopology();
 		String vs = "", fs = "";
 		SpvModule vsModule = null;
-		for (BackendRenderPipeline.CreateInfo.Shader s : info.shaders()) {
-			if (s.module().type() == ShaderType.VERTEX) {
+		for (SpvModule s : info.shaders()) {
+			if (s.type() == ShaderType.VERTEX) {
 				vs = s.name();
-				vsModule = s.module();
+				vsModule = s;
 			} else {
 				fs = s.name();
 			}
@@ -60,12 +60,12 @@ public class PydPipeline implements BackendRenderPipeline {
 		}
 		int st = 0, po = -1, co = -1, uo = -1, no = -1;
 		GpuFormat pf = null, cf = null, uf = null;
-		for (BackendRenderPipeline.CreateInfo.VertexBuffer vb : info.vertexBuffers()) {
+		for (CompiledRenderPipeline.CreateInfo.VertexBuffer vb : info.vertexBuffers()) {
 			if (vb.bufferSlot() == 0) {
 				st = vb.stride();
 			}
 		}
-		for (BackendRenderPipeline.CreateInfo.AttribBinding a : info.attribBindings()) {
+		for (CompiledRenderPipeline.CreateInfo.AttribBinding a : info.attribBindings()) {
 			if (a.bufferSlot() != 0) {
 				continue;
 			}
@@ -99,7 +99,7 @@ public class PydPipeline implements BackendRenderPipeline {
 		this.uvFormat = uf;
 
 		int pi = -1, di = -1, si = -1, ai = -1, s2 = -1, li = -1;
-		List<BindGroupLayout.UniformDescription> u = info.uniforms();
+		List<CompiledRenderPipeline.CreateInfo.Uniform> u = info.uniforms();
 		for (int i = 0; i < u.size(); i++) {
 			switch (u.get(i).name()) {
 				case "Projection" -> pi = i;
@@ -135,7 +135,7 @@ public class PydPipeline implements BackendRenderPipeline {
 			} else if (f.equals("core/item") && uo >= 0 && si >= 0 && co >= 0) {
 				// GUI-Items (Atlas der Gegenstaende): Modell-Vierecke als Sprites, flaechig beleuchtet
 				k = Kind.ITEM;
-			} else if (f.equals("core/text") && uo >= 0 && si >= 0 && pn.startsWith("pipeline/gui_text")) {
+			} else if (f.equals("core/text") && uo >= 0 && si >= 0 && pn.startsWith("pipeline/text_gui")) {
 				k = pn.contains("grayscale") ? Kind.TEXT_GRAY : Kind.TEXT;
 			}
 		}

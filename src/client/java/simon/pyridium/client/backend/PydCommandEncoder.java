@@ -1,6 +1,5 @@
 package simon.pyridium.client.backend;
 
-import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
@@ -92,15 +91,12 @@ public class PydCommandEncoder implements CommandEncoderBackend {
 	}
 
 	@Override
-	public void clearColorAndDepthTextures(GpuTexture colorTexture, Vector4fc clearColor, GpuTexture depthTexture, double clearDepth, int x, int y, int w,
-		int h, int mipLevel) {
-		fillColor((PydTexture)colorTexture, mipLevel, clearColor, x, y, w, h);
-		this.clearDepthTexture(depthTexture, clearDepth);
+	public void clearDepthTexture(GpuTexture depthTexture, double clearDepth) {
+		fillDepth((PydTexture)depthTexture, clearDepth);
 	}
 
 	@Override
-	public void clearDepthTexture(GpuTexture depthTexture, double clearDepth) {
-		fillDepth((PydTexture)depthTexture, clearDepth);
+	public void clearStencilTexture(GpuTexture stencilTexture, byte clearStencil) {
 	}
 
 	@Override
@@ -137,19 +133,13 @@ public class PydCommandEncoder implements CommandEncoderBackend {
 	}
 
 	@Override
-	public void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset, Runnable callback, int mipLevel) {
-		this.copyTextureToBuffer(source, destination, offset, callback, mipLevel, 0, 0, source.getWidth(mipLevel), source.getHeight(mipLevel));
-	}
-
-	@Override
-	public void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset, Runnable callback, int mipLevel, int x, int y, int w, int h) {
+	public void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset, int mipLevel, int x, int y, int w, int h) {
 		PydTexture t = (PydTexture)source;
 		int bpp = t.bpp;
 		int tw = t.getWidth(mipLevel);
 		long src = t.levelLayer(mipLevel, 0) + ((long)y * tw + x) * bpp;
 		long dst = ((PydBuffer)destination).address() + offset;
 		Native.download2d(dst, (long)w * bpp, src, (long)tw * bpp, (long)w * bpp, h);
-		RenderSystem.queueFencedTask(callback);
 	}
 
 	@Override

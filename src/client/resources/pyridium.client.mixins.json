@@ -5,6 +5,7 @@
 	"client": [
 		"PreferredGraphicsApiMixin",
 		"RenderSystemMixin",
+		"WindowMixin",
 		"LevelRendererMixin",
 		"BlockModelSetMixin",
 		"EntityMixin",
@@ -18,7 +19,6 @@
 		"LevelLoadTrackerMixin",
 		"LevelExtractorMixin",
 		"SpriteContentsAccessor",
-		"BiomeManagerAccessor",
 		"MinecraftMixin",
 		"GameRendererMixin"
 	],

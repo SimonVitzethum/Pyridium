@@ -8,6 +8,7 @@ import com.mojang.renderpearl.api.device.DeviceInfo;
 import com.mojang.renderpearl.api.device.DeviceLimits;
 import com.mojang.renderpearl.api.device.DeviceType;
 import com.mojang.renderpearl.api.device.HintsAndWorkarounds;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.textures.AddressMode;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
@@ -40,8 +41,8 @@ public class PydDevice implements GpuDeviceBackend {
 			true,
 			"Pyridium",
 			1.0F,
-			new DeviceLimits(16, 16, 16384, 1L << 31, 0, 8, 0),
-			new DeviceFeatures(false, false, false, false, false, false, true, true),
+			new DeviceLimits(16, 16, 16384, 1L << 31, 0, 0, 1 << 27),
+			new DeviceFeatures(false, false, false, false, false, false, false, true, true),
 			Set.of(),
 			new HintsAndWorkarounds(false, false, false, false),
 			DeviceType.DISCRETE
@@ -49,7 +50,7 @@ public class PydDevice implements GpuDeviceBackend {
 	}
 
 	@Override
-	public GpuSurfaceBackend createSurface(long windowHandle, BooleanSupplier isIconified) {
+	public GpuSurfaceBackend createSurface(long windowHandle, BooleanSupplier isIconified, boolean dxgi) {
 		return new PydSurface(windowHandle, isIconified);
 	}
 
@@ -96,7 +97,7 @@ public class PydDevice implements GpuDeviceBackend {
 	}
 
 	@Override
-	public BackendRenderPipeline.Pending compilePipeline(BackendRenderPipeline.CreateInfo createInfo) {
+	public BackendRenderPipeline.Pending compilePipeline(CompiledRenderPipeline.CreateInfo createInfo) {
 		PydPipeline p = new PydPipeline(createInfo);
 		return () -> p;
 	}

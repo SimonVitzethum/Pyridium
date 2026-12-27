@@ -1,6 +1,6 @@
 # Pyridium
 
-Path-traced renderer for Minecraft Java 26.3 as a Fabric client mod. It draws the whole picture – world,
+Path-traced renderer for Minecraft Java 26.4.1 as a Fabric client mod. It draws the whole picture – world,
 entities, particles, interface – on the GPU without OpenGL or Vulkan. The world is rendered by
 Pyrit (`native/renderer`), an engine written in Zig and hand-written PTX (CUDA + OptiX).
 
@@ -16,7 +16,7 @@ Pyrit (`native/renderer`), an engine written in Zig and hand-written PTX (CUDA +
 
 ## Requirements
 
-Linux (Wayland) or Windows, x86_64 with AVX2, NVIDIA RTX GPU with a current driver, JDK 25, Zig 0.17.1, Minecraft 26.3, Fabric Loader 0.19.5.
+Linux (Wayland) or Windows, x86_64 with AVX2, NVIDIA RTX GPU with a current driver, JDK 25, Zig 0.17.1, Minecraft 26.4.1, Fabric Loader 0.20.0.
 Neither the CUDA toolkit nor the OptiX SDK is needed. One jar holds the libraries for both systems; the Windows ones are cross-compiled on Linux and tested under Wine only.
 
 ## Build, run, test
