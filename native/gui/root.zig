@@ -377,7 +377,7 @@ const Bins = struct {
 };
 
 /// Sprites in Reihenfolge in ein RGBA8-Ziel blenden
-export fn pyd_composite(target: u64, tw: u32, th: u32, sprites: [*]const t.Sprite, count: u32, texs: [*]const t.Tex, ntex: u32, region: *const [4]i32) i32 {
+export fn pyd_composite(target: u64, tw: u32, th: u32, sprites: [*]const t.Sprite, count: u32, texs: [*]const t.Tex, ntex: u32, region: *const [4]i32, depth: u64, depth_step: u32) i32 {
     bind();
     if (count == 0) return 0;
     const rx0 = @max(region[0], 0);
@@ -398,9 +398,9 @@ export fn pyd_composite(target: u64, tw: u32, th: u32, sprites: [*]const t.Sprit
     if (pyd_upload(G.scratch + starts_off, bins.starts.ptr, bins.starts.len * 4) != 0) return -1;
     if (bins.list.len != 0 and pyd_upload(G.scratch + list_off, bins.list.ptr, bins.list.len * 4) != 0) return -1;
     if (ntex > 0 and pyd_upload(G.scratch + tex_off, texs, @as(u64, ntex) * @sizeOf(t.Tex)) != 0) return -1;
-    var a = .{ target, tw, th, G.scratch, G.scratch + starts_off, G.scratch + list_off, G.scratch + tex_off, rx0, ry0, rx1, ry1, bins.tile };
-    var args: [12]?*anyopaque = undefined;
-    inline for (0..12) |i| args[i] = @ptrCast(&a[i]);
+    var a = .{ target, tw, th, G.scratch, G.scratch + starts_off, G.scratch + list_off, G.scratch + tex_off, rx0, ry0, rx1, ry1, bins.tile, depth, depth_step };
+    var args: [14]?*anyopaque = undefined;
+    inline for (0..14) |i| args[i] = @ptrCast(&a[i]);
     const gx: u32 = @intCast(@divFloor(rx1 - rx0 + 15, 16));
     const gy: u32 = @intCast(@divFloor(ry1 - ry0 + 15, 16));
     return launch(G.k_composite, gx, gy, 16, 16, &args, "Compositor");

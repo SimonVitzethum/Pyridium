@@ -60,6 +60,19 @@ public final class RendererTestFixture {
 				}
 				continue;
 			}
+			if (command.startsWith("maus ")) { // Anteil der Breite und Höhe
+				String[] at = command.split(" ");
+				try {
+					for (int i = 0; i < 2; i++) {
+						var pos = net.minecraft.client.MouseHandler.class.getDeclaredField(i == 0 ? "xpos" : "ypos");
+						pos.setAccessible(true);
+						pos.setDouble(mc.mouseHandler, Double.parseDouble(at[1 + i]) * (i == 0 ? mc.getWindow().getWidth() : mc.getWindow().getHeight()));
+					}
+				} catch (ReflectiveOperationException e) {
+					LOGGER.error("Pyridium: Test: Maus", e);
+				}
+				continue;
+			}
 			if (command.equals("tasten")) {
 				for (var k : mc.options.keyMappings) LOGGER.info("Pyridium: Test: Taste {} {}", k.getName(), k.saveString());
 				continue;
