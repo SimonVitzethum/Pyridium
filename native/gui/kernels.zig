@@ -177,6 +177,55 @@ fn invBilinear(s: *const t.Sprite, px: f32, py: f32, out_u: *f32, out_v: *f32) b
     return true;
 }
 
+/// Gewichte der drei Ecken; false, wenn außerhalb. Eine gemeinsame Kante gehört genau einem von zwei Dreiecken.
+fn insideTri(s: *const t.Sprite, px: f32, py: f32, w: *[4]f32) bool {
+    const area = cross(s.x[1] - s.x[0], s.y[1] - s.y[0], s.x[2] - s.x[0], s.y[2] - s.y[0]);
+    if (area == 0) return false;
+    const turn: f32 = if (area < 0) -1 else 1;
+    inline for (.{ .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 0, 1, 2 } }) |e| {
+        const dx = (s.x[e[1]] - s.x[e[0]]) * turn;
+        const dy = (s.y[e[1]] - s.y[e[0]]) * turn;
+        const d = cross(dx, dy, px - s.x[e[0]], py - s.y[e[0]]);
+        if (d < 0 or (d == 0 and !(dy < 0 or (dy == 0 and dx > 0)))) return false;
+        w[e[2]] = d / @abs(area);
+    }
+    w[3] = 0;
+    return true;
+}
+
+inline fn mix4(v: *const [4]f32, w: *const [4]f32) f32 {
+    return v[0] * w[0] + v[1] * w[1] + v[2] * w[2] + v[3] * w[3];
+}
+
+/// `top` über `under`, beide mit vorab multipliziertem Alpha
+fn over(top: [4]f32, under: [4]f32) [4]f32 {
+    var r: [4]f32 = undefined;
+    for (0..4) |i| r[i] = top[i] + under[i] * (1 - top[3]);
+    return r;
+}
+
+/// Siehe mode_icon
+fn icon(s: *const t.Sprite, uv: *const t.Sprite, texs: [*]const t.Tex, w: *const [4]f32) [4]f32 {
+    const tu = mix4(&s.u, w);
+    const tv = mix4(&s.v, w);
+    const tint = unpack(s.color[0]);
+    var c = sample(&texs[s.tex - 1], tu, tv);
+    for (0..3) |i| c[i] *= tint[i];
+    const iu = mix4(&uv.u, w);
+    const iv = mix4(&uv.v, w);
+    if (iu >= 0 and iu <= 1 and iv >= 0 and iv <= 1) c = over(sample(&texs[(s.color[1] & 0xffff) - 1], iu, iv), c);
+    const edge = unpack(s.color[2]);
+    if (edge[3] > 0.5) {
+        var o = sample(&texs[(s.color[1] >> 16) - 1], tu, tv);
+        for (0..3) |i| o[i] *= edge[i];
+        c = over(o, c);
+    }
+    c[3] *= tint[3];
+    const all = unpack(s.color[3]);
+    for (0..4) |i| c[i] *= all[i];
+    return c;
+}
+
 /// Blendet Sprites in Reihenfolge ins Ziel, Gitter: 16x16-Blöcke über das Rechteck region (x0, y0, x1, y1).
 /// Welche Sprites eine Kachel aus `tile` Bildpunkten Kantenlänge berühren, steht in `list`, von starts[Kachel] bis
 /// starts[Kachel + 1]: Text sind Tausende kleine Sprites, von denen jeder Bildpunkt nur eine Handvoll ansehen muss.
@@ -215,7 +264,10 @@ export fn pyd_k_composite(
         if (px < bb[0] or py < bb[1] or px >= bb[2] or py >= bb[3]) continue;
         var u: f32 = 0;
         var v: f32 = 0;
-        if (s.flags & t.sprite_rect != 0) {
+        var w: [4]f32 = undefined;
+        if (s.flags & t.sprite_tri != 0) {
+            if (!insideTri(s, fx, fy, &w)) continue;
+        } else if (s.flags & t.sprite_rect != 0) {
             // achsenparallel: halboffene Kanten exakt über die Pixelmitte
             const x0 = @min(s.x[0], s.x[2]);
             const x1 = @max(s.x[0], s.x[2]);
@@ -225,11 +277,17 @@ export fn pyd_k_composite(
             if (!invBilinear(s, @min(@max(fx, x0), x1 - 1e-3), @min(@max(fy, y0), y1 - 1e-3), &u, &v)) continue;
         } else if (!invBilinear(s, fx, fy, &u, &v)) continue;
         // Farbe und UV bilinear über die Ecken
-        const w0 = (1 - u) * (1 - v);
-        const w1 = u * (1 - v);
-        const w2 = u * v;
-        const w3 = (1 - u) * v;
-        if (s.mode >= t.mode_copy) {
+        if (s.flags & t.sprite_tri == 0) w = .{ (1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v };
+        const w0 = w[0];
+        const w1 = w[1];
+        const w2 = w[2];
+        const w3 = w[3];
+        if (s.mode == t.mode_icon) {
+            dst = blend(s.blend, icon(s, &sprites[list[at] + 1], texs, &w), dst);
+            dirty = true;
+            continue;
+        }
+        if (s.mode == t.mode_copy or s.mode == t.mode_interp) {
             // Atlas-Aufbau: Texel kopieren (bzw. zwei Bilder überblenden), ohne Verwerfen
             const cu = s.u[0] * w0 + s.u[1] * w1 + s.u[2] * w2 + s.u[3] * w3;
             const cv = s.v[0] * w0 + s.v[1] * w1 + s.v[2] * w2 + s.v[3] * w3;
@@ -252,12 +310,21 @@ export fn pyd_k_composite(
         const mode = s.mode;
         if (mode == t.mode_color) {
             if (col[3] <= 0.0) continue;
-        } else {
+        } else if (mode != t.mode_raw) {
             const tu = s.u[0] * w0 + s.u[1] * w1 + s.u[2] * w2 + s.u[3] * w3;
             const tv = s.v[0] * w0 + s.v[1] * w1 + s.v[2] * w2 + s.v[3] * w3;
             var tc: [4]f32 = if (s.tex != 0) sample(&texs[s.tex - 1], tu, tv) else .{ 1, 1, 1, 1 };
             if (mode == t.mode_text_gray) tc = .{ tc[0], tc[0], tc[0], tc[0] };
+            if (mode == t.mode_coverage) {
+                if (tc[3] >= 0.999) continue;
+                tc = .{ 0, 0, 0, tc[3] };
+                col = .{ 1, 1, 1, 1 };
+            }
             for (0..4) |i| col[i] *= tc[i];
+            if (mode == t.mode_gray) {
+                if (col[3] == 0) continue;
+                col = @splat(col[0] * 0.299 + col[1] * 0.587 + col[2] * 0.114);
+            }
             if (mode == t.mode_tex and col[3] <= 0.0) continue;
             if ((mode == t.mode_text or mode == t.mode_text_gray) and col[3] < 0.1) continue;
         }

@@ -19,7 +19,7 @@ import java.util.Map;
  * Pyrit, der Rest wird ausgelassen.
  */
 public class PydPipeline implements BackendRenderPipeline {
-	public enum Kind { COLOR, TEX, TEXT, TEXT_GRAY, ITEM, SPRITE_BLIT, SPRITE_INTERP, SKIP }
+	public enum Kind { COLOR, TEX, TEXT, TEXT_GRAY, ITEM, SPRITE_BLIT, SPRITE_INTERP, COVERAGE, RAW, GRAY, ICON, SKIP }
 
 	public final CompiledRenderPipeline.CreateInfo info;
 	public final Kind kind;
@@ -29,7 +29,8 @@ public class PydPipeline implements BackendRenderPipeline {
 	public final boolean cull;
 	public final GpuFormat posFormat, colorFormat, uvFormat;
 	public final int blend;
-	public final int projIndex, dynIndex, samplerIndex, animIndex, sprite2Index, lightIndex;
+	public final int projIndex, dynIndex, samplerIndex, animIndex, sprite2Index, lightIndex, sampler1Index, sampler2Index;
+	public final int uv1Offset, uv2Offset;
 	public final PrimitiveTopology topology;
 	private boolean closed;
 
@@ -58,7 +59,7 @@ public class PydPipeline implements BackendRenderPipeline {
 				// ohne Reflexion keine Sprites
 			}
 		}
-		int st = 0, po = -1, co = -1, uo = -1, no = -1;
+		int st = 0, po = -1, co = -1, uo = -1, no = -1, u1 = -1, u2 = -1;
 		GpuFormat pf = null, cf = null, uf = null;
 		for (CompiledRenderPipeline.CreateInfo.VertexBuffer vb : info.vertexBuffers()) {
 			if (vb.bufferSlot() == 0) {
@@ -84,6 +85,8 @@ public class PydPipeline implements BackendRenderPipeline {
 					uf = a.format();
 				}
 				case "Normal" -> no = a.offset();
+				case "UV1" -> u1 = a.offset();
+				case "UV2" -> u2 = a.offset();
 				default -> {
 				}
 			}
@@ -93,12 +96,14 @@ public class PydPipeline implements BackendRenderPipeline {
 		this.colorOffset = co;
 		this.uvOffset = uo;
 		this.normalOffset = no;
+		this.uv1Offset = u1;
+		this.uv2Offset = u2;
 		this.cull = info.cull();
 		this.posFormat = pf;
 		this.colorFormat = cf;
 		this.uvFormat = uf;
 
-		int pi = -1, di = -1, si = -1, ai = -1, s2 = -1, li = -1;
+		int pi = -1, di = -1, si = -1, ai = -1, s2 = -1, li = -1, t1 = -1, t2 = -1;
 		List<CompiledRenderPipeline.CreateInfo.Uniform> u = info.uniforms();
 		for (int i = 0; i < u.size(); i++) {
 			switch (u.get(i).name()) {
@@ -106,6 +111,8 @@ public class PydPipeline implements BackendRenderPipeline {
 				case "DynamicTransforms" -> di = i;
 				case "Sampler0", "Sprite", "CurrentSprite" -> si = i;
 				case "NextSprite" -> s2 = i;
+				case "Sampler1" -> t1 = i;
+				case "Sampler2" -> t2 = i;
 				case "SpriteAnimationInfo" -> ai = i;
 				case "Lighting" -> li = i;
 				default -> {
@@ -118,20 +125,34 @@ public class PydPipeline implements BackendRenderPipeline {
 		this.animIndex = ai;
 		this.sprite2Index = s2;
 		this.lightIndex = li;
+		this.sampler1Index = t1;
+		this.sampler2Index = t2;
 
 		ColorTargetState cts = info.colorTargetStates().isEmpty() ? null : info.colorTargetStates().get(0);
 		this.blend = packBlend(cts);
 
-		boolean quads = this.topology == PrimitiveTopology.QUADS;
+		boolean flat = switch (this.topology) {
+			case QUADS, TRIANGLES, TRIANGLE_STRIP, TRIANGLE_FAN -> true;
+			default -> false;
+		};
 		boolean posOk = po >= 0 && pf == GpuFormat.RGB32_FLOAT;
 		Kind k = Kind.SKIP;
-		if (quads && posOk && pi >= 0) {
+		if (flat && posOk && pi >= 0) {
 			String f = fs.replace("minecraft:", "");
 			String pn = this.name.replace("minecraft:", "");
 			if ((f.equals("core/gui") || f.equals("core/position_color")) && co >= 0 && uo < 0) {
 				k = Kind.COLOR;
-			} else if ((f.equals("core/position_tex_color") || f.equals("core/position_tex")) && uo >= 0 && si >= 0) {
+			} else if ((f.equals("core/position_tex_color") || f.equals("core/position_tex") || f.equals("journeymap:core/pos_tex_color")
+				|| f.startsWith("journeymap:core/sepia_")) && uo >= 0 && si >= 0) {
 				k = Kind.TEX;
+			} else if (f.equals("journeymap:core/grayscale") && uo >= 0 && si >= 0) {
+				k = Kind.GRAY;
+			} else if (f.equals("journeymap:core/coverage_tex") && uo >= 0 && si >= 0) {
+				k = Kind.COVERAGE; // Masken der Minikarte: rund ...
+			} else if (f.equals("journeymap:core/coverage_color") && co >= 0) {
+				k = Kind.RAW; // ... und eckig
+			} else if (f.equals("journeymap:core/entity_icon_composite") && uo >= 0 && co >= 0 && u1 >= 0 && u2 >= 0 && si >= 0 && t1 >= 0 && t2 >= 0) {
+				k = Kind.ICON;
 			} else if (f.equals("core/item") && uo >= 0 && si >= 0 && co >= 0) {
 				// GUI-Items (Atlas der Gegenstaende): Modell-Vierecke als Sprites, flaechig beleuchtet
 				k = Kind.ITEM;

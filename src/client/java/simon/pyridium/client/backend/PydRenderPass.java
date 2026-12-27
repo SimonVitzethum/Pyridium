@@ -6,6 +6,7 @@ import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.GpuQueryPool;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.pipeline.IndexType;
+import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.textures.AddressMode;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
@@ -187,6 +188,14 @@ public class PydRenderPass implements RenderPassBackend {
 		}
 		long ib = ((PydBuffer)this.index).address();
 		int isz = this.indexType.bytes;
+		if (this.pipeline.topology != PrimitiveTopology.QUADS) {
+			for (int q = 0; q + 2 < indexCount; q += this.step()) {
+				long at = ib + (long)firstIndex * isz;
+				int a = idx(at, this.corner(q, 0), isz) + vertexOffset;
+				this.quad(a, idx(at, this.corner(q, 1), isz) + vertexOffset, idx(at, this.corner(q, 2), isz) + vertexOffset, -1);
+			}
+			return;
+		}
 		for (int q = 0; q + 6 <= indexCount; q += 6) {
 			long base = ib + (long)(firstIndex + q) * isz;
 			int a = idx(base, 0, isz) + vertexOffset;
@@ -195,6 +204,16 @@ public class PydRenderPass implements RenderPassBackend {
 			int d = idx(base, 4, isz) + vertexOffset;
 			this.quad(a, b, c, d);
 		}
+	}
+
+	/** Ecken von einem Dreieck zum nächsten */
+	private int step() {
+		return this.pipeline.topology == PrimitiveTopology.TRIANGLES ? 3 : 1;
+	}
+
+	/** Die k-te Ecke des Dreiecks, das bei q anfängt */
+	private int corner(int q, int k) {
+		return this.pipeline.topology == PrimitiveTopology.TRIANGLE_FAN && k == 0 ? 0 : q + k;
 	}
 
 	private static int idx(long base, int i, int isz) {
@@ -231,6 +250,12 @@ public class PydRenderPass implements RenderPassBackend {
 			this.animSprite(firstVertex >> 3);
 			return;
 		}
+		if (this.pipeline.topology != PrimitiveTopology.QUADS) {
+			for (int q = 0; q + 2 < vertexCount; q += this.step()) {
+				this.quad(firstVertex + this.corner(q, 0), firstVertex + q + 1, firstVertex + q + 2, -1);
+			}
+			return;
+		}
 		for (int q = 0; q + 4 <= vertexCount; q += 4) {
 			int v = firstVertex + q;
 			this.quad(v, v + 1, v + 2, v + 3);
@@ -265,20 +290,22 @@ public class PydRenderPass implements RenderPassBackend {
 	private final float[] mvp = new float[16];
 	private final float[] mod = new float[4];
 
+	/** Viereck, oder mit d < 0 ein Dreieck */
 	private void quad(int a, int b, int c, int d) {
 		PydPipeline p = this.pipeline;
 		GpuBufferSlice vb = this.vertex[0];
 		long vbase = ((PydBuffer)vb.buffer()).address() + vb.offset();
 		long vend = vbase + vb.length();
 		int stride = p.stride;
-		int[] vs = {a, b, c, d};
+		boolean tri = d < 0;
+		int[] vs = {a, b, c, tri ? c : d};
 		for (int v : vs) {
 			if (v < 0 || vbase + (long)(v + 1) * stride > vend) {
 				return;
 			}
 		}
 		this.prepareTransforms();
-		if (this.count * SPRITE + SPRITE > sprites.capacity()) {
+		if ((this.count + 2) * SPRITE > sprites.capacity()) {
 			sprites = MemoryUtil.memRealloc(sprites, sprites.capacity() * 2);
 		}
 		long s = MemoryUtil.memAddress(sprites) + (long)this.count * SPRITE;
@@ -314,7 +341,7 @@ public class PydRenderPass implements RenderPassBackend {
 			if (p.kind == PydPipeline.Kind.ITEM) {
 				col = this.itemLight(vp, col);
 			}
-			MemoryUtil.memPutInt(s + 64 + 4L * k, modulate(col, this.mod));
+			MemoryUtil.memPutInt(s + 64 + 4L * k, p.kind == PydPipeline.Kind.RAW ? col : modulate(col, this.mod));
 		}
 		if (p.cull && p.kind == PydPipeline.Kind.ITEM) {
 			// Rueckseiten weglassen (Maler-Reihenfolge ohne Tiefenpuffer)
@@ -343,7 +370,7 @@ public class PydRenderPass implements RenderPassBackend {
 		MemoryUtil.memPutInt(s + 88, bx1);
 		MemoryUtil.memPutInt(s + 92, by1);
 		int tex = 0;
-		if (p.kind != PydPipeline.Kind.COLOR && p.samplerIndex >= 0 && this.uniforms[p.samplerIndex] instanceof TextureViewAndSampler ts) {
+		if (p.kind != PydPipeline.Kind.COLOR && p.kind != PydPipeline.Kind.RAW && p.samplerIndex >= 0 && this.uniforms[p.samplerIndex] instanceof TextureViewAndSampler ts) {
 			tex = this.texture(ts) + 1;
 			if (tex == 0) {
 				return;
@@ -356,6 +383,10 @@ public class PydRenderPass implements RenderPassBackend {
 			case TEXT -> 2;
 			case TEXT_GRAY -> 3;
 			case ITEM -> 2;
+			case COVERAGE -> 6;
+			case RAW -> 7;
+			case GRAY -> 8;
+			case ICON -> 9;
 			default -> 0;
 		};
 		MemoryUtil.memPutInt(s + 100, mode);
@@ -363,12 +394,40 @@ public class PydRenderPass implements RenderPassBackend {
 		float x0 = MemoryUtil.memGetFloat(s), x1 = MemoryUtil.memGetFloat(s + 4), x2 = MemoryUtil.memGetFloat(s + 8), x3 = MemoryUtil.memGetFloat(s + 12);
 		float y0 = MemoryUtil.memGetFloat(s + 16), y1 = MemoryUtil.memGetFloat(s + 20), y2 = MemoryUtil.memGetFloat(s + 24), y3 = MemoryUtil.memGetFloat(s + 28);
 		boolean rect = (x0 == x1 && x2 == x3 && y0 == y3 && y1 == y2) || (y0 == y1 && y2 == y3 && x0 == x3 && x1 == x2);
-		MemoryUtil.memPutInt(s + 108, rect ? 1 : 0);
+		MemoryUtil.memPutInt(s + 108, tri ? 2 : rect ? 1 : 0);
+		if (p.kind == PydPipeline.Kind.ICON) {
+			if (tex == 0 || !this.icon(s, vbase, vs)) return;
+			this.count++; // die UV des Bilds, siehe mode_icon
+		}
 		this.count++;
 		this.rx0 = Math.min(this.rx0, bx0);
 		this.ry0 = Math.min(this.ry0, by0);
 		this.rx1 = Math.max(this.rx1, bx1);
 		this.ry1 = Math.max(this.ry1, by1);
+	}
+
+	/** Bild auf gefärbtem Hintergrund, mit Umriss: siehe mode_icon in types.zig */
+	private boolean icon(long s, long vbase, int[] vs) {
+		PydPipeline p = this.pipeline;
+		if (!(this.uniforms[p.sampler1Index] instanceof TextureViewAndSampler t1) || !(this.uniforms[p.sampler2Index] instanceof TextureViewAndSampler t2)) {
+			return false;
+		}
+		int image = this.texture(t1) + 1, edge = this.texture(t2) + 1;
+		if (image == 0 || edge == 0) return false;
+		long uv = s + SPRITE;
+		MemoryUtil.memSet(uv, 0, SPRITE);
+		for (int k = 0; k < 4; k++) {
+			long at = vbase + (long)vs[k] * p.stride + p.uv1Offset;
+			MemoryUtil.memPutFloat(uv + 32 + 4L * k, MemoryUtil.memGetShort(at) / 4096f + 0.5f);
+			MemoryUtil.memPutFloat(uv + 48 + 4L * k, MemoryUtil.memGetShort(at + 2) / 4096f + 0.5f);
+		}
+		long first = vbase + (long)vs[0] * p.stride;
+		int r = MemoryUtil.memGetShort(first + p.uv2Offset), gb = MemoryUtil.memGetShort(first + p.uv2Offset + 2);
+		MemoryUtil.memPutInt(s + 64, MemoryUtil.memGetInt(first + p.colorOffset));
+		MemoryUtil.memPutInt(s + 68, image | edge << 16);
+		MemoryUtil.memPutInt(s + 72, r < 0 ? 0 : r & 255 | (gb >> 8 & 255) << 8 | (gb & 255) << 16 | 0xff000000);
+		MemoryUtil.memPutInt(s + 76, modulate(-1, this.mod));
+		return true;
 	}
 
 	/** animate_sprite: Sprite (oder Überblendung zweier Bilder) in einen Atlas kopieren */
