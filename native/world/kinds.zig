@@ -18,7 +18,7 @@ pub const most_facets = 8192;
 const first_clear = 3584;
 const limits = [2]u16{ first_clear - 1, 4095 };
 pub const Set = std.StaticBitSet(p.inner);
-pub const Material = extern struct { tiles: [3]u32, kind: u32, glow: f32, clear: [3]f32, ior: f32 };
+pub const Material = extern struct { tiles: [3]u32, kind: u32, glow: f32, clear: [3]f32, ior: f32, trait: p.Trait };
 pub const Shape = extern struct {
     voxels: [4096]u16, // Stoffe ab 1, x + 16 (y + 16 z)
     light: f32,
@@ -26,7 +26,8 @@ pub const Shape = extern struct {
     parts: u32, // 1: Undurchsichtiges, 2: Durchsichtiges, 0: leer
     solid: u32,
     liquid: u32, // siehe `Liquid`
-    sway: [2]f32, // so weit trägt der Wind Fuß und Spitze
+    sway: [2]f32, // so weit trägt der Wind Fuß und Spitze; im Wasser eine Strömung
+    flicker: f32, // wie unruhig das Licht ist
 };
 /// Dreieck in der Zelle, 0..1; Stoff ab 1
 pub const Facet = extern struct { corners: [3][3]f32, stuff: u32 };
@@ -48,7 +49,7 @@ pub const Liquid = packed struct(u8) { level: u4 = 0, lava: bool = false, mixed:
 /// rim: am Rand dünner Flüssigkeit statt der Höhe eine aus `rims`, zwei Bits je Ecke
 const rims = [4]f32{ 0, 0.08, 0.03, -0.1 };
 const Slope = packed struct(u64) { heights: u16, x: u16, z: u16, lava: bool, rim: u8 = 0, spare: u6 = 0, mark: bool = true };
-pub const Lamp = struct { light: f32 = 0, color: [3]f32 = @splat(0) };
+pub const Lamp = struct { light: f32 = 0, color: [3]f32 = @splat(0), flicker: f32 = 0 };
 
 size: u32,
 painter: Painter,
@@ -69,7 +70,7 @@ awake: Set = .empty,
 // Stoffe
 stuffs: []Material,
 index: []u16, // Stoff bei Pyrit, 0: noch keiner
-next: [2]u16 = .{ 1, first_clear }, // Undurchsichtiges, Durchsichtiges
+next: [2]u16 = .{ 1 + special.len, first_clear }, // Undurchsichtiges, Durchsichtiges
 users: std.ArrayList(std.ArrayList([2]u32)) = .empty, // je Kachel alle Stoffe und Seiten damit
 home: std.ArrayList([2]u32) = .empty, // je Kachel Stoff und Seite, die das Bild haben
 // Datei
@@ -148,9 +149,23 @@ fn table(q: *Kinds, path: []const u8) void {
     if (f.write(std.mem.asBytes(&seed), 0)) q.seed = seed;
 }
 
+/// Stoffe für Bewegtes, das seine Farben selbst mitbringt, ab 1; Reihenfolge wie in Shapes.java:
+/// Haut, Schleim, Verzaubertes, Flammen, Blitze, Perlen
+const special = [_]struct { emission: f32 = 0, trait: p.Trait }{
+    .{ .trait = .{ .through = 0.3, .depth = 0.05, .stain = .{ 1.3, 0.7, 0.55 } } },
+    .{ .trait = .{ .through = 0.6, .depth = 0.35, .stain = .{ 1, 1.1, 0.9 } } },
+    .{ .trait = .{ .shimmer = 1, .stain = .{ 0.55, 0.24, 0.95 } } },
+    .{ .emission = 4, .trait = .{ .flicker = 1 } },
+    .{ .emission = 40, .trait = .{} },
+    .{ .trait = .{ .film = 0.7 } },
+};
 /// Einmal, bevor es Zellen gibt
 pub fn reserve(ctx: *p.Context) !void {
     for (first_clear..limits[1] + 1) |i| try check(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ 0.5, 0.5, 0.5 }, .emission = 0, .kind = 1, .ior = 0 }));
+    for (special, 1..) |s, i| {
+        try check(p.pyr_set_material(ctx, @intCast(i), &.{ .color = .{ 0.5, 0.5, 0.5 }, .emission = s.emission }));
+        try check(p.pyr_set_trait(ctx, @intCast(i), &s.trait));
+    }
 }
 
 fn hold(q: *Kinds) void {
@@ -210,7 +225,7 @@ fn enter(q: *Kinds, form: u64, planned: u16, s: *const Shape) !u16 {
     const v = try gpa.create([4096]u16);
     v.* = s.voxels;
     q.solid[k] = s.solid != 0;
-    q.lamps[k] = .{ .light = s.light, .color = s.color };
+    q.lamps[k] = .{ .light = s.light, .color = s.color, .flicker = s.flicker };
     q.sway[k] = s.sway;
     q.liquids[k] = @bitCast(@as(u8, @intCast(s.liquid)));
     q.voxels[k] = v;
@@ -424,6 +439,7 @@ pub fn wake(q: *Kinds, ctx: *p.Context, list: []const u16) !void {
         const s = q.stuffs[m - 1];
         const i = q.index[m - 1];
         try check(p.pyr_set_material(ctx, i, &.{ .color = if (s.kind == 0) .{ 0.5, 0.5, 0.5 } else s.clear, .emission = s.glow, .kind = s.kind, .ior = s.ior }));
+        if (s.trait.through != 0 or s.trait.film != 0 or s.trait.flicker != 0) try check(p.pyr_set_trait(ctx, i, &s.trait));
         if (s.kind == 1) continue; // Wasser hat keine Textur
         for (0..3) |k| {
             var faces: u32 = 0;
@@ -463,7 +479,9 @@ pub fn wake(q: *Kinds, ctx: *p.Context, list: []const u16) !void {
             try check(p.pyr_create_shape(ctx, @ptrCast(spots.ptr), @intCast(3 * own.len), null, null, @intCast(own.len), mats.ptr, &v, &h));
         } else try check(p.pyr_create_cell(ctx, &v, &h));
         // Ganz Gefülltes lehnt Pyrit ab, etwa Laub ohne Lücken: das bleibt dann eben stehen
-        if (h != 0 and (q.sway[k][0] != 0 or q.sway[k][1] != 0)) _ = p.pyr_set_sway(ctx, h, q.sway[k][0], q.sway[k][1]);
+        if (h != 0 and (q.sway[k][0] != 0 or q.sway[k][1] != 0)) {
+            _ = if (q.liquids[k].level != 0) p.pyr_set_current(ctx, h, q.sway[k][0], q.sway[k][1]) else p.pyr_set_sway(ctx, h, q.sway[k][0], q.sway[k][1]);
+        }
         try check(p.pyr_set_field_cell(ctx, k, h));
         q.awake.set(k);
         gpa.destroy(q.voxels[k].?);

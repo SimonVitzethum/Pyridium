@@ -82,7 +82,38 @@ final class BlockLook {
 	private record Tile(List<Layer> layers, boolean glass) {
 	}
 
-	private record Stuff(Tile side, Tile top, Tile bottom, int kind, float glow, List<Float> clear, float ior) {
+	private record Stuff(Tile side, Tile top, Tile bottom, int kind, float glow, List<Float> clear, float ior, Trait trait) {
+	}
+
+	/** Was ein Stoff über seine Farbe hinaus tut: wie PyrTrait. stain: was vom durchscheinenden Licht bleibt */
+	private record Trait(float through, float depth, boolean loose, float film, float flicker, List<Float> stain) {
+		static final Trait NONE = new Trait(0, 0, false, 0, 0, List.of(1f, 1f, 1f));
+	}
+
+	/** Offenes Feuer flackert, Lava glüht unruhig */
+	private static float flicker(BlockState s) {
+		if (s.getLightEmission() == 0) return 0;
+		String name = BuiltInRegistries.BLOCK.getKey(s.getBlock()).getPath();
+		if (name.contains("redstone") || name.contains("copper_bulb")) return 0;
+		if (name.contains("fire") || name.contains("torch") || name.contains("candle")) return 1;
+		if (name.endsWith("lantern") && !name.equals("sea_lantern")) return name.equals("jack_o_lantern") ? 1 : .6f;
+		if (name.endsWith("furnace") || name.equals("smoker")) return .8f;
+		return name.equals("lava") || name.equals("magma_block") || name.equals("lava_cauldron") ? .3f : 0;
+	}
+
+	private static Trait trait(BlockState s) {
+		String name = BuiltInRegistries.BLOCK.getKey(s.getBlock()).getPath();
+		if (s.is(BlockTags.LEAVES)) return new Trait(.55f, .9f, true, 0, 0, name.startsWith("cherry") || name.startsWith("flowering") || name.startsWith("pale") ? List.of(1.2f, 1.1f, 1f) : List.of(1.25f, 1.3f, .5f));
+		if (sway(s) != null && !(s.getBlock() instanceof LanternBlock) || name.equals("vine") || name.equals("sugar_cane") || name.equals("glow_lichen") || s.getBlock() instanceof LilyPadBlock)
+			return new Trait(.45f, .6f, true, 0, 0, List.of(1.2f, 1.25f, .6f));
+		if (name.equals("packed_ice") || name.equals("blue_ice")) return new Trait(.5f, .3f, false, 0, 0, List.of(.75f, 1f, 1.2f));
+		if (name.equals("snow") || name.equals("snow_block") || name.equals("powder_snow")) return new Trait(.3f, .12f, false, 0, 0, List.of(.9f, 1f, 1.1f));
+		if (name.endsWith("candle") || name.endsWith("candle_cake")) return new Trait(.6f, .15f, false, 0, flicker(s), List.of(1.3f, .9f, .6f));
+		if (name.equals("honeycomb_block") || name.endsWith("mushroom_block")) return new Trait(.35f, .12f, false, 0, 0, List.of(1.2f, .95f, .7f));
+		if (name.contains("amethyst")) return new Trait(0, 0, false, .45f, 0, List.of(1f, 1f, 1f));
+		if (name.equals("pearlescent_froglight")) return new Trait(0, 0, false, .35f, 0, List.of(1f, 1f, 1f));
+		float f = flicker(s);
+		return f == 0 ? Trait.NONE : new Trait(0, 0, false, 0, f, List.of(1f, 1f, 1f));
 	}
 
 	/** Voxel: Stoff + 1 (Platz in `stuffs`), x + 16 (y + 16 z) */
@@ -98,9 +129,11 @@ final class BlockLook {
 			FluidState f = s.state.getFluidState();
 			List<Object> rest = new ArrayList<>(List.of(Arrays.hashCode(s.tints), s.state.getLightEmission(), s.fluidTint, f.isEmpty() ? 0f : f.isSource() ? 1f : f.getOwnHeight()));
 			for (int t : s.tints) rest.add(t);
-			rest.add(s.fluid);
-			rest.add(bends(s.state) != 0 ? s.state.getBlock() : null);
-			rest.add(s.fluid != null ? 0 : Arrays.hashCode(sway(s.state)));
+			// Namen statt der Dinge selbst: die Prüfsumme soll beim nächsten Start dieselbe sein
+			rest.add(s.fluid == null ? "" : s.fluid.contents().name().toString());
+			rest.add(bends(s.state) != 0 ? BuiltInRegistries.BLOCK.getKey(s.state.getBlock()).toString() : "");
+			rest.add(Arrays.hashCode(sway(s.state)));
+			rest.add(trait(s.state));
 			BakedQuad[] q = s.quads.toArray(BakedQuad[]::new);
 			int h = rest.hashCode();
 			for (BakedQuad x : q) h = h * 31 + System.identityHashCode(x);
@@ -156,7 +189,7 @@ final class BlockLook {
 	}
 
 	private static void give(BlockLook look, Source src, byte[] high, boolean full, MemorySegment to) {
-		MemorySegment out = to.reinterpret(8228);
+		MemorySegment out = to.reinterpret(8232);
 		out.fill((byte)0);
 		try {
 			FluidState f = src.state.getFluidState();
@@ -179,8 +212,8 @@ final class BlockLook {
 			if (s.light != null) for (int k = 0; k < 4; k++) out.set(FLOAT, 8192 + 4 * k, s.light[k]);
 			out.set(INT, 8208, parts);
 			out.set(INT, 8212, solid ? 1 : 0);
-			// Was im Wasser steht, teilt seine Zelle mit ihm und bleibt stehen
-			float[] sway = src.fluid != null ? null : sway(src.state);
+			out.set(FLOAT, 8228, flicker(src.state));
+			float[] sway = sway(src.state);
 			if (sway != null) for (int k = 0; k < 2; k++) out.set(FLOAT, 8220 + 4 * k, sway[k]);
 			// Aufbau wie Liquid in native/world/kinds.zig
 			if (src.fluid != null) out.set(INT, 8216, (full ? 9 : f.getAmount()) | (f.is(FluidTags.LAVA) ? 16 : 0) | (src.quads.isEmpty() ? 0 : 32));
@@ -258,7 +291,7 @@ final class BlockLook {
 					h++;
 				}
 				for (int y = 0; y < h; y++) Arrays.fill(kind, (j + y) * n + i, (j + y) * n + i + w, (byte)0);
-				if (stuff[k] == 0) stuff[k] = this.number(new Stuff(g.tile, g.tile, g.tile, OPAQUE, k == 2 ? 3 : 0, List.of(0f, 0f, 0f), 0));
+				if (stuff[k] == 0) stuff[k] = this.number(new Stuff(g.tile, g.tile, g.tile, OPAQUE, k == 2 ? 3 : 0, List.of(0f, 0f, 0f), 0, trait(src.state)));
 				float[][] c = new float[4][];
 				for (int q = 0; q < 4; q++) c[q] = f.spot((float)(i + (q == 1 || q == 2 ? w : 0)) / n, (float)(j + (q >= 2 ? h : 0)) / m);
 				count = put(out, count, c, stuff[k]);
@@ -270,6 +303,8 @@ final class BlockLook {
 			int stuff = this.number(liquid(src, water));
 			float h = full ? 1 : 14 / 16f;
 			for (Direction d : Direction.values()) {
+				// Ringsum steht so gut wie immer dasselbe Wasser: dorthin ist keine Grenze, an der sich Licht bräche
+				if (d != Direction.UP || full) continue;
 				float[][] c = new float[4][];
 				int axis = d.getAxis().ordinal(), u = (axis + 1) % 3, v = (axis + 2) % 3, side = d.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1 : 0;
 				for (int q = 0; q < 4; q++) {
@@ -321,7 +356,7 @@ final class BlockLook {
 
 	private static Stuff liquid(Source src, boolean water) {
 		Tile t = plain(src.fluid, water ? 0xFFFFFF : src.fluidTint, false);
-		return new Stuff(t, t, t, water ? WATER : OPAQUE, water ? 0 : 6, water ? List.of(.012f, .05f, .07f) : List.of(0f, 0f, 0f), 0);
+		return new Stuff(t, t, t, water ? WATER : OPAQUE, water ? 0 : 6, water ? List.of(.012f, .05f, .07f) : List.of(0f, 0f, 0f), 0, water ? Trait.NONE : trait(Blocks.LAVA.defaultBlockState()));
 	}
 
 	private synchronized int number(Stuff q) {
@@ -340,7 +375,7 @@ final class BlockLook {
 	}
 
 	private static void giveStuff(int index, MemorySegment to) {
-		MemorySegment out = to.reinterpret(36);
+		MemorySegment out = to.reinterpret(72);
 		BlockLook look = current;
 		synchronized (look) {
 			Stuff q = look.stuffList.get(index);
@@ -351,6 +386,13 @@ final class BlockLook {
 			out.set(FLOAT, 16, q.glow);
 			for (int k = 0; k < 3; k++) out.set(FLOAT, 20 + 4 * k, q.clear.get(k));
 			out.set(FLOAT, 32, q.ior);
+			out.set(FLOAT, 36, q.trait.through);
+			out.set(FLOAT, 40, q.trait.depth);
+			out.set(INT, 44, q.trait.loose ? 1 : 0);
+			out.set(FLOAT, 48, q.trait.film);
+			out.set(FLOAT, 52, 0f);
+			out.set(FLOAT, 56, q.trait.flicker);
+			for (int k = 0; k < 3; k++) out.set(FLOAT, 60 + 4 * k, q.trait.stain.get(k));
 		}
 	}
 
@@ -769,6 +811,14 @@ final class BlockLook {
 	private static float[] sway(BlockState s) {
 		Block b = s.getBlock();
 		if (s.is(BlockTags.LEAVES)) return new float[] {.045f, .045f};
+		// Im Wasser wiegt eine Strömung sie; was aufeinandersteht, hängt zusammen
+		if (b == Blocks.KELP || b == Blocks.KELP_PLANT) return new float[] {.13f, .13f};
+		if (b == Blocks.SEAGRASS) return new float[] {0, .2f};
+		if (b == Blocks.TALL_SEAGRASS) return s.getValue(DoublePlantBlock.HALF) == DoubleBlockHalf.LOWER ? new float[] {0, .16f} : new float[] {.16f, .3f};
+		if (!s.getFluidState().isEmpty()) return null;
+		// frei hängende Ranken
+		if (b == Blocks.CAVE_VINES || b == Blocks.CAVE_VINES_PLANT || b == Blocks.WEEPING_VINES || b == Blocks.WEEPING_VINES_PLANT || b == Blocks.TWISTING_VINES
+			|| b == Blocks.TWISTING_VINES_PLANT || b == Blocks.PALE_HANGING_MOSS) return new float[] {.05f, .05f};
 		if (b instanceof LanternBlock) return s.getValue(LanternBlock.HANGING) ? new float[] {.05f, 0} : null;
 		if (b instanceof HangingRootsBlock) return new float[] {.1f, 0};
 		// die obere Hälfte setzt fort, was die untere anfängt
@@ -886,7 +936,7 @@ final class BlockLook {
 					Tile t = groups.get((s != 0 ? s : up != 0 ? up : down) - 1).tile;
 					Tile a = up != 0 ? groups.get(up - 1).tile : t;
 					Tile b = down != 0 ? groups.get(down - 1).tile : t;
-					Stuff q2 = new Stuff(t, a, b, ior != 0 ? GLASS : OPAQUE, glow ? 3 : 0, clear, ior);
+					Stuff q2 = new Stuff(t, a, b, ior != 0 ? GLASS : OPAQUE, glow ? 3 : 0, clear, ior, ior != 0 ? Trait.NONE : trait(state));
 					int have = stuffs.indexOf(q2);
 					if (have < 0) {
 						have = stuffs.size();

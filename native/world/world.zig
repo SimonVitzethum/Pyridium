@@ -42,7 +42,8 @@ pub const Look = extern struct {
     table_bytes: u32,
     stone: u32, // eine volle Form: steht für Verborgenes
 };
-pub const View = extern struct { eye: [3]f64, forward: [3]f32, up: [3]f32, fov_y: f32, time: f32, sun: [3]f32, day: f32, budget_ms: f32, rain: f32, drops: f32, pad: f32 = 0 }; // rain: wie bedeckt der Himmel ist, drops: ob es hier regnet
+pub const View = extern struct { eye: [3]f64, forward: [3]f32, up: [3]f32, fov_y: f32, time: f32, sun: [3]f32, day: f32, budget_ms: f32, rain: f32, drops: f32, snowing: f32, // rain: wie bedeckt der Himmel ist, drops: ob es hier regnet, snowing: ob es schneit
+    cold: f32, clouds: f32, flash: f32, ripple_count: u32, flash_at: [3]f64, ripples: ?[*]const p.Ripple }; // cold: ob Schnee liegen bliebe, flash: Blitz gerade, ripples: Ringe im Wasser, vom Auge aus
 pub const Stats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0, cpu_ms: f32 = 0, sections: u32 = 0, waiting: u32 = 0, regions_left: u32 = 0, free_mb: u32 = 0, bodies: u32 = 0, from_disk: u32 = 0, share: f32 = 1 };
 
 const gpa = std.heap.smp_allocator;
@@ -120,6 +121,9 @@ const World = struct {
     paint_dull: f32 = 0,
     wet: f32 = 0,
     wet_time: f32 = 0,
+    snow: f32 = 0, // was davon liegt
+    aurora: f32 = 0,
+    rings: std.ArrayList(p.Ripple) = .empty,
     // Ferne
     folder: []u8 = &.{},
     cache: Cache = .{},
@@ -141,7 +145,7 @@ const World = struct {
         const ctx = made orelse return error.Pyrit;
         errdefer p.pyr_destroy(ctx);
         try Kinds.reserve(ctx);
-        var hash = std.hash.Wyhash.init(3);
+        var hash = std.hash.Wyhash.init(4);
         const states = look.states[0..look.state_count];
         for ([_][]const u8{ look.names[0..look.name_bytes], std.mem.sliceAsBytes(states), std.mem.asBytes(&look.hash) }) |x| hash.update(x);
         const seen = hash.final();
@@ -163,6 +167,7 @@ const World = struct {
         var it = w.columns.valueIterator();
         while (it.next()) |c| free(c.*);
         w.columns.deinit(gpa);
+        w.rings.deinit(gpa);
         var is = w.shown.valueIterator();
         while (is.next()) |d| d.free(gpa);
         w.shown.deinit(gpa);
@@ -466,7 +471,7 @@ const World = struct {
     };
     fn lamp(w: *const World, cell: u16, at: [3]i32) p.Light {
         const s = w.kinds.lamps[cell];
-        return .{ .position = .{ @as(f32, @floatFromInt(at[0] - w.base[0])) + 0.5, @as(f32, @floatFromInt(at[1])) + 0.7, @as(f32, @floatFromInt(at[2] - w.base[1])) + 0.5 }, .intensity = s.light, .color = s.color };
+        return .{ .position = .{ @as(f32, @floatFromInt(at[0] - w.base[0])) + 0.5, @as(f32, @floatFromInt(at[1])) + 0.7, @as(f32, @floatFromInt(at[2] - w.base[1])) + 0.5 }, .intensity = s.light, .color = s.color, .flicker = s.flicker };
     }
     /// Packt Abschnitte geladener Chunks und übergibt, was sich geändert hat
     fn show(w: *World, at: []const [3]i32) !void {
@@ -943,6 +948,36 @@ const World = struct {
         w.stats.share = share;
     }
 
+    /// Wolken, Schnee, Blitz, Regenbogen, Polarlicht und Schaum
+    fn weather(w: *World, v: *const View, dt: f32) !void {
+        const outside = w.haze == null;
+        const rain = std.math.clamp(v.rain, 0, 1);
+        // Hoch über den Bergen; der Wind trägt sie, das Feld kann mitten im Spiel woanders beginnen
+        const clouds = p.Clouds{ .low = 384 + 64, .high = 620 + 64, .size = 330, .cover = -0.04 + 1.1 * rain, .drift = .{ @as(f64, v.time) * 6 - @as(f64, @floatFromInt(w.base[0])), @as(f64, v.time) * 2.1 - @as(f64, @floatFromInt(w.base[1])) }, .change = v.time * 0.004, .shadow = 0.85 * (1 - w.dull) };
+        try check(p.pyr_set_clouds(w.ctx, if (outside and v.clouds > 0) &clouds else null));
+        // Eine geschlossene Decke braucht zwei Minuten Schneefall; wo es taut, ist sie bald weg
+        w.snow = std.math.clamp(w.snow + if (v.snowing > 0) dt * v.snowing / 120 else if (v.cold > 0) -dt / 1200 else -dt / 25, 0, 1);
+        try check(p.pyr_set_snow(w.ctx, if (outside) w.snow else 0));
+        // Nach dem Regen, solange es noch nass ist und die Sonne scheint
+        const bow = std.math.clamp(2 * w.wet, 0, 1) * std.math.clamp(1.2 - 2 * rain, 0, 1) * std.math.clamp(8 * v.sun[1], 0, 1);
+        const night = std.math.clamp(-5 * v.sun[1] - 0.8, 0, 1) * (1 - rain) * v.cold;
+        w.aurora += (night - w.aurora) * std.math.clamp(dt / 6, 0, 1);
+        if (w.aurora < 0.004) w.aurora = 0;
+        try check(p.pyr_set_heavens(w.ctx, if (outside) bow else 0, if (outside) w.aurora else 0));
+        const at = w.local(v.flash_at);
+        const k = if (outside) std.math.clamp(v.flash, 0, 1) else 0;
+        try check(p.pyr_set_flash(w.ctx, &at, &.{ 7 * k, 7.6 * k, 9.5 * k }));
+        w.rings.clearRetainingCapacity();
+        if (v.ripples) |list| {
+            const eye = w.local(v.eye);
+            try w.rings.appendSlice(gpa, list[0..v.ripple_count]);
+            for (w.rings.items) |*r| for (&r.position, eye) |*a, b| {
+                a.* += b;
+            };
+        }
+        try check(p.pyr_set_foam(w.ctx, 1, w.rings.items.ptr, @intCast(w.rings.items.len)));
+    }
+
     fn frame(w: *World, v: *const View) !void {
         // Das vorige Bild ist jetzt fertig oder fast; dieses wartet nicht auf sein Ende: während die
         // Karte zeichnet, bereitet das Spiel das nächste vor
@@ -972,6 +1007,7 @@ const World = struct {
         w.wet = std.math.clamp(w.wet + if (v.drops > 0) dt * v.drops / 30 else -dt / 120, 0, 1);
         const outside = w.haze == null;
         try check(p.pyr_set_wet(w.ctx, if (outside) w.wet else 0, if (outside) std.math.clamp(v.drops, 0, 1) * 0.8 else 0));
+        try w.weather(v, dt);
         const settings = p.Settings{ .exposure = 0.92, .adapt = 0.4, .time = v.time, .budget_ms = v.budget_ms, .flags = p.overlap };
         const camera = p.Camera{ .eye = eye, .forward = v.forward, .up = v.up, .fov_y = v.fov_y };
         try check(p.pyr_begin_render(w.ctx, &camera, &settings));

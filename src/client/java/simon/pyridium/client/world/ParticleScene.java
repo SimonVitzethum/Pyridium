@@ -107,6 +107,11 @@ final class ParticleScene {
 		private void finish(int light) {
 			float dx = p[3] - p[0], dy = p[4] - p[1], dz = p[5] - p[2], size = (float)Math.sqrt(dx * dx + dy * dy + dz * dz);
 			if (!(size > 1e-4f && size < 1e4f)) return; // manche entstehen oder vergehen mit Größe 0
+			// Schwebstoffe im Wasser: im Spiel kaum ein Bildpunkt, hier dürfen sie keine lila Scheiben sein
+			if ((color & 0xFFFFFF) == 0x6666B2 || (color & 0xFFFFFF) == 0x6666B3) {
+				size *= .22f;
+				color = 0x808F9C94;
+			}
 			long o = add();
 			if (o == 0) return;
 			for (int k = 0; k < 3; k++) {

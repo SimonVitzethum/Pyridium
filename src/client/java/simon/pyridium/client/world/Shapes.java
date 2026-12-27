@@ -29,7 +29,11 @@ final class Shapes {
     private static int made;
 
     record Vertex(float x, float y, float z, float u, float v, int color) {}
-    record Surface(PydTexture texture, List<Vertex> vertices) {}
+    /** Stoffe mit eigenen Farben, Reihenfolge wie `special` in native/world/kinds.zig */
+    static final int SKIN = 1, JELLY = 2, FOIL = 3, FIRE = 4, BOLT = 5, PEARL = 6;
+    record Surface(PydTexture texture, List<Vertex> vertices, int stuff) {
+        Surface(PydTexture texture, List<Vertex> vertices) { this(texture, vertices, 0); }
+    }
     record Wish(Object key, List<Surface> surfaces) {}
     static final class Geometry {
         final int mesh; // 0: nichts zu sehen
@@ -79,13 +83,13 @@ final class Shapes {
         }
     }
 
-    static List<Surface> partSurfaces(List<ModelPart.Cube> cubes, PydTexture texture, int tint, UvMapping uv) {
+    static List<Surface> partSurfaces(List<ModelPart.Cube> cubes, PydTexture texture, int tint, UvMapping uv, int stuff) {
         List<Surface> surfaces = new ArrayList<>();
         for (var cube : cubes) for (var polygon : cube.polygons) {
             List<Vertex> vertices = new ArrayList<>(4);
             for (var v : polygon.vertices()) vertices.add(new Vertex(v.x() / 16, v.y() / 16, v.z() / 16,
                 uv == null ? v.u() : uv.getU(v.u()), uv == null ? v.v() : uv.getV(v.v()), tint));
-            surfaces.add(new Surface(texture, List.copyOf(vertices)));
+            surfaces.add(new Surface(texture, List.copyOf(vertices), stuff));
         }
         return surfaces;
     }
@@ -98,12 +102,13 @@ final class Shapes {
         float x, y, z, u, v;
         int color;
         boolean pending;
+        int stuff;
         SurfaceConsumer(PydTexture texture) { this.texture = texture; }
         private void flush() {
             if (!pending) return;
             vertices.add(new Vertex(x, y, z, u, v, color));
             if (vertices.size() == 4) {
-                faces.add(new Surface(texture, List.copyOf(vertices)));
+                faces.add(new Surface(texture, List.copyOf(vertices), stuff));
                 vertices.clear();
             }
             pending = false;
@@ -182,7 +187,7 @@ final class Shapes {
             MemoryUtil.memPutFloat(o + 4, q[0].y * a + q[1].y * b + q[2].y * c + q[3].y * d);
             MemoryUtil.memPutFloat(o + 8, q[0].z * a + q[1].z * b + q[2].z * c + q[3].z * d);
         }
-        void rect(Vertex[] q, float s0, float t0, float s1, float t1, int rgb) {
+        void rect(Vertex[] q, float s0, float t0, float s1, float t1, int rgb, int stuff) {
             if (count + 2 > room) at = MemoryUtil.nmemRealloc(at, (long)FACET * (room *= 2));
             for (int k = 0; k < 2; k++) {
                 corner(0, q, s0, t0);
@@ -190,7 +195,7 @@ final class Shapes {
                 corner(2, q, k == 0 ? s1 : s0, t1);
                 long o = at + (long)count * FACET + 36;
                 for (int c = 0; c < 3; c++) MemoryUtil.memPutFloat(o + 4L * c, LINEAR[rgb >> 16 - 8 * c & 255]);
-                MemoryUtil.memPutInt(o + 12, 0);
+                MemoryUtil.memPutInt(o + 12, stuff == 0 ? 0 : 4096 + stuff); // eigene Farbe, sonst wie der Stoff
                 count++;
             }
         }
@@ -220,7 +225,7 @@ final class Shapes {
                 h++;
             }
             for (int y = 0; y < h; y++) java.util.Arrays.fill(c, (j + y) * n + i, (j + y) * n + i + w, 0);
-            out.rect(q, (float)i / n, (float)j / m, (float)(i + w) / n, (float)(j + h) / m, rgb);
+            out.rect(q, (float)i / n, (float)j / m, (float)(i + w) / n, (float)(j + h) / m, rgb, s.stuff);
         }
     }
 

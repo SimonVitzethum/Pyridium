@@ -19,7 +19,7 @@ import simon.pyridium.client.gpu.WorldNative;
 /** Die Welt durch Pyrit: Kamera, Sonne und Chunks des Spiels hinein, das Bild ins Hauptziel. */
 public final class PyritWorld {
 	private static final Logger LOGGER = LogUtils.getLogger();
-	private static final long VIEW = MemoryUtil.nmemCalloc(1, 88), STATS = MemoryUtil.nmemCalloc(1, 48);
+	private static final long VIEW = MemoryUtil.nmemCalloc(1, 136), STATS = MemoryUtil.nmemCalloc(1, 48);
 	private static final long START = System.nanoTime();
 	/** Höchstens so viel eines Bilds für geladene Chunks */
 	private static final long SYNC_NANOS = Long.getLong("pyridium.sectionNanos", 1_500_000L);
@@ -53,6 +53,7 @@ public final class PyritWorld {
 		if (level != null) ChunkStore.left(level);
 		level = next;
 		SectionSync.reset();
+		Weather.reset();
 		entered = ready = failed = false;
 		if (next == null && created) try {
 			WorldNative.enter("", "", false, null);
@@ -167,9 +168,14 @@ public final class PyritWorld {
 			MemoryUtil.memPutFloat(VIEW + 72, BUDGET_MS);
 			float rain = mc.level.getRainLevel(camera.cameraEntityPartialTicks);
 			var at = net.minecraft.core.BlockPos.containing(p);
-			boolean falls = mc.level.getBiome(at).value().getPrecipitationAt(at, mc.level.getSeaLevel()) == net.minecraft.world.level.biome.Biome.Precipitation.RAIN;
+			var kind = mc.level.getBiome(at).value().getPrecipitationAt(at, mc.level.getSeaLevel());
+			boolean falls = kind == net.minecraft.world.level.biome.Biome.Precipitation.RAIN, snows = kind == net.minecraft.world.level.biome.Biome.Precipitation.SNOW;
 			MemoryUtil.memPutFloat(VIEW + 76, rain);
 			MemoryUtil.memPutFloat(VIEW + 80, falls ? rain : 0);
+			MemoryUtil.memPutFloat(VIEW + 84, snows ? rain : 0);
+			MemoryUtil.memPutFloat(VIEW + 88, snows ? 1 : 0);
+			MemoryUtil.memPutFloat(VIEW + 92, mc.options.getCloudStatus() == net.minecraft.client.CloudStatus.OFF ? 0 : 1);
+			Weather.show(VIEW, p, mc.options.hideLightningFlash().get());
 			WorldNative.frame(VIEW);
 			WorldNative.order(Native.stream());
 			Native.worldImage(WorldNative.image(), target.ptr, width, height);

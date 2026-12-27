@@ -62,8 +62,8 @@ const Pace = struct {
 };
 const max_triangles = 1 << 28; // so viel fasst die instanceId
 
-pub const Light = extern struct { position: [3]f32, intensity: f32, color: [3]f32 };
-const GpuLight = extern struct { position: [3]f32, intensity: f32, color: [3]f32, pad: f32 = 0 };
+pub const Light = extern struct { position: [3]f32, intensity: f32, color: [3]f32, flicker: f32 = 0 };
+const GpuLight = Light;
 pub const light_reach = 14.0;
 const LightCell = extern struct { count: u32 = 0, index: [31]u32 = @splat(0) };
 
@@ -103,6 +103,10 @@ const Cell = struct {
     kind: enum { mixed, solid, clear },
     /// Seiten, die ganz deckend sind (wie mesher.Cover)
     sides: u8 = 0,
+    /// Seiten, die ganz gefüllt sind, sei es auch mit Durchsichtigem: dort beginnt kein Wasser
+    wet: u8 = 0,
+    /// Umriss dessen, was an jeder Seite steht (0: nichts). Wo er sich gleicht, liegt keine Fläche dazwischen
+    rims: [6]u32 = @splat(0),
     glass: bool = false, // enthält Glas
     shape: u32 = 0, // Nummer + 1 in `shapes`: Netz von dort statt aus den Voxeln
     uses: u32 = 0, // Vorkommen in der Welt
@@ -197,6 +201,9 @@ const Wind = struct {
         for (&out, [3]f64{ 1.5, 4.2, 3.1 }) |*x, speed| x.* = @floatCast(@mod(q.time * speed, 2 * std.math.pi));
         return out;
     }
+    fn tide(q: *const Wind) f32 {
+        return @floatCast(@mod(q.time * 0.8, 2 * std.math.pi));
+    }
 };
 
 pub const World = struct {
@@ -281,7 +288,9 @@ pub const World = struct {
     shown_next: gpu.Buffer = .{},
     wind: Wind = .{},
     wind_before: Wind = .{}, // im vorigen Bild
+    flickers: bool = false, // es gibt flackernde Lichter
     swaying: bool = false, // es gibt Zellen, die er bewegt
+    drifting: bool = false, // und solche, die eine Strömung bewegt
     shown_count: usize = 0,
     shown_turn: u32 = 1, // zählt, wie oft sie gewechselt haben
     shown_next_count: usize = 0,
@@ -300,7 +309,7 @@ pub const World = struct {
 
     mesh: mesher.Mesh = .{}, // Arbeitsspeicher
     shared_list: std.ArrayList(Use) = .empty,
-    small_list: std.ArrayList(struct { use: Use, hidden: u8 }) = .empty,
+    small_list: std.ArrayList(struct { use: Use, hidden: [2]u8 }) = .empty,
     batch: Batch = .{},
 
     pub fn init(gpa: Allocator, g: *Gpu, size: [3]u32) Error!World {
@@ -513,14 +522,23 @@ pub const World = struct {
             solid = solid and m != 0 and !w.clear[m];
             clear = clear and w.clear[m];
         }
-        if (solid) return .{ .kind = .solid, .sides = mesher.covered };
-        if (clear) return .{ .kind = .clear, .glass = glass };
+        if (solid) return .{ .kind = .solid, .sides = mesher.covered, .wet = mesher.covered };
+        if (clear) return .{ .kind = .clear, .wet = mesher.covered, .glass = glass };
         var sides: u8 = mesher.covered;
+        var wet: u8 = mesher.covered;
+        var outline: [6][256]bool = undefined;
         for (0..16) |a| for (0..16) |b| for ([6][3]usize{ .{ 0, a, b }, .{ 15, a, b }, .{ a, 0, b }, .{ a, 15, b }, .{ a, b, 0 }, .{ a, b, 15 } }, 0..) |q, k| {
             const m = v[dagm.voxelIndex(q[0], q[1], q[2])];
-            if (m == 0 or w.clear[m]) sides &= ~(@as(u8, 1) << @intCast(k));
+            const side = @as(u8, 1) << @intCast(k);
+            if (m == 0 or w.clear[m]) sides &= ~side;
+            if (m == 0) wet &= ~side;
+            outline[k][16 * a + b] = m != 0;
         };
-        return .{ .kind = .mixed, .sides = sides, .glass = glass };
+        var rims: [6]u32 = @splat(0);
+        for (&rims, &outline) |*x, *o| if (std.mem.indexOfScalar(bool, o, true) != null) {
+            x.* = @truncate(std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(o)) | 1);
+        };
+        return .{ .kind = .mixed, .sides = sides, .wet = wet, .rims = rims, .glass = glass };
     }
 
     fn isGlass(w: *const World, m: u32) bool {
@@ -835,6 +853,42 @@ pub const World = struct {
         return w.dag.getVoxel(@intCast(x & m), @intCast(y & m), @intCast(z & m));
     }
 
+    pub const Sea = struct { material: u16, above: u32, open: f32 };
+    /// Das Wasser, in dem ein Punkt liegt: sein Material, wie viele Voxel darüber es endet, wie viel Himmel darüber steht
+    pub fn sea(w: *const World, p: [3]f32) ?Sea {
+        var at: [3]i32 = undefined;
+        for (&at, p) |*a, x| {
+            if (!(@abs(x) < 1e6)) return null;
+            a.* = @intFromFloat(@floor(x * 16));
+        }
+        // dicht unter der Oberfläche zählt es noch nicht: die Wellen und Schrägen darauf kennt das Raster nicht
+        const m = w.liquidAt(at) orelse return null;
+        if (w.liquidAt(.{ at[0], at[1] + 1, at[2] }) == null) return null;
+        var above: u32 = 1;
+        while (above < 4080 and w.liquidAt(.{ at[0], at[1] + @as(i32, @intCast(above)), at[2] }) != null) above += if (above & 15 == @as(u32, @intCast(-at[1] & 15)) and w.liquidAt(.{ at[0], at[1] + @as(i32, @intCast(above)) + 15, at[2] }) != null) 16 else 1;
+        var open: f32 = 0;
+        for (0..9) |i| {
+            const d = [3]i32{ @as(i32, @intCast(i % 3)) * 8 - 8, 16, @as(i32, @intCast(i / 3)) * 8 - 8 };
+            open += for (1..33) |t| {
+                const s: i32 = @intCast(t);
+                const v = w.getVoxel(at[0] + d[0] * s, at[1] + d[1] * s, at[2] + d[2] * s);
+                if (v != 0 and !w.clear[v]) break 0;
+            } else 1.0 / 9.0;
+        }
+        return .{ .material = m, .above = above, .open = open };
+    }
+    /// Auch zwischen Blättern steht Wasser, wenn es in derselben Höhe der Zelle welches gibt
+    fn liquidAt(w: *const World, p: [3]i32) ?u16 {
+        const m = w.getVoxel(p[0], p[1], p[2]);
+        if (m == 0) return null;
+        if (w.clear[m]) return if (w.flat[m]) m else null;
+        for ([4][2]i32{ .{ 0, 0 }, .{ 15, 0 }, .{ 0, 15 }, .{ 15, 15 } }) |c| {
+            const n = w.getVoxel((p[0] & ~@as(i32, 15)) + c[0], p[1], (p[2] & ~@as(i32, 15)) + c[1]);
+            if (n != 0 and w.clear[n] and w.flat[n]) return n;
+        }
+        return null;
+    }
+
     /// Erster Voxel entlang eines Strahls (3D-DDA).
     pub fn raycast(w: *const World, origin: [3]f32, direction: [3]f32, max_t: f32) Error!?Hit {
         var o: [3]f64 = undefined;
@@ -1110,13 +1164,14 @@ pub const World = struct {
         const mesh = &w.mesh;
         mesh.clear();
         for (facets) |f| {
-            if (f.material > dagm.max_material) return invalid("Material {d} > {d}", .{ f.material, dagm.max_material });
-            if (f.material != 0 and w.clear[f.material]) return invalid("Durchsichtiges braucht ein eigenes Netz", .{});
+            const own = f.material == 0 or f.material & mesher.own_color != 0;
+            if (f.material & ~@as(u32, mesher.own_color) > dagm.max_material) return invalid("Material {d} > {d}", .{ f.material, dagm.max_material });
+            if (!own and w.clear[f.material]) return invalid("Durchsichtiges braucht ein eigenes Netz", .{});
             const n = mesh.len();
             try mesh.add(w.gpa, f.position, @intCast(f.material));
-            if (mesh.len() == n or f.material != 0) continue;
+            if (mesh.len() == n or !own) continue;
             const a = &mesh.attributes.items[n];
-            a.material = mesher.own_color;
+            a.material = mesher.own_color | @as(u16, @intCast(f.material));
             a.index = mesher.packColor(f.color);
         }
         if (mesh.len() == 0) return invalid("Netz ohne Fläche", .{});
@@ -1284,7 +1339,7 @@ pub const World = struct {
         m.accel_handle = 0;
         const count = if (m.present) m.count else 0;
         const base = if (w.scene.handle != 0) w.shown_count else 0;
-        const windy = w.swaying and w.wind.strength > 0 and base != 0;
+        const windy = (w.drifting or (w.swaying and w.wind.strength > 0)) and base != 0;
         if (count == 0 and !windy) return;
         const size = @sizeOf(optix.Instance);
         const set = &m.sets[m.set];
@@ -1306,7 +1361,7 @@ pub const World = struct {
             const wind = &w.wind;
             const old = if (w.wind_before.strength > 0) &w.wind_before else wind;
             const b = &w.near_box;
-            try w.g.sway(&.{ .from = w.shown.ptr, .to = set.instances.ptr, .count = @intCast(base), .pixel = pixel, .eye = eye, .strength = .{ wind.strength, old.strength }, .direction = wind.direction, .box = .{ b[0][0], b[0][1], b[1][0], b[1][1] }, .phase = wind.phases(), .phase_before = old.phases() });
+            try w.g.sway(&.{ .from = w.shown.ptr, .to = set.instances.ptr, .count = @intCast(base), .pixel = pixel, .eye = eye, .strength = .{ wind.strength, old.strength }, .direction = wind.direction, .box = .{ b[0][0], b[0][1], b[1][0], b[1][1] }, .phase = wind.phases(), .phase_before = old.phases(), .tide = .{ wind.tide(), if (@abs(w.wind_before.time - wind.time) < 1) w.wind_before.tide() else wind.tide() } });
             // beim nächsten Mal ohne Wind steht alles wieder an seinem Platz
             set.turn = 0;
         }
@@ -1323,17 +1378,19 @@ pub const World = struct {
     }
     /// Wie weit der Wind (Stärke 1) Fuß und Spitze einer Zelle trägt. Gleich weit: sie schwankt als
     /// Ganzes, sonst biegt sie sich. Nur bevor sie zum ersten Mal in der Nähe steht.
-    pub fn setSway(w: *World, cell_handle: u32, low: f32, high: f32) Error!void {
+    /// Mit `drift` bewegt sie eine Strömung im Wasser, ob Wind weht oder nicht.
+    pub fn setSway(w: *World, cell_handle: u32, low: f32, high_: f32, drift: bool) Error!void {
+        const high = if (drift) high_ + 4 else high_; // so erkennt sie der Kernel
         if (cell_handle == 0 or cell_handle >= w.handles.items.len) return invalid("Zelle {d} gibt es nicht", .{cell_handle});
-        if (!(@abs(low) <= 1 and @abs(high) <= 1)) return invalid("Zellen schwanken um höchstens 1", .{});
+        if (!(@abs(low) <= 1 and @abs(high_) <= 1)) return invalid("Zellen schwanken um höchstens 1", .{});
         const c = w.cells.getPtr(w.handles.items[cell_handle]) orelse return invalid("Zelle {d} gibt es nicht mehr", .{cell_handle});
         if (c.sway[0] == low and c.sway[1] == high) return;
         if (c.kind != .mixed) return invalid("ganz gefüllte Zellen schwanken nicht", .{});
         if (c.shape != 0 and w.shapes.items[c.shape - 1].mesh.points.items.len != 0) return invalid("runde Formen schwanken nicht", .{});
         if (c.sized or c.state != .bare) return invalid("die Zelle ist schon vernetzt", .{});
         c.sway = .{ low, high };
-        w.swaying = true;
-        if (w.wind.strength > 0) try w.g.enable(2);
+        if (drift) w.drifting = true else w.swaying = true;
+        if (drift or w.wind.strength > 0) try w.g.enable(2);
     }
     pub fn setWind(w: *World, direction: [2]f32, strength: f32, time: f64) Error!void {
         const l = @sqrt(direction[0] * direction[0] + direction[1] * direction[1]);
@@ -1710,8 +1767,11 @@ pub const World = struct {
 
     pub fn setLights(w: *World, list: []const Light) Error!void {
         for (list) |l| if (!std.math.isFinite(l.position[0] + l.position[1] + l.position[2] + l.intensity)) return invalid("ungültiges Licht", .{});
+        w.flickers = for (list) |l| {
+            if (l.flicker != 0) break true;
+        } else false;
         w.lights.clearRetainingCapacity();
-        for (list) |l| try w.lights.append(w.gpa, .{ .position = l.position, .intensity = l.intensity, .color = l.color });
+        for (list) |l| try w.lights.append(w.gpa, .{ .position = l.position, .intensity = l.intensity, .color = l.color, .flicker = l.flicker });
         w.lights_dirty = true;
     }
 
@@ -1746,6 +1806,8 @@ pub const World = struct {
                 }
             };
         }
+        // was flackert, lesen auch die späten Durchläufe des Bildes davor
+        if (w.flickers) try w.g.settle();
         try w.grid_gpu.reserve(w.g, grid.len * @sizeOf(LightCell));
         try w.g.write(w.grid_gpu.ptr, std.mem.sliceAsBytes(grid));
         try w.lights_gpu.reserve(w.g, @max(1, w.lights.items.len) * @sizeOf(GpuLight));
@@ -2328,24 +2390,28 @@ pub const World = struct {
         var clear: mesher.Grid = undefined;
         var filled: mesher.Grid = undefined;
         var cover: mesher.Cover = undefined; // was undurchsichtige Flächen verdeckt
+        var wet: mesher.Cover = undefined; // und was durchsichtige
         var last: u32 = 0;
         var kind: ?@FieldType(Cell, "kind") = null;
         var mixed = false;
         var water = false;
         var sides: u8 = 0;
+        var wets: u8 = 0;
         s.glass = false;
-        for (&solid, &clear, &filled, &cover, ids) |*a, *c, *f, *q, id| {
+        for (&solid, &clear, &filled, &cover, &wet, ids) |*a, *c, *f, *q, *o, id| {
             if (id != last) {
                 last = id;
                 const cell_: ?Cell = if (id == 0) null else w.cells.get(id).?;
                 kind = if (cell_) |x| x.kind else null;
                 sides = if (cell_) |x| x.sides else 0;
+                wets = if (cell_) |x| x.wet else 0;
                 if (cell_) |x| s.glass = s.glass or x.glass;
             }
             a.* = kind == .solid;
             c.* = kind == .clear;
             f.* = a.* or c.*;
             q.* = sides;
+            o.* = wets;
             mixed = mixed or kind == .mixed;
             water = water or c.*;
         }
@@ -2355,25 +2421,27 @@ pub const World = struct {
             const at = mesher.gridIndex(x + 1, y + 1, z + 1);
             const id = ids[at];
             if (id == 0 or filled[at]) continue;
-            var hidden_sides: u8 = 0;
-            for (mesher.stride, 0..) |d, a| {
-                hidden_sides |= (cover[at - d] >> @intCast(2 * a + 1) & 1) << @intCast(2 * a);
-                hidden_sides |= (cover[at + d] >> @intCast(2 * a) & 1) << @intCast(2 * a + 1);
-            }
-            if (hidden_sides == mesher.covered) continue; // rundum verdeckt: kein Strahl kommt hierher
+            var hides = [2]u8{ 0, 0 }; // für Deckendes und Durchsichtiges
+            for (&hides, [2]*const mesher.Cover{ &cover, &wet }) |*h, by| for (mesher.stride, 0..) |d, a| {
+                h.* |= (by[at - d] >> @intCast(2 * a + 1) & 1) << @intCast(2 * a);
+                h.* |= (by[at + d] >> @intCast(2 * a) & 1) << @intCast(2 * a + 1);
+            };
+            if (hides[0] == mesher.covered) continue; // rundum verdeckt: kein Strahl kommt hierher
             const use = Use{ .id = id, .at = @intCast(x + 16 * (y + 16 * z)) };
             const c = w.cells.getPtr(id).?;
             if (!c.sized) try w.measure(c, id);
-            if (c.small == null) try w.shared_list.append(gpa, use) else try w.small_list.append(gpa, .{ .use = use, .hidden = hidden_sides });
+            if (c.small) |list| if (c.solid < list.len) for (mesher.stride, 0..) |d, a| for ([2]usize{ at - d, at + d }, 0..) |n, up| {
+                const k = 2 * a + up;
+                if (c.rims[k] == 0 or ids[n] == 0 or hides[1] >> @intCast(k) & 1 != 0) continue;
+                if (w.cells.getPtr(ids[n]).?.rims[k ^ 1] == c.rims[k]) hides[1] |= @as(u8, 1) << @intCast(k);
+            };
+            if (c.small == null) try w.shared_list.append(gpa, use) else try w.small_list.append(gpa, .{ .use = use, .hidden = hides });
         };
         const start = b.flat.len();
         try mesher.surface(&b.flat, gpa, &solid, &cover, 1, .{ 0, 0, 0 }, std.math.maxInt(usize));
         try w.addSmall(0);
         const middle = b.flat.len();
-        if (water) {
-            for (&cover, clear) |*q, c| q.* |= if (c) mesher.covered else 0;
-            try mesher.surface(&b.flat, gpa, &clear, &cover, 1, .{ 0, 0, 0 }, std.math.maxInt(usize));
-        }
+        if (water) try mesher.surface(&b.flat, gpa, &clear, &wet, 1, .{ 0, 0, 0 }, std.math.maxInt(usize));
         try w.addSmall(1);
         try b.counts.append(gpa, @intCast(middle - start));
         try b.counts.append(gpa, @intCast(b.flat.len() - middle));
@@ -2402,7 +2470,7 @@ pub const World = struct {
             const list = if (part == 0) c.small.?[0..c.solid] else c.small.?[c.solid..];
             const o = [3]f32{ @floatFromInt(q.use.at & 15), @floatFromInt(q.use.at >> 4 & 15), @floatFromInt(q.use.at >> 8) };
             for (list) |x| {
-                if (@as(u32, q.hidden) >> @intCast(x.side) & 1 != 0) continue;
+                if (@as(u32, q.hidden[part]) >> @intCast(x.side) & 1 != 0) continue;
                 var t = x.triangle;
                 for (&t) |*corner| for (corner, o) |*v, d| {
                     v.* += d;
@@ -2762,7 +2830,7 @@ pub const World = struct {
             const c = w.cells.getPtr(u.id).?;
             for (c.shared, 0..) |x, side| if (x.accel.handle != 0) {
                 to[i] = instance(x, maskOf(side, c.glass), base, o);
-                to[i].pad = @bitCast(c.sway);
+                if (side == 0 or c.sway[1] < 2) to[i].pad = @bitCast(c.sway); // das Wasser um eine Pflanze bleibt, wo es ist
                 i += 1;
             };
         }
@@ -2783,7 +2851,8 @@ pub const World = struct {
     /// Hängt das Netz einer Zelle an; ab der zurückgegebenen Stelle ist es durchsichtig.
     /// Bricht ab, sobald es mehr als `most` Dreiecke hat.
     fn addCell(w: *const World, m_out: *mesher.Mesh, id: u32, most: usize) Error!usize {
-        const shape = w.cells.get(id).?.shape;
+        const c = w.cells.getPtr(id).?;
+        const shape = c.shape;
         if (shape != 0) {
             const s = &w.shapes.items[shape - 1];
             const start = m_out.len();
@@ -2801,7 +2870,8 @@ pub const World = struct {
         var solid: mesher.Grid = @splat(false);
         var clear: mesher.Grid = @splat(false);
         var cover: mesher.Cover = @splat(0);
-        var filled: mesher.Cover = @splat(0);
+        // was mit der Strömung geht, steht mitten in ihr: an den Seiten der Zelle hört sie nicht auf
+        var filled: mesher.Cover = @splat(if (c.sway[1] >= 2) mesher.covered else 0);
         var water = false;
         for (0..16) |z| for (0..16) |y| for (0..16) |x| {
             const m = v[dagm.voxelIndex(x, y, z)];

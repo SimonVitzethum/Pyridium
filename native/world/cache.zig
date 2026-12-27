@@ -8,7 +8,7 @@ const files = @import("files.zig");
 const Allocator = std.mem.Allocator;
 const Cache = @This();
 
-const version = 2;
+const version = 3;
 const magic: u64 = 0x646c_6566_7472_6970; // "pirtfeld"
 const page = files.page;
 

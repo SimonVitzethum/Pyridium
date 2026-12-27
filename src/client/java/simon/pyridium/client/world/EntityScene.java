@@ -186,6 +186,7 @@ public final class EntityScene {
         Poser poser = posers[0];
         EntityRenderDispatcher d = mc.getEntityRenderDispatcher();
         poser.begin();
+        poser.body = Shapes.SKIN;
         d.submit(d.extractEntity(me, partial), camera, 0, 0, 0, poses, poser);
         now(self, poser, me.getPosition(partial));
     }
@@ -200,6 +201,7 @@ public final class EntityScene {
         List<Track> all = tracks;
         int before = all.size();
         for (Entity e : mc.level.entitiesForRendering()) {
+            Weather.meet(e, eye, tick);
             if (e instanceof LocalPlayer) continue;
             Tracked own = (Tracked)e;
             Track t = (Track)own.pyridium$track();
@@ -347,12 +349,18 @@ public final class EntityScene {
         return rate < 1e-4f ? LONGEST : Math.clamp((long)Math.sqrt(4 * error / rate), 1, LONGEST);
     }
 
+    private static int body(Entity e) {
+        if (e instanceof net.minecraft.world.entity.player.Player || e instanceof net.minecraft.world.entity.npc.villager.AbstractVillager) return Shapes.SKIN;
+        EntityType<?> t = e.getType();
+        return t == EntityTypes.PIG ? Shapes.SKIN : t == EntityTypes.SLIME ? Shapes.JELLY : 0;
+    }
     private static void pose(Track t, int worker, boolean end, boolean main, CameraRenderState camera, PoseStack poses, float pixel, Vec3 eye) {
         Poser poser = posers[worker];
         poser.begin();
         try {
             if (t.subject instanceof Entity e) {
                 EntityRenderDispatcher d = dispatchers[worker];
+                poser.body = body(e);
                 d.submit(d.extractEntity(e, 1), camera, 0, 0, 0, poses, poser);
             } else {
                 var d = Minecraft.getInstance().getBlockEntityRenderDispatcher();
@@ -433,6 +441,7 @@ public final class EntityScene {
         bob.pyridium$bobHurt(camera, poses);
         if (game.optionsRenderState.bobView) bob.pyridium$bobView(camera, poses);
         poser.direct = true;
+        poser.body = Shapes.SKIN;
         mc.gameRenderer.firstPersonHandsAndItemsRenderer.submitHandsWithItems(camera.cameraEntityPartialTicks, poses, poser,
             player, player.firstPersonHandsAndItems);
         poser.direct = false;

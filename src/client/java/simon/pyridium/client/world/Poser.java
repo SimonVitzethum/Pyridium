@@ -65,7 +65,7 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
     private static final Map<RenderType, PydTexture> TEXTURES = new HashMap<>();
 
     /** Wie ein Modell bemalt ist; darunter je Teil sein Netz */
-    private record Look(PydTexture texture, int tint, float u0, float u1, float v0, float v1) {}
+    private record Look(PydTexture texture, int tint, float u0, float u1, float v0, float v1, int stuff) {}
     private record ItemFace(BakedQuad quad, PydTexture texture, int tint) {}
     /** Dieselben Teile (nicht nur gleiche: das zu vergleichen dauerte länger als sie zu zeigen) mit denselben Farben */
     private record Quads(Object[] parts, int[] tints) {
@@ -94,12 +94,26 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
     boolean direct;
     /** Etwas fehlte noch / geht nur auf dem Hauptfaden */
     boolean incomplete, alone;
+    /** Woraus das Wesen besteht, das gerade kommt: Shapes.SKIN, JELLY oder 0 */
+    int body;
+    private final java.util.IdentityHashMap<RenderType, Integer> stuffs = new java.util.IdentityHashMap<>();
+    /** Der Stoff zu einer Art zu malen; -1: der des Wesens */
+    private int stuff(RenderType type) {
+        Integer have = stuffs.get(type);
+        if (have == null) {
+            String name = type.toString();
+            name = name.substring(0, Math.min(name.length(), 64)); // der Name steht vorn
+            stuffs.put(type, have = type == RenderTypes.lightning() ? Shapes.BOLT : name.contains("glint") ? Shapes.FOIL : name.contains("armor") || name.contains("eyes") ? 0 : -1);
+        }
+        return have < 0 ? body : have;
+    }
 
     Poser() { super(false, new TranslucentFeatureRenderPhase()); }
 
     void begin() {
         count = 0;
         incomplete = alone = false;
+        body = 0;
     }
     int count() { return count; }
     /** Gibt zurück, wie weit sich ein Teil gegen die letzte Haltung bewegt hat */
@@ -187,16 +201,17 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
         PydTexture texture = texture(type);
         if (texture == null) return;
         model.setupAnim(state);
-        var look = new Look(texture, tint, uv == null ? 0 : uv.getU(0), uv == null ? 1 : uv.getU(1), uv == null ? 0 : uv.getV(0), uv == null ? 1 : uv.getV(1));
+        int stuff = stuff(type);
+        var look = new Look(texture, tint, uv == null ? 0 : uv.getU(0), uv == null ? 1 : uv.getU(1), uv == null ? 0 : uv.getV(0), uv == null ? 1 : uv.getV(1), stuff);
         if (!look.equals(last)) {
             last = look;
             painted = looks.computeIfAbsent(look, k -> new Reference2ObjectOpenHashMap<>());
         }
-        visit(model.root(), poses, model.getClass().hashCode() * 31 + type.hashCode(), texture, tint, uv);
+        visit(model.root(), poses, model.getClass().hashCode() * 31 + type.hashCode(), texture, tint, uv, stuff);
     }
 
     /** `key`: der Weg durch das Modell, auf jedem Faden derselbe */
-    private void visit(ModelPart part, PoseStack poses, int key, PydTexture texture, int tint, UvMapping uv) {
+    private void visit(ModelPart part, PoseStack poses, int key, PydTexture texture, int tint, UvMapping uv, int stuff) {
         if (!part.visible) return;
         poses.pushPose();
         part.translateAndRotate(poses);
@@ -204,14 +219,14 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
         if (!part.skipDraw && !access.pyridium$cubes().isEmpty()) {
             Geometry g = painted.get(part);
             if (g == null) {
-                var surfaces = Shapes.partSurfaces(access.pyridium$cubes(), texture, tint, uv);
+                var surfaces = Shapes.partSurfaces(access.pyridium$cubes(), texture, tint, uv, stuff);
                 g = shape(surfaces, surfaces);
                 if (g != null) painted.put(part, g);
             }
             put(g, key, poses);
         }
         int child = 1;
-        for (ModelPart c : access.pyridium$children().values()) visit(c, poses, key * 31 + child++, texture, tint, uv);
+        for (ModelPart c : access.pyridium$children().values()) visit(c, poses, key * 31 + child++, texture, tint, uv, stuff);
         poses.popPose();
     }
 
@@ -219,7 +234,7 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
     public void submitItem(PoseStack poses, ItemDisplayContext display, int light, int overlay, int outline,
         int[] tints, ItemQuads quads, ItemStackRenderState.FoilType foil) {
         // der Name bleibt derselbe, auch wenn der Gegenstand in der Hand wechselt
-        quads(poses, new Object[]{quads}, List.of(quads.all()), tints, 0x17E30000 + display.ordinal());
+        quads(poses, new Object[]{quads, foil}, List.of(quads.all()), tints, 0x17E30000 + display.ordinal(), foil != ItemStackRenderState.FoilType.NONE);
     }
     @Override
     public void submitBlockModel(PoseStack poses, RenderType type, List<BlockStateModelPart> parts, int[] tints, int light, int overlay, int outline) {
@@ -229,7 +244,7 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
             all.add(part.getQuads(null));
             for (Direction d : Direction.values()) all.add(part.getQuads(d));
         }
-        quads(poses, parts.toArray(), all, tints, 0xB10C);
+        quads(poses, parts.toArray(), all, tints, 0xB10C, false);
     }
     @Override
     public void submitMovingBlock(PoseStack poses, MovingBlockRenderState block, int outline) {
@@ -247,15 +262,15 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
     public void submitBlockModel(PoseStack poses, Function<ChunkSectionLayer, RenderType> types, boolean translucent, List<BlockStateModelPart> parts,
         Mesh mesh, int[] tints, int light, int overlay, int outline) {
         if (!parts.isEmpty()) submitBlockModel(poses, RenderTypes.cutoutMovingBlock(), parts, tints, light, overlay, outline);
-        mesh(poses, mesh, tints, 0xB10D);
+        mesh(poses, mesh, tints, 0xB10D, false);
     }
     @Override
     public void submitItem(PoseStack poses, ItemDisplayContext display, int light, int overlay, int outline, int[] tints, ItemQuads quads, MeshView mesh,
         ItemStackRenderState.FoilType foil) {
         if (!quads.all().isEmpty()) submitItem(poses, display, light, overlay, outline, tints, quads, foil);
-        mesh(poses, mesh, tints, 0x17E40000 + display.ordinal());
+        mesh(poses, mesh, tints, 0x17E40000 + display.ordinal(), foil != ItemStackRenderState.FoilType.NONE);
     }
-    private void mesh(PoseStack poses, MeshView mesh, int[] tints, int name) {
+    private void mesh(PoseStack poses, MeshView mesh, int[] tints, int name, boolean foil) {
         if (mesh == null || mesh.size() == 0) return;
         boolean before = incomplete;
         incomplete = false;
@@ -267,12 +282,12 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
             int i = q.tintIndex(), tint = i >= 0 && i < tints.length ? tints[i] : -1;
             List<Vertex> vertices = new ArrayList<>(4);
             for (int c = 0; c < 4; c++) vertices.add(new Vertex(q.x(c), q.y(c), q.z(c), q.u(c), q.v(c), ARGB.multiply(q.color(c), tint)));
-            surfaces.add(new Surface(texture, List.copyOf(vertices)));
+            surfaces.add(new Surface(texture, List.copyOf(vertices), foil ? Shapes.FOIL : 0));
         });
         if (!incomplete && !surfaces.isEmpty()) put(shape(surfaces, surfaces), name, poses);
         incomplete |= before;
     }
-    private void quads(PoseStack poses, Object[] parts, List<List<BakedQuad>> lists, int[] tints, int name) {
+    private void quads(PoseStack poses, Object[] parts, List<List<BakedQuad>> lists, int[] tints, int name, boolean foil) {
         Geometry g = known.get(new Quads(parts, tints));
         if (g == null) {
             boolean before = incomplete;
@@ -289,7 +304,9 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
                     long uv = quad.packedUV(c);
                     vertices.add(new Vertex(p.x(), p.y(), p.z(), UVPair.unpackU(uv), UVPair.unpackV(uv), tint));
                 }
-                surfaces.add(new Surface(texture, List.copyOf(vertices)));
+                String what = material.sprite().contents().name().getPath();
+                boolean pearl = what.startsWith("item/ender_") || what.equals("item/amethyst_shard") || what.equals("item/nether_star") || what.contains("nautilus_shell");
+                surfaces.add(new Surface(texture, List.copyOf(vertices), foil ? Shapes.FOIL : pearl ? Shapes.PEARL : 0));
             }
             if (!incomplete) g = surfaces.isEmpty() ? new Geometry(0) : shape(surfaces, surfaces);
             if (g != null) known.put(new Quads(parts, tints.clone()), g);
@@ -307,6 +324,7 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
         PydTexture texture = texture(type);
         if (!incomplete) {
             var consumer = new Shapes.SurfaceConsumer(texture);
+            consumer.stuff = stuff(type);
             renderer.render(new PoseStack().last(), consumer);
             List<Surface> surfaces = consumer.finish();
             if (!surfaces.isEmpty()) put(shape(surfaces, surfaces), type.hashCode(), poses);
@@ -339,7 +357,7 @@ final class Poser extends SubmitNodeCollection implements SubmitNodeCollector {
             record Fire(TextureAtlasSprite sprite, boolean turned, int step) {}
             Geometry g = shape(new Fire(fire, turned, Math.floorMod(Crowd.ticks, 32)), List.of(new Surface(texture, List.of(
                 new Vertex(-.5f, 0, 0, u1, fire.getV1(), -1), new Vertex(.5f, 0, 0, u0, fire.getV1(), -1),
-                new Vertex(.5f, 1.4f, 0, u0, fire.getV0(), -1), new Vertex(-.5f, 1.4f, 0, u1, fire.getV0(), -1)))));
+                new Vertex(.5f, 1.4f, 0, u0, fire.getV0(), -1), new Vertex(-.5f, 1.4f, 0, u1, fire.getV0(), -1)), Shapes.FIRE)));
             poses.pushPose();
             poses.translate(0, y, z);
             poses.scale(r, 1, 1);
