@@ -91,10 +91,12 @@ final class PackExport {
 		JsonObject data = new JsonObject();
 		for (String k : DATA) data.add(k, json(all.get(k)));
 		runtimeBiomes(server.registryAccess().lookupOrThrow(Registries.BIOME), data.getAsJsonObject("biome"));
+		sum.update(new Gson().toJson(data).getBytes(StandardCharsets.UTF_8));
+		sorted(sum, blocks);
+		sorted(sum, biomes);
 		data.add("tags_block", blocks);
 		data.add("tags_biome", biomes);
 		byte[] text = new Gson().toJson(data).getBytes(StandardCharsets.UTF_8);
-		sum.update(text);
 		Path dir = cache.resolve(HexFormat.of().formatHex(sum.digest(), 0, 8));
 		if (Files.isRegularFile(dir.resolve("data.json"))) return dir;
 		long t = System.nanoTime();
@@ -147,6 +149,15 @@ final class PackExport {
 		JsonObject o = new JsonObject();
 		files.forEach((k, v) -> o.add(k, JsonParser.parseString(new String(v, StandardCharsets.UTF_8))));
 		return o;
+	}
+
+	/** Die Reihenfolge in den Listen wechselt bei jedem Start, für die Prüfsumme zählt nur der Inhalt */
+	private static void sorted(MessageDigest sum, JsonObject tags) {
+		for (var e : tags.entrySet()) {
+			sum.update((e.getKey() + '\n').getBytes(StandardCharsets.UTF_8));
+			e.getValue().getAsJsonArray().asList().stream().map(JsonElement::getAsString).sorted()
+				.forEach(v -> sum.update((v + ' ').getBytes(StandardCharsets.UTF_8)));
+		}
 	}
 
 	private static <T> JsonObject tags(Registry<T> registry, boolean nested) {

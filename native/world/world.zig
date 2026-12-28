@@ -779,6 +779,21 @@ const World = struct {
             gpa.free(q.there);
         }
     };
+    /// Aus rohen Blöcken wird ein Stück Ferne, das der Bildfaden abholt
+    fn finishRaw(w: *World, q: *Raw) void {
+        defer q.deinit();
+        const b = w.finish(q) catch return orelse return;
+        if (q.some) {
+            b.state = .old;
+            w.offer(b, q.r);
+        } else if (w.landing) {
+            // erst zeigen, dann schreiben
+            const x = clone(b) catch return;
+            w.offer(b, q.r);
+            defer drop(x);
+            if (w.cache.on() and w.kinds.seed != 0) w.keep(x, q.r, q.key) catch {};
+        } else w.offer(w.store(b, q.r, q.key), q.r);
+    }
     const feeders_most = 1; // mehr Streifen zugleich verdrängen einander die Kacheln
     fn work(w: *World) void {
         while (!w.stop.load(.acquire)) {
@@ -812,18 +827,7 @@ const World = struct {
             }
             defer _ = w.busy.fetchSub(1, .monotonic);
             if (raw) |*q| {
-                defer q.deinit();
-                const b = w.finish(q) catch continue orelse continue;
-                if (q.some) {
-                    b.state = .old;
-                    w.offer(b, q.r);
-                } else if (w.landing) {
-                    // erst zeigen, dann schreiben
-                    const x = clone(b) catch continue;
-                    w.offer(b, q.r);
-                    defer drop(x);
-                    if (w.cache.on() and w.kinds.seed != 0) w.keep(x, q.r, q.key) catch {};
-                } else w.offer(w.store(b, q.r, q.key), q.r);
+                w.finishRaw(q);
             } else if (patch) |x| {
                 w.piece(x) catch {};
             } else if (group) |g| {
@@ -999,6 +1003,15 @@ const World = struct {
                     defer w.lock.unlock();
                     if (w.raw.items.len < 2) {
                         w.raw.append(gpa, raw.*) catch return t.fail();
+                        q.raw = null;
+                        break;
+                    }
+                    // Holt gerade niemand ab, nimmt auch kein anderer Faden mehr etwas an. Beim Verlassen der Welt wartet
+                    // der Bildfaden auf den Server und der auf uns: also selbst fertig machen statt zu warten
+                    if (w.ready.items.len >= 4) {
+                        w.lock.unlock();
+                        defer w.lock.lock();
+                        w.finishRaw(raw);
                         q.raw = null;
                         break;
                     }
