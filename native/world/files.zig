@@ -187,6 +187,17 @@ pub fn chance() u64 {
     _ = c.clock_gettime(.REALTIME, &t);
     return std.hash.Wyhash.hash(@bitCast(@as(i64, t.nsec)), std.mem.asBytes(&t.sec));
 }
+/// Wartet auf eine Sperre. Wer sie hält, ist vielleicht verdrängt, und zwar von uns: dann hilft nur, Platz zu machen
+pub fn seize(m: *std.atomic.Mutex) void {
+    var n: u32 = 0;
+    while (!m.tryLock()) : (n += 1) {
+        if (n < 64) {
+            std.atomic.spinLoopHint();
+        } else if (windows) {
+            w.Sleep(@intFromBool(n > 80));
+        } else _ = c.nanosleep(&.{ .sec = 0, .nsec = 20_000 }, null);
+    }
+}
 pub fn sleep(ms: u32) void {
     if (windows) return w.Sleep(ms);
     _ = c.nanosleep(&.{ .sec = 0, .nsec = @as(i64, ms) * 1_000_000 }, null);
@@ -236,6 +247,30 @@ pub fn gentle(level: i32) void {
         _ = F.SetThreadPriority(F.GetCurrentThread(), -2);
     }
 }
+/// Auf diesen Faden wartet das Bild: Vorrang, soweit das System es erlaubt, und kurze Zeitscheiben, damit er
+/// nach dem Aufwachen gleich an die Reihe kommt. Immer wieder: Ruft ein Faden zum ersten Mal Java, stellt die JVM ihn
+/// zurück auf den gewöhnlichen Rang. Dasselbe gilt für `gentle`
+pub fn urgent() void {
+    if (builtin.os.tag == .linux) {
+        if (linux.syscall2(.getpriority, 0, 0) != given) given = hasten(0);
+    } else if (builtin.os.tag == .windows) {
+        const F = struct {
+            extern "kernel32" fn GetCurrentThread() callconv(.winapi) *anyopaque;
+            extern "kernel32" fn SetThreadPriority(t: *anyopaque, p: c_int) callconv(.winapi) c_int;
+        };
+        _ = F.SetThreadPriority(F.GetCurrentThread(), 1);
+    }
+}
+threadlocal var given: usize = 0; // der Rang, wie ihn `getpriority` nennt
+fn hasten(thread: usize) usize {
+    const Attr = extern struct { size: u32 = 48, policy: u32 = 0, flags: u64 = 0, nice: i32, priority: u32 = 0, runtime: u64, deadline: u64 = 0, period: u64 = 0 };
+    var level: i32 = -10;
+    while (level <= 0) : (level += 2) {
+        const a = Attr{ .nice = level, .runtime = 500_000 };
+        if (linux.syscall3(.sched_setattr, thread, @intFromPtr(&a), 0) == 0) break;
+    }
+    return linux.syscall2(.getpriority, 0, thread);
+}
 /// Name dieses Fadens, wie ihn Werkzeuge zeigen
 pub fn title(text: [*:0]const u8) void {
     if (builtin.os.tag == .linux) _ = linux.prctl(@intFromEnum(linux.PR.SET_NAME), @intFromPtr(text), 0, 0, 0);
@@ -284,6 +319,15 @@ pub fn calm() void {
                     var b: [64]u8 = undefined;
                     var text: [32]u8 = undefined;
                     const comm = read(std.fmt.bufPrintSentinel(&b, "/proc/self/task/{d}/comm", .{id}, 0) catch continue, &text);
+                    // Auf diese wartet das Bild
+                    for ([_][]const u8{ "GC Thread", "VM Thread", "Pyridium-Wesen" }) |k| if (std.mem.startsWith(u8, comm, k)) {
+                        _ = hasten(id);
+                        seen.put(std.heap.smp_allocator, id, {}) catch {};
+                    };
+                    if (std.mem.eql(u8, comm, "Server thread")) { // startet vielleicht der Bildfaden, dann erbt er dessen Vorrang
+                        yield(id, 0);
+                        seen.put(std.heap.smp_allocator, id, {}) catch {};
+                    }
                     for ([_][]const u8{ "Worker-", "IO-Worker-", "C1 Compiler", "C2 Compiler", "ForkJoinPool", "Download-" }) |k| if (std.mem.startsWith(u8, comm, k)) {
                         yield(id, if (std.mem.startsWith(u8, comm, "Worker-Pyridgen")) 10 else 5);
                         seen.put(std.heap.smp_allocator, id, {}) catch {};

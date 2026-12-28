@@ -97,7 +97,7 @@ pub const Surf = struct {
     pub fn init(al: std.mem.Allocator, sys: *const Sys) !*Surf {
         const q = try al.create(Surf);
         const g = sys.g;
-        q.* = .{ .sys = sys, .g = g, .al = al, .arena = .init(std.heap.page_allocator), .vein = try al.alloc(w.Region.Bits, sys.veins.count() + 1), .memo = try al.alloc([16]u16, g.conds.items.len), .memoOk = try al.alloc(u16, g.conds.items.len), .noise = try al.alloc([16][16]f32, g.uses.items.len), .noiseOk = try al.alloc(bool, g.uses.items.len) };
+        q.* = .{ .sys = sys, .g = g, .al = al, .arena = .init(@import("vault.zig").empty), .vein = try al.alloc(w.Region.Bits, sys.veins.count() + 1), .memo = try al.alloc([16]u16, g.conds.items.len), .memoOk = try al.alloc(u16, g.conds.items.len), .noise = try al.alloc([16][16]f32, g.uses.items.len), .noiseOk = try al.alloc(bool, g.uses.items.len) };
         q.steps[0] = true;
         for (g.conds.items) |c| switch (c.t) {
             .y => q.step(c.a),

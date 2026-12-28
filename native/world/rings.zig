@@ -56,7 +56,7 @@ const Level = struct {
     id: u32,
     lo: [2]i32 = @splat(0), // Kacheln, von
     hi: [2]i32 = @splat(0), // bis davor
-    held: std.AutoHashMapUnmanaged([2]i32, *Held) = .empty,
+    held: p.Map([2]i32, *Held) = .empty,
     radius: i32,
     over: bool, // liegt vielleicht über dem Feld: eine Kachel ist höchstens eine Region
     left: u32 = 0, // Aufträge, die noch fehlen
@@ -66,7 +66,7 @@ const Level = struct {
 };
 const Late = struct { level: u8, at: [2]i32, keep: Mask };
 const Job = struct { level: u8, at: [2]i32, need: Mask };
-const Result = struct { job: Job, places: std.ArrayList([3]i32) = .empty, data: std.ArrayList(Data) = .empty, used: Kinds.Set = .empty, fits: bool = true };
+const Result = struct { job: Job, places: std.ArrayList([3]i32) = .empty, data: std.ArrayList(Data) = .empty, used: Kinds.Set = .empty, fits: bool = true, next: ?*Result = null };
 
 levels: [12]Level = undefined,
 count: usize = 0,
@@ -81,7 +81,7 @@ stop: std.atomic.Value(bool) = .init(false),
 alive: std.atomic.Value(u32) = .init(0), // so viele rechnen oder fangen gleich an
 next: std.atomic.Value(usize) = .init(0),
 jobs: std.ArrayList(Job) = .empty,
-lock: std.atomic.Mutex = .unlocked,
+inbox: std.atomic.Value(?*Result) = .init(null), // frisch Gerechnetes, das Neueste zuerst; ohne Sperre, denn wer rechnet, wird verdrängt
 ready: std.ArrayList(*Result) = .empty,
 waiting: std.atomic.Value(u32) = .init(0), // Abschnitte, die noch niemand abgeholt hat
 from: From = undefined,
@@ -99,8 +99,22 @@ each: f64 = 0.003, // Millisekunden, die `receive` für einen Abschnitt braucht
 fn check(rc: c_int) !void {
     try Kinds.check(rc);
 }
-fn hold(q: *Rings) void {
-    while (!q.lock.tryLock()) std.Thread.yield() catch {};
+/// Holt Fertiges nach `ready`, in der Reihenfolge, in der es kam; nur für den einen Faden, der es abnimmt
+fn collect(q: *Rings) !void {
+    var n: usize = 0;
+    var all = q.inbox.swap(null, .acquire);
+    var it = all;
+    while (it) |r| : (it = r.next) n += 1;
+    q.ready.ensureUnusedCapacity(gpa, n) catch |e| {
+        while (all) |r| {
+            all = r.next;
+            drop(r);
+        }
+        return e;
+    };
+    const from = q.ready.items.len;
+    while (all) |r| : (all = r.next) q.ready.appendAssumeCapacity(r);
+    std.mem.reverse(*Result, q.ready.items[from..]);
 }
 
 pub fn open(q: *const Rings) bool {
@@ -146,6 +160,7 @@ fn pause(q: *Rings) void {
 }
 pub fn halt(q: *Rings) void {
     q.pause();
+    q.collect() catch {};
     for (q.ready.items) |r| drop(r);
     q.ready.clearRetainingCapacity();
     q.waiting.store(0, .monotonic);
@@ -272,6 +287,7 @@ fn stage(q: *Rings, ctx: *p.Context, pixel: f64) !void {
 /// `came`: ob das genaue Gelände einer Region schon da ist
 pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, eye: [3]f64, came: anytype) !void {
     q.pause();
+    try q.collect();
     try q.settle(ctx, std.math.inf(f64));
     const pixel = pixelFor(height);
     if (q.pixel != pixel) try q.clear(ctx);
@@ -436,8 +452,8 @@ fn measure(q: *Rings) void {
 fn work(q: *Rings, i_: usize, n: usize) void {
     q.start(i_ + 1, n);
     defer _ = q.alive.fetchSub(1, .release);
-    files.gentle(15);
     while (!q.stop.load(.acquire)) {
+        files.gentle(5); // nicht der Leerlauf-Rang: neben dem Erzeugen der Chunks bliebe die Ferne sonst Sekunden leer
         if (q.waiting.load(.monotonic) > 12 << 10) {
             files.sleep(4);
             continue;
@@ -445,10 +461,9 @@ fn work(q: *Rings, i_: usize, n: usize) void {
         const i = q.next.fetchAdd(1, .monotonic);
         if (i >= q.jobs.items.len) return;
         const r = q.make(q.jobs.items[i]) catch null orelse return;
-        q.hold();
-        defer q.lock.unlock();
-        q.ready.append(gpa, r) catch return drop(r);
         _ = q.waiting.fetchAdd(@intCast(r.data.items.len), .monotonic);
+        r.next = q.inbox.load(.monotonic);
+        while (q.inbox.cmpxchgWeak(r.next, r, .release, .monotonic)) |now| r.next = now;
     }
 }
 /// Die Spalten einer Kachel und eine Reihe ringsum
@@ -730,7 +745,9 @@ inline fn put(room: *[rows]p.Section, some: *u32, i: usize, y: i32, cell: u16) v
 
 /// Setzt ein, was fertig ist, höchstens `ms` lang; wahr, wenn sich etwas geändert hat
 pub fn receive(q: *Rings, ctx: *p.Context, ms: f64, eye: [3]f64, came: anytype) !bool {
-    if (!q.open() or q.full or q.ready.items.len == 0) return false;
+    if (!q.open() or q.full) return false;
+    try q.collect();
+    if (q.ready.items.len == 0) return false;
     var room: [2]u64 = undefined;
     try check(p.pyr_memory(ctx, &room[0], &room[1]));
     if (room[0] < spare) {
@@ -753,25 +770,17 @@ pub fn receive(q: *Rings, ctx: *p.Context, ms: f64, eye: [3]f64, came: anytype) 
         at.clearRetainingCapacity();
         packs.clearRetainingCapacity();
         var sum: usize = 0;
-        {
-            q.hold();
-            defer q.lock.unlock();
-            try batch.ensureTotalCapacity(gpa, q.ready.items.len);
-            for (q.ready.items) |r| {
-                if (batch.items.len != 0 and (r.job.level != batch.items[0].job.level or sum + r.data.items.len > most)) break;
-                batch.appendAssumeCapacity(r);
-                sum += r.data.items.len;
-            }
+        try q.collect();
+        for (q.ready.items) |r| {
+            if (batch.items.len != 0 and (r.job.level != batch.items[0].job.level or sum + r.data.items.len > most)) break;
+            try batch.append(gpa, r);
+            sum += r.data.items.len;
         }
         // Ihre Arten von Blöcken müssen da sein
         var n: usize = 0;
         while (n < batch.items.len and try q.from.kinds.dress(ctx, &batch.items[n].used, 4)) n += 1;
         if (n == 0) break;
-        {
-            q.hold();
-            defer q.lock.unlock();
-            q.ready.replaceRangeAssumeCapacity(0, n, &.{});
-        }
+        q.ready.replaceRangeAssumeCapacity(0, n, &.{});
         const before = files.now();
         defer for (batch.items[0..n]) |r| drop(r);
         const l = &q.levels[batch.items[0].job.level];

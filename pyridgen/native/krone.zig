@@ -20,7 +20,7 @@ pub fn learn(al: std.mem.Allocator, a: *const la.All, seed: i64, each: usize, th
     o.* = .{};
     const T = struct { x: i32, z: i32, b: u8 };
     var todo: std.ArrayList(T) = .empty;
-    var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var tmp = std.heap.ArenaAllocator.init(@import("vault.zig").empty);
     defer tmp.deinit();
     const gd = try Ground.init(tmp.allocator(), a.g, a.bt, a.plan);
     var seen: [128]u8 = @splat(0);
@@ -47,7 +47,7 @@ pub fn learn(al: std.mem.Allocator, a: *const la.All, seed: i64, each: usize, th
             j.work() catch @panic("Bewuchs");
         }
         fn work(j: *@This()) !void {
-            var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            var ar = std.heap.ArenaAllocator.init(@import("vault.zig").empty);
             defer ar.deinit();
             const aa = ar.allocator();
             const area = try w.Area.init(aa, j.a.g, j.a.bt, j.a.cv, 0, 0, 1);

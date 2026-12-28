@@ -172,7 +172,7 @@ pub fn load(s: *Cache, gpa: Allocator, r: [2]i32, k: ?u64) !?File {
         files.unmap(m);
         return null;
     };
-    while (!s.lock.tryLock()) std.Thread.yield() catch {};
+    files.seize(&s.lock);
     defer s.lock.unlock();
     s.maps.append(gpa, m) catch |e| {
         files.unmap(m);

@@ -6,7 +6,6 @@
 //! Alle Aufrufe von demselben Faden.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const p = @import("pyrit");
 const files = @import("files.zig");
 comptime {
@@ -82,7 +81,7 @@ const rest = files.sleep;
 const Lock = struct {
     m: std.atomic.Mutex = .unlocked,
     fn lock(l: *Lock) void {
-        while (!l.m.tryLock()) std.Thread.yield() catch {};
+        files.seize(&l.m);
     }
     fn unlock(l: *Lock) void {
         l.m.unlock();
@@ -91,11 +90,12 @@ const Lock = struct {
 
 const Column = struct {
     sections: [layers]?*[4096]u16 = @splat(null), // Zellen, x + 16 (z + 16 y); null: Luft
+    stood: std.StaticBitSet(layers) = .empty, // liegt im Feld, wenn auch vielleicht noch nicht im letzten Stand
     got: std.StaticBitSet(layers) = .empty, // schon übergeben; bis dahin gilt, was vorher dort zu sehen war
 };
 /// Übergebene Abschnitte, je Region eine Tabelle: Eine einzige würde beim Wachsen Hunderttausende auf einmal umräumen
 const Shown = struct {
-    const Table = std.AutoHashMapUnmanaged([3]i32, Data);
+    const Table = p.Map([3]i32, Data);
     of: std.AutoArrayHashMapUnmanaged([2]i32, *Table) = .empty,
     n: usize = 0,
 
@@ -168,7 +168,7 @@ const Source = struct {
 };
 const Lamps = std.ArrayList(p.Light);
 /// Fertig gerechnet von einem Faden für die Ferne
-const Batch = struct { made: std.ArrayList(Made) = .empty, used: Kinds.Set = .empty, lamps: std.AutoHashMapUnmanaged([2]i32, Lamps) = .empty, next: usize = 0, region: [2]i32 = .{ 0, 0 }, state: enum { some, whole, old } = .some }; // whole: dabei bleibt es, old: besser als nichts
+const Batch = struct { made: std.ArrayList(Made) = .empty, used: Kinds.Set = .empty, lamps: p.Map([2]i32, Lamps) = .empty, next: usize = 0, region: [2]i32 = .{ 0, 0 }, state: enum { some, whole, old } = .some }; // whole: dabei bleibt es, old: besser als nichts
 
 const World = struct {
     ctx: *p.Context,
@@ -187,14 +187,14 @@ const World = struct {
     laid: bool = false, // das Feld gibt es; `base` darf sich ändern, solange es leer ist
     kinds: Kinds,
     stone: u32,
-    columns: std.AutoHashMapUnmanaged([2]i32, *Column) = .empty,
+    columns: p.Map([2]i32, *Column) = .empty,
     dirty: std.AutoArrayHashMapUnmanaged([3]i32, void) = .empty,
     fresh: std.AutoArrayHashMapUnmanaged([2]i32, u64) = .empty, // in `came`, aber noch nicht gebaut: bis wohin der Renderer kommen muss
     picture_ms: f32 = 8, // Strahlen und Filter, gemittelt
     starved: u8 = 0, // so viele Bilder lang kam `receive` nicht an die Reihe
     veil_at: f64 = 0,
     shown: Shown = .{}, // was gerade gilt; gehört uns
-    lamps: std.AutoHashMapUnmanaged([3]i32, Lamps) = .empty, // je Abschnitt; y = -1: ganze Spalte aus der Ferne
+    lamps: p.Map([3]i32, Lamps) = .empty, // je Abschnitt; y = -1: ganze Spalte aus der Ferne
     lit: ?[2]i32 = null,
     lamps_changed: bool = false,
     lamps_at: f64 = 0,
@@ -238,14 +238,14 @@ const World = struct {
     lock: Lock = .{},
     ready: std.ArrayList(*Batch) = .empty,
     full: bool = false, // kein Platz mehr für Ferne
-    came: std.AutoHashMapUnmanaged([2]i32, bool) = .empty, // Regionen, aus denen nichts mehr kommt; true: auch nicht mit einer anderen Quelle
-    aged: std.AutoHashMapUnmanaged([2]i32, void) = .empty, // hier steht noch ein älterer Stand
+    came: p.Map([2]i32, bool) = .empty, // Regionen, aus denen nichts mehr kommt; true: auch nicht mit einer anderen Quelle
+    aged: p.Map([2]i32, void) = .empty, // hier steht noch ein älterer Stand
     at: [3]f64 = @splat(0), // das Auge im letzten Bild
     landed: u32 = 0, // Bilder, seit alles da ist
     wide: Rings = .{}, // weiter als das Feld
     sight: i64 = 1 << 18, // so weit soll man sehen, in Blöcken; 0: nur, was das Spiel selbst geladen hat
-    holed: std.AutoHashMapUnmanaged([2]i32, void) = .empty, // davon zeigt das Feld erst einen Teil
-    asked: std.AutoHashMapUnmanaged([2]i32, void) = .empty, // Regionen, die seit `halt` gesucht werden
+    holed: p.Map([2]i32, void) = .empty, // davon zeigt das Feld erst einen Teil
+    asked: p.Map([2]i32, void) = .empty, // Regionen, die seit `halt` gesucht werden
     sought: [2]f64 = @splat(0), // dort stand die Kamera dabei
     corner: [2]i32 = .{ 0, 0 }, // hier beginnt das Feld in der Welt; es zieht mit der Kamera
     next: ?[2]i32 = null, // dorthin zieht es gerade
@@ -383,7 +383,8 @@ const World = struct {
             return k.w.leaves(r);
         }
         pub fn stands(k: @This(), chunk: [2]i32) bool {
-            return k.w.dirty.count() < 256 and k.w.columns.contains(chunk); // sonst fehlt davon noch viel im Feld
+            const c = k.w.columns.get(chunk) orelse return false;
+            return c.stood.count() == layers; // vorher fehlt davon noch etwas im Feld
         }
     };
     /// Je weiter alles steht, desto klarer ist die Luft: am Rand bleibt gleich viel zu sehen
@@ -441,6 +442,7 @@ const World = struct {
         w.full = false;
         var ic = w.columns.iterator();
         while (ic.next()) |e| if (stay) {
+            e.value_ptr.*.stood = .empty;
             for (0..layers) |y| try w.dirty.put(gpa, .{ e.key_ptr[0], @intCast(y), e.key_ptr[1] }, {});
         } else free(e.value_ptr.*);
         if (!stay) w.columns.clearRetainingCapacity();
@@ -796,6 +798,7 @@ const World = struct {
             k += 1;
         };
         try w.give(places, out[0..k], false);
+        for (at) |q| if (w.columns.get(.{ q[0], q[2] })) |c| c.stood.set(@intCast(q[1]));
         return true;
     }
     /// Übergibt gepackte Abschnitte; `data` gehört danach der Welt
@@ -1173,8 +1176,8 @@ const World = struct {
     }
     const feeders_most = 1; // mehr Streifen zugleich verdrängen einander die Kacheln
     fn work(w: *World) void {
-        @import("files.zig").gentle(5);
         while (!w.stop.load(.acquire)) {
+            files.gentle(5);
             w.lock.lock();
             const waiting = w.ready.items.len;
             var raw: ?Raw = null;
@@ -1413,12 +1416,10 @@ const World = struct {
         wet: Bits, // enthält Wasser
         free: Bits, // vom Himmel her zu sehen
         top: usize = 0, // ab hier ist alles Luft
-        const pages = std.heap.page_allocator; // nur dort ist alles leer
+        const pages = p.empty; // nur dort ist alles leer
         fn init() !Patchwork {
             const g = try pages.alloc(u16, n_ * n_ * tall);
             errdefer pages.free(g);
-            // Große Seiten würden auch die Luft belegen
-            if (builtin.os.tag == .linux) _ = std.os.linux.madvise(@ptrCast(@alignCast(g.ptr)), g.len * 2, std.os.linux.MADV.NOHUGEPAGE);
             const m = try pages.alignedAlloc(u16, .@"8", 3 * lanes * tall * n_);
             const l = lanes * tall * n_;
             return .{ .g = g, .solid = m[0..l], .wet = @alignCast(m[l .. 2 * l]), .free = @alignCast(m[2 * l ..]) };
@@ -2203,6 +2204,7 @@ const aside = struct {
     fn work(w: *World) void {
         const v = w.due orelse return;
         w.due = null;
+        files.urgent();
         rc = done(w.tend(v));
         if (rc == 0) rc = done(w.recenter());
         w.told = w.stats;
@@ -2329,6 +2331,7 @@ export fn pmc_frame(view: *const View) c_int {
     const w = mine() orelse return 1;
     if (aside.rc != 0) return aside.rc;
     aside.draws = true;
+    files.urgent();
     const x = done(w.frame(view));
     w.told = w.stats;
     return x;

@@ -21,7 +21,9 @@ public class MinecraftMixin {
 	@Inject(method = "runTick", at = @At("TAIL"))
 	private void pyridium$idle(boolean advance, CallbackInfo ci) {
 		Minecraft mc = (Minecraft)(Object)this;
-		if (mc.level == null) simon.pyridium.client.world.Arrival.idle(mc);
+		if (mc.level != null) return;
+		simon.pyridium.client.world.Arrival.idle(mc);
+		if (mc.gui.overlay() == null) simon.pyridium.client.world.Classes.warm(); // erst nach dem Laden der Ressourcen
 	}
 
 	/** Testschalter -Dpyridium.autoQuit=Sekunden: "Speichern und zum Titelbild" ausloesen */

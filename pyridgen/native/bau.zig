@@ -1,6 +1,5 @@
 //! Bauvorlagen: Drehen, Regeln, Setzen, Anschlussformen
 const std = @import("std");
-const thin = @import("laden.zig").thin;
 const pv = @import("provider.zig");
 const dt = @import("data.zig");
 const vw = @import("view.zig");
@@ -363,17 +362,15 @@ threadlocal var room: ?[]Item = null;
 threadlocal var wet: ?[]P = null;
 /// Dieser Faden ruht
 pub fn leave() void {
-    if (room) |b| std.heap.page_allocator.free(b);
-    if (wet) |b| std.heap.page_allocator.free(b);
+    if (room) |b| @import("vault.zig").empty.free(b);
+    if (wet) |b| @import("vault.zig").empty.free(b);
     room = null;
     wet = null;
 }
 fn space() []Item {
     if (room) |b| return b;
-    room = std.heap.page_allocator.alloc(Item, 48 * 48 * 48) catch @panic("Speicher");
-    wet = std.heap.page_allocator.alloc(P, 2 * 48 * 48 * 48) catch @panic("Speicher");
-    thin(room.?);
-    thin(wet.?);
+    room = @import("vault.zig").empty.alloc(Item, 48 * 48 * 48) catch @panic("Speicher");
+    wet = @import("vault.zig").empty.alloc(P, 2 * 48 * 48 * 48) catch @panic("Speicher");
     return room.?;
 }
 /// Kopie eines Blocks mit allen Eigenschaften, ohne Tabelle
@@ -503,8 +500,8 @@ pub fn put(v: *V, t: *const Template, at: P, o: Opt) bool {
         var r = Legacy.init(v.fork ^ seedAt(at));
         const m = @min(q.cap.n.get(&r), @as(i32, @intCast(n)));
         if (m < 1) continue;
-        const ix = std.heap.page_allocator.alloc(u32, n) catch @panic("Speicher");
-        defer std.heap.page_allocator.free(ix);
+        const ix = @import("vault.zig").empty.alloc(u32, n) catch @panic("Speicher");
+        defer @import("vault.zig").empty.free(ix);
         for (ix, 0..) |*x, i| x.* = @intCast(i);
         var i = n;
         while (i > 1) : (i -= 1) std.mem.swap(u32, &ix[i - 1], &ix[@intCast(r.int(@intCast(i)))]);

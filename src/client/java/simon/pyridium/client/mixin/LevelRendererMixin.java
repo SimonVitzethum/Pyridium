@@ -7,6 +7,7 @@ import net.minecraft.client.renderer.state.level.CameraRenderState;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import simon.pyridium.client.world.PyritWorld;
 
@@ -18,5 +19,12 @@ public class LevelRendererMixin {
 		boolean consistentDepthRequired, CallbackInfo ci) {
 		PyritWorld.render(camera, camera.fogData.color);
 		ci.cancel();
+	}
+
+	/** Vanillas Abschnitte füllt niemand: statt Zehntausender beim Beitritt nur die um die Kamera */
+	@ModifyArg(method = "invalidateCompiledGeometry", at = @At(value = "INVOKE",
+		target = "Lnet/minecraft/client/renderer/ViewArea;<init>(Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher;IIIIILnet/minecraft/client/renderer/SectionOcclusionGraph;)V"), index = 5)
+	private int pyridium$area(int distance) {
+		return Math.min(distance, 2);
 	}
 }

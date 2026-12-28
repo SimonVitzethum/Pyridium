@@ -21,7 +21,7 @@ const bau = @import("bau.zig");
 const far = @import("far.zig");
 const krone = @import("krone.zig");
 const Crown = krone.Crown;
-const big = std.heap.page_allocator; // leer, darauf verlassen sich Kacheln und Licht
+const big = @import("vault.zig").empty; // voller Nullen, darauf verlassen sich Kacheln und Licht
 const gpa = @import("vault.zig").allocator;
 
 // ------------------------------------------------------------ Schloss mit Warteliste
@@ -402,7 +402,6 @@ pub const Service = struct {
         if (s.pool.pop()) |t| return t;
         const t = big.create(Tile) catch @panic("Speicher");
         _ = held.fetchAdd(1, .monotonic);
-        la.thin(t[0..1]);
         t.starts = .empty;
         if (std.debug.runtime_safety) @memset(std.mem.asBytes(&t.c), 0);
         for (&t.c) |*c| c.top = 0; // frische Seiten sind Luft und kosten erst etwas, wenn dort ein Block steht

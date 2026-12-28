@@ -58,7 +58,8 @@ planned: []u16, // je Form die Nummer, 0: noch keine
 slopes: std.AutoHashMapUnmanaged(u64, u16) = .empty, // Nummern der `Slope`
 of: []u64, // je Nummer die Form oder `Slope`
 count: u16 = 0,
-lock: std.atomic.Mutex = .unlocked,
+lock: std.atomic.Mutex = .unlocked, // für die Nummern
+desk: std.atomic.Mutex = .unlocked, // für die Bilder: der Bildfaden wartet nie darauf, dass jemand Nummern vergibt
 // je Nummer; 0 ist Luft
 parts: []u8,
 solid: []bool,
@@ -74,10 +75,10 @@ next: [2]u16 = .{ 1 + special.len, first_clear }, // Undurchsichtiges, Durchsich
 users: std.ArrayList(std.ArrayList([2]u32)) = .empty, // je Kachel alle Stoffe und Seiten damit
 home: std.ArrayList([2]u32) = .empty, // je Kachel Stoff und Seite, die das Bild haben
 // Bilder der Kacheln, die ein Nebenfaden schon malt, bevor sie gebraucht werden
-needs: std.AutoHashMapUnmanaged(u16, []u32) = .empty, // je Zelle, die noch nicht angemeldet ist, ihre Kacheln
+needs: p.Map(u16, []u32) = .empty, // je Zelle, die noch nicht angemeldet ist, ihre Kacheln
 wishes: std.ArrayList(u32) = .empty, // unter `lock`
-pressed: std.AutoHashMapUnmanaged(u32, Painted) = .empty, // unter `lock`
-pictures: std.AutoHashMapUnmanaged(u32, Moving) = .empty, // unter `lock`, je Auftrag
+pressed: p.Map(u32, Painted) = .empty, // unter `lock`
+pictures: p.Map(u32, Moving) = .empty, // unter `lock`, je Auftrag
 ticket: u32 = 0,
 baker: ?std.Thread = null,
 baked: std.atomic.Value(bool) = .init(false), // der Nebenfaden ist fertig
@@ -200,7 +201,7 @@ pub fn reserve(ctx: *p.Context) !void {
 }
 
 fn hold(q: *Kinds) void {
-    while (!q.lock.tryLock()) std.Thread.yield() catch {};
+    files.seize(&q.lock);
 }
 /// Die Nummer einer Form; aus jedem Faden
 pub fn number(q: *Kinds, form: u32) !u16 {
@@ -427,8 +428,8 @@ pub fn offer(q: *Kinds, ctx: *p.Context, data: []const u8) !u32 {
     errdefer gpa.free(own);
     q.ticket += 1;
     {
-        q.hold();
-        defer q.lock.unlock();
+        files.seize(&q.desk);
+        defer q.desk.unlock();
         try q.pictures.put(gpa, q.ticket, .{ .raw = own });
     }
     try q.serve(ctx);
@@ -436,10 +437,10 @@ pub fn offer(q: *Kinds, ctx: *p.Context, data: []const u8) !u32 {
 }
 /// Die Nummer des Bilds, sobald es da ist; 0: noch nicht, null: ging nicht
 pub fn take(q: *Kinds, ctx: *p.Context, ticket: u32) !?u32 {
-    q.hold();
+    files.seize(&q.desk);
     const have = q.pictures.get(ticket) orelse Moving.bad;
     if (have == .done or have == .bad) _ = q.pictures.remove(ticket);
-    q.lock.unlock();
+    q.desk.unlock();
     switch (have) {
         .bad => return null,
         .done => |t| {
@@ -465,7 +466,7 @@ fn serve(q: *Kinds, ctx: *p.Context) !void {
     q.baker = try std.Thread.spawn(.{ .stack_size = 4 << 20 }, bakery, .{ q, ctx });
 }
 fn moving(q: *Kinds, ctx: *p.Context) bool {
-    q.hold();
+    files.seize(&q.desk);
     var it = q.pictures.iterator();
     const next: ?struct { u32, []u8 } = while (it.next()) |e| {
         if (e.value_ptr.* == .raw) {
@@ -474,27 +475,27 @@ fn moving(q: *Kinds, ctx: *p.Context) bool {
             break .{ e.key_ptr.*, d };
         }
     } else null;
-    q.lock.unlock();
+    q.desk.unlock();
     const x = next orelse return false;
     defer gpa.free(x[1]);
     var t: ?*p.Prepared = null;
     const good = p.pyr_prepare_texture(ctx, x[1].ptr, x[1].len, &t) == 0;
-    q.hold();
-    defer q.lock.unlock();
+    files.seize(&q.desk);
+    defer q.desk.unlock();
     q.pictures.putAssumeCapacity(x[0], if (good) .{ .done = t.? } else .bad);
     return true;
 }
 fn bakery(q: *Kinds, ctx: *p.Context) void {
-    files.gentle(5);
     defer q.baked.store(true, .release);
     const bytes = p.pyr_texture_bytes(q.size, 1);
     while (!q.quit.load(.monotonic)) {
-        q.hold();
+        files.gentle(5);
+        files.seize(&q.desk);
         var some: [8]u32 = undefined;
         const n = @min(some.len, q.wishes.items.len);
         @memcpy(some[0..n], q.wishes.items[0..n]);
         q.wishes.replaceRangeAssumeCapacity(0, n, &.{});
-        q.lock.unlock();
+        q.desk.unlock();
         if (n == 0) {
             if (q.moving(ctx)) continue;
             return;
@@ -506,8 +507,8 @@ fn bakery(q: *Kinds, ctx: *p.Context) void {
         for (some[0..n], 0..) |t, i| {
             var own: ?*p.Prepared = null;
             if (good and p.pyr_prepare_texture(ctx, out[i * bytes ..].ptr, bytes, &own) != 0) own = null;
-            q.hold();
-            defer q.lock.unlock();
+            files.seize(&q.desk);
+            defer q.desk.unlock();
             q.pressed.putAssumeCapacity(t, if (own) |x| .{ .ready = x } else .bad);
         }
     }
@@ -536,8 +537,8 @@ fn painted(q: *Kinds, k: u16, room: *[most_facets]Facet) !bool {
         e.value_ptr.* = try tiles.toOwnedSlice(gpa);
     }
     var all = true;
-    q.hold();
-    defer q.lock.unlock();
+    files.seize(&q.desk);
+    defer q.desk.unlock();
     for (e.value_ptr.*) |t| {
         if (t < q.home.items.len and q.home.items[t][0] != 0) continue;
         if (q.pressed.get(t)) |x| {
@@ -611,8 +612,8 @@ pub fn wake(q: *Kinds, ctx: *p.Context, list: []const u16) !void {
     defer left.deinit(gpa);
     try left.ensureTotalCapacity(gpa, n);
     {
-        q.hold();
-        defer q.lock.unlock();
+        files.seize(&q.desk);
+        defer q.desk.unlock();
         for (tiles.items, ready, place) |t, *x, *at| {
             const have = q.pressed.get(t) orelse Painted.bad;
             if (have != .work) _ = q.pressed.remove(t);
@@ -803,9 +804,9 @@ pub fn dress(q: *Kinds, ctx: *p.Context, wanted: *const Set, limit: usize) !bool
             if (list.items.len == limit or seen == 8 * limit) break;
             if (try q.painted(@intCast(k), room)) try list.append(gpa, @intCast(k));
         }
-        q.hold();
+        files.seize(&q.desk);
         const some = q.wishes.items.len != 0;
-        q.lock.unlock();
+        q.desk.unlock();
         if (some) try q.serve(ctx);
     }
     if (list.items.len != 0) try q.wake(ctx, list.items);
