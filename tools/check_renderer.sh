@@ -7,10 +7,11 @@
 # PYRIDIUM_TEST_PACK=x.zip    Ressourcenpaket
 # PYRIDIUM_TEST_COMMANDS=x    Datei mit Zeilen "Sekunde Befehl"
 # PYRIDIUM_TEST_CACHE=ordner  Feld-Cache behalten und wiederverwenden
+# PYRIDIUM_TEST_DIR=ordner    Testordner samt Weltkopie behalten: derselbe Spielstand wird wieder betreten
 # PYRIDIUM_TEST_SIZE=1920x1080
 set -euo pipefail
 
-if [[ $# -lt 1 ]]; then sed -n 2,11p "$0" >&2; exit 2; fi
+if [[ $# -lt 1 ]]; then sed -n 2,12p "$0" >&2; exit 2; fi
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 source_world=$(realpath -- "$1"); shift
 [[ -f "$source_world/level.dat" ]] || { echo "Kein level.dat in $source_world" >&2; exit 2; }
@@ -22,9 +23,13 @@ mkdir -p -- "${lock_root:-$project_dir}/build" "$project_dir/build"
 exec 9>"${lock_root:-$project_dir}/build/gpu-test.lock"
 flock 9
 
-test_dir=$(mktemp -d "$project_dir/build/renderer-check.XXXXXX")
+if [[ -n "${PYRIDIUM_TEST_DIR:-}" ]]; then
+    mkdir -p -- "$PYRIDIUM_TEST_DIR" && test_dir=$(realpath -- "$PYRIDIUM_TEST_DIR")
+else
+    test_dir=$(mktemp -d "$project_dir/build/renderer-check.XXXXXX")
+fi
 mkdir -p -- "$test_dir/saves"
-cp -a -- "$source_world" "$test_dir/saves/RenderTest"
+[[ -d "$test_dir/saves/RenderTest" ]] || cp -a -- "$source_world" "$test_dir/saves/RenderTest"
 [[ -f "$project_dir/run/options.txt" ]] && cp -- "$project_dir/run/options.txt" "$test_dir/options.txt"
 touch -- "$test_dir/options.txt"
 sed -i -E 's/^(soundCategory_[a-z_]+:).*/\10.0/' "$test_dir/options.txt"
@@ -40,7 +45,7 @@ if [[ -n "${PYRIDIUM_TEST_PACK:-}" ]]; then
 fi
 if [[ -n "${PYRIDIUM_TEST_CACHE:-}" ]]; then
     mkdir -p -- "$PYRIDIUM_TEST_CACHE"
-    ln -s -- "$(realpath -- "$PYRIDIUM_TEST_CACHE")" "$test_dir/pyridium-cache"
+    ln -sfn -- "$(realpath -- "$PYRIDIUM_TEST_CACHE")" "$test_dir/pyridium-cache"
 fi
 if [[ -n "${PYRIDIUM_TEST_BOBBY:-}" ]]; then
     mkdir -p -- "$PYRIDIUM_TEST_BOBBY"
@@ -50,11 +55,12 @@ fi
 jvm="-Dpyridium.headless=true -Dpyridium.autoQuit=${PYRIDIUM_TEST_SECONDS:-90} -Dpyridium.testTimeout=${PYRIDIUM_TEST_TIMEOUT:-300}"
 jvm="$jvm -Dpyridium.shotDir=$test_dir/shots -Dpyridium.shotEvery=${PYRIDIUM_TEST_SHOT_EVERY:-15000}${*:+ $*}"
 [[ -n "${PYRIDIUM_TEST_COMMANDS:-}" ]] && jvm="$jvm -Dpyridium.testCommands=$(realpath -- "$PYRIDIUM_TEST_COMMANDS")"
+[[ "$jvm" == *testOpen* ]] && quick=
 echo "Testordner: $test_dir"
 
 cd -- "$project_dir"
 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ALSOFT_DRIVERS=null \
-./gradlew runClient -PgpuLockHeld=1 -PpydRunDir="$test_dir" -PquickWorld=RenderTest \
+./gradlew :runClient -PgpuLockHeld=1 -PpydRunDir="$test_dir" ${quick--PquickWorld=RenderTest} \
     -PpydSize="${PYRIDIUM_TEST_SIZE:-1920x1080}" "-PpydJvm=$jvm" > "$test_dir/native.log" 2>&1 || true
 
 test_log="$test_dir/logs/latest.log"

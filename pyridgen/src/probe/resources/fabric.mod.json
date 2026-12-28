@@ -1,0 +1,1 @@
+{"schemaVersion":1,"id":"pyridgen-probe","version":"1","environment":"client","entrypoints":{"client":["simon.pyridgen.probe.Probe"]},"depends":{"pyridgen":"*"}}

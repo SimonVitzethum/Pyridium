@@ -25,6 +25,8 @@ import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.LongArrayTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.util.datafix.DataFixTypes;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
@@ -106,24 +108,34 @@ public final class ChunkStore {
 		folder = null;
 		Path regions;
 		if (server != null && !Boolean.getBoolean("pyridium.testBobby")) { // im Test gilt auch die eigene Welt als Server
-			Path root = server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
-			regions = DimensionType.getStorageFolder(level.dimension(), root).resolve("region");
-			cache = cache.resolve("welt").resolve(ESCAPER.escape(root.getFileName().toString()));
+			Places own = own(server, level.dimension());
+			LOGGER.info("Pyridium: Ferne aus {}, Feld in {}", own.regions, own.cache);
+			return own;
 		} else {
 			Path base = bobby(game.resolve(".bobby"), level);
 			regions = base;
 			if (!FabricLoader.getInstance().isModLoaded("bobby")) folder = base;
 			cache = cache.resolve("server").resolve(ESCAPER.escape(base.subpath(game.getNameCount() + 1, base.getNameCount()).toString()));
 		}
-		cache = child(child(cache, level.dimension().identifier().getNamespace()), level.dimension().identifier().getPath());
+		LOGGER.info("Pyridium: Ferne aus {}{}", regions, folder != null ? " (wird fortgeschrieben)" : "");
+		return new Places(regions, made(cache, level.dimension()));
+	}
+
+	/** Einzelspieler; auch auf dem Server-Thread */
+	static Places own(MinecraftServer server, ResourceKey<Level> dimension) {
+		Path root = server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
+		return new Places(DimensionType.getStorageFolder(dimension, root).resolve("region"), made(cache().resolve("welt").resolve(ESCAPER.escape(root.getFileName().toString())), dimension));
+	}
+
+	private static Path made(Path cache, ResourceKey<Level> dimension) {
+		cache = child(child(cache, dimension.identifier().getNamespace()), dimension.identifier().getPath());
 		try {
 			Files.createDirectories(cache);
 		} catch (IOException e) {
 			LOGGER.warn("Pyridium: kein Ordner für das Feld: {}", e.toString());
 			cache = Path.of("");
 		}
-		LOGGER.info("Pyridium: Ferne aus {}{}, Feld in {}", regions, folder != null ? " (wird fortgeschrieben)" : "", cache);
-		return new Places(regions, cache);
+		return cache;
 	}
 
 	/** Welt verlassen: was noch geladen ist, sichern */

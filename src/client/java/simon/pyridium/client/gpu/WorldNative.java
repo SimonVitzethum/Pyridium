@@ -18,7 +18,7 @@ public final class WorldNative {
 	private static final ValueLayout.OfInt I = ValueLayout.JAVA_INT;
 	private static final ValueLayout.OfLong L = ValueLayout.JAVA_LONG;
 	private static SymbolLookup lib;
-	private static MethodHandle error, create, destroy, resize, scale, haze, order, enter, section, leave, frame, image, stats, mesh, freeMesh, crowdRoom, dropCrowd, clearCrowd, pose, showCrowd, particles, sprite, pictureBytes, press, addPicture, showPicture;
+	private static MethodHandle error, paint, around, land, prepare, create, destroy, resize, scale, source, haze, order, enter, section, leave, frame, image, stats, mesh, freeMesh, crowdRoom, dropCrowd, clearCrowd, pose, showCrowd, particles, sprite, pictureBytes, press, addPicture, showPicture;
 
 	private WorldNative() {
 	}
@@ -30,11 +30,16 @@ public final class WorldNative {
 		create = fn("pmc_create", FunctionDescriptor.of(I, I, I, L));
 		destroy = fn("pmc_destroy", FunctionDescriptor.ofVoid());
 		resize = fn("pmc_resize", FunctionDescriptor.of(I, I, I));
+		source = fn("pmc_source", FunctionDescriptor.of(I, L, L, L, I));
 		haze = fn("pmc_haze", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
 		scale = fn("pmc_scale", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT));
 		order = fn("pmc_order", FunctionDescriptor.of(I, L));
 		enter = fn("pmc_enter", FunctionDescriptor.of(I, L, L, L, L, I, L));
 		section = fn("pmc_section", FunctionDescriptor.of(I, I, I, I, L, I));
+		prepare = fn("pmc_prepare", FunctionDescriptor.of(I, L, L));
+		paint = fn("pmc_paint", FunctionDescriptor.ofVoid(I, I, L, L, L, L));
+		land = fn("pmc_land", FunctionDescriptor.of(I, I, I, I));
+		around = fn("pmc_around", FunctionDescriptor.of(L, I));
 		leave = fn("pmc_leave", FunctionDescriptor.of(I, I, I));
 		frame = fn("pmc_frame", FunctionDescriptor.of(I, L));
 		image = fn("pmc_image", FunctionDescriptor.of(L));
@@ -142,6 +147,13 @@ public final class WorldNative {
 	}
 
 	/** Licht von überall in Dimensionen ohne Himmel */
+	/** Weltgenerierung für Chunks, die es noch nicht gibt. blocks 0: keine; floor: Schichten zwischen -64 und ihrem Boden */
+	public static void source(long blocks, long handle, long mark, int floor) {
+		try {
+			check((int)source.invokeExact(blocks, handle, mark, floor), "Fernsicht");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
 	public static void haze(float r, float g, float b) {
 		try {
 			check((int)haze.invokeExact(r, g, b), "Licht");
@@ -168,6 +180,37 @@ public final class WorldNative {
 	public static void leave(int x, int z) {
 		try {
 			check((int)leave.invokeExact(x, z), "Chunk");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** Ohne Bild schon laden, was `eye` umgibt; je Aufruf ein Stück. view: der Blick, falls bekannt. false: gerade nichts zu tun */
+	public static boolean prepare(double[] eye, byte[] view) {
+		try (Arena a = Arena.ofConfined()) {
+			long v = view == null ? 0 : a.allocate(view.length, 8).copyFrom(MemorySegment.ofArray(view)).address();
+			int rc = (int)prepare.invokeExact(a.allocateFrom(ValueLayout.JAVA_DOUBLE, eye).address(), v);
+			check(rc < 0 ? 0 : rc, "Vorbereitung");
+			return rc < 0;
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** Malt Kacheln, siehe paint.zig; aus jedem Faden */
+	public static void paint(int size, int count, long tiles, long layers, long color, long surface) {
+		try {
+			paint.invokeExact(size, count, tiles, layers, color, surface);
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** Ist ringsum alles da, was die Ferne (`around`) und das Spiel (`close`) liefern? */
+	public static boolean land(int around, int close, boolean anyway) {
+		try {
+			return (int)land.invokeExact(around, close, anyway ? 1 : 0) != 0;
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** Wie viele Chunks im Umkreis noch fehlen: untere Hälfte aus der Ferne, obere kann nur das Spiel liefern */
+	public static long around(int chunks) {
+		try {
+			return (long)around.invokeExact(chunks);
 		} catch (Throwable t) { throw wrap(t); }
 	}
 

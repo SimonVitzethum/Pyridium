@@ -1,0 +1,20 @@
+{
+	"schemaVersion": 1,
+	"id": "pyridgen",
+	"version": "${version}",
+	"name": "Pyridgen",
+	"description": "Weltgenerierung in Zig: gleiche Welten wie Minecraft, auf allen Kernen. Was sie nicht kennt, macht weiter Minecraft.",
+	"authors": ["SimonVitzethum"],
+	"license": "GPL-3.0-or-later",
+	"environment": "*",
+	"entrypoints": {
+		"main": ["simon.pyridgen.Pyridgen"]
+	},
+	"mixins": ["pyridgen.mixins.json"],
+	"depends": {
+		"fabricloader": ">=0.19.5",
+		"minecraft": "~26.4.1",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}
