@@ -62,6 +62,11 @@ public final class Zig {
 		return LIB.find("pg_blocks").orElseThrow().address();
 	}
 
+	/** Adresse von pg_land */
+	static long land() {
+		return LIB.find("pg_land").orElseThrow().address();
+	}
+
 	static long open(Path own, Path all, long seed, boolean structures, int sections, int threads, long bytes) {
 		try (Arena a = Arena.ofConfined()) {
 			long h = (long)OPEN.invokeExact(a.allocateFrom(own.toString()), a.allocateFrom(all.toString()), seed, (structures ? 1 : 0) | (Boolean.getBoolean("pyridgen.exact") ? 2 : 0), sections, threads, bytes);

@@ -13,6 +13,13 @@ size follows from the pixels of the picture. There are no fixed levels of detail
 A cached region is used only if its region file has not changed since and blocks still look the same. Saves are only
 ever opened for reading.
 
+**The far view** (`rings.zig`) consists of rings around the camera, each with cells twice as wide as the one before. A
+ring begins where its cells are no larger than a pixel, so their number and radii follow from the height of the
+picture. The first has cells of one block. Within the field, rings stand in for regions whose exact terrain is still
+missing and give their memory back once it is there. Their columns come from `pg_land` in Pyridgen, which computes only
+the land form, surface and growth. When the camera moves on, old tiles stay until their replacement is complete; before
+the field itself moves, stand-ins for all of it are prepared out of sight.
+
 **Looks on demand** (`BlockLook`, `kinds.zig`). Minecraft has tens of thousands of block states, Pyrit takes 4095
 materials. So a shape gets its cell, materials and textures when it first comes into view. The numbers given to shapes
 are kept in a file next to the field cache, so that cached regions stay valid.

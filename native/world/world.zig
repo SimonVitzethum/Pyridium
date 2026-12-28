@@ -17,6 +17,7 @@ const sky = @import("sky.zig");
 const Cache = @import("cache.zig");
 const Kinds = @import("kinds.zig");
 const Crowd = @import("crowd.zig");
+const Rings = @import("rings.zig");
 const Data = Cache.Data;
 const Allocator = std.mem.Allocator;
 const tall = regions.tall;
@@ -28,6 +29,8 @@ const edge = 32;
 /// So viele Abschnitte ändern sich je Bild höchstens
 const live_step = 256;
 const far_step = 384;
+/// Dunst je Block, wenn man so weit sieht, wie das Feld reicht
+const clear_air = 0.00042;
 /// PYR_RESET
 const forget = 2;
 /// So viel Grafikspeicher bleibt frei für das Spiel und die Texturen anderer
@@ -90,6 +93,7 @@ const Made = Cache.Made;
 /// Wer Chunks liefert, die es auf der Platte noch nicht gibt: pg_blocks aus Pyridgen
 const Source = struct {
     blocks: ?*const fn (h: i64, cx: i32, cz: i32, nx: u32, nz: u32, ctx: *anyopaque, need: *const fn (*anyopaque, i32, i32) callconv(.c) c_int, sink: *const fn (*anyopaque, i32, i32, *const regions.Chunk) callconv(.c) c_int) callconv(.c) c_int = null,
+    land: ?Rings.Land = null, // pg_land: nur die Landform, für die weite Ferne
     handle: i64 = 0,
     floor: usize = 0, // unterste Schicht der Dimension im Feld
 };
@@ -161,6 +165,11 @@ const World = struct {
     aged: std.AutoHashMapUnmanaged([2]i32, void) = .empty, // hier steht noch ein älterer Stand
     at: [3]f64 = @splat(0), // das Auge im letzten Bild
     landed: u32 = 0, // Bilder, seit alles da ist
+    wide: Rings = .{}, // weiter als das Feld
+    mist: f32 = clear_air, // Dunst, der gerade gilt
+    veiled: [2]i32 = .{ 0, 0 }, // Region der Kamera, als Ring 0 zuletzt angepasst wurde
+    narrow: bool = false, // die Ringe sind neu auszurichten, sobald die Umgebung steht
+    unveiled: bool = false, // seitdem kam Gelände dazu
     landing: bool = false, // noch steht ein Ladebildschirm davor: Bilder dürfen dauern
 
     fn create(width: u32, height: u32, look: *const Look) !*World {
@@ -184,6 +193,7 @@ const World = struct {
     }
     fn destroy(w: *World) void {
         w.halt();
+        w.wide.deinit();
         if (w.painter) |t| t.join();
         if (w.canvas) |x| gpa.free(x);
         p.pyr_destroy(w.ctx);
@@ -240,12 +250,49 @@ const World = struct {
 
     /// Legt das Feld um die Kamera; danach stimmt `base`
     fn open(w: *World, eye: [3]f64) !void {
-        for (&w.base, [2]f64{ eye[0], eye[2] }) |*b, e| b.* = (@as(i32, @intFromFloat(@floor(e / 512))) - edge / 2) * 512;
+        for (&w.base, [2]f64{ eye[0], eye[2] }) |*b, e| b.* = @as(i32, @intFromFloat(@floor(e / 1024))) * 1024 - edge * 256; // auch die breitesten Zellen passen
         try w.lay();
         w.opened = true;
         w.eye = eye;
         w.at = eye;
         try w.seek(eye);
+        if (w.wide.open()) {
+            w.wide.keep = false;
+            try w.widen();
+            _ = try w.wide.veil(w.ctx, eye, Known{ .w = w });
+        } else w.narrow = true;
+    }
+    /// Ringe um das Feld: was sie zeigen, kennt nur die Weltgenerierung
+    fn widen(w: *World) !void {
+        w.unveiled = true;
+        w.narrow = false;
+        const land = w.source.land orelse return w.wide.halt();
+        if (w.roof or !w.opened) return w.wide.clear(w.ctx);
+        const L = struct {
+            fn cell(c: *anyopaque, state: u16) anyerror!u16 {
+                const q: *World = @ptrCast(@alignCast(c));
+                return q.kinds.number(q.states[@min(q.states.len - 1, state)].full);
+            }
+        };
+        try w.wide.plan(w.ctx, .{ .land = land, .handle = w.source.handle, .floor = @intCast(w.source.floor), .kinds = &w.kinds, .ctx = w, .cell = L.cell }, w.base, w.height, w.at, Known{ .w = w });
+    }
+    const Known = struct {
+        w: *const World,
+        pub fn has(k: @This(), r: [2]i32) bool {
+            return k.w.came.contains(r);
+        }
+        pub fn stands(k: @This(), chunk: [2]i32) bool {
+            return k.w.dirty.count() < 256 and k.w.columns.contains(chunk); // sonst fehlt davon noch viel im Feld
+        }
+    };
+    /// Je weiter alles steht, desto klarer ist die Luft: am Rand bleibt gleich viel zu sehen
+    fn clearUp(w: *World, dt: f32) !void {
+        if (w.roof) return;
+        const base: f32 = if (w.haze == null) clear_air else 0.0004;
+        const to = base * @as(f32, @floatCast(edge * 256 / w.wide.reach));
+        if (@abs(to / w.mist - 1) < 0.01) return;
+        w.mist *= @exp(@log(to / w.mist) * std.math.clamp(1.5 * dt, 0, 1));
+        try check(if (w.haze == null) p.pyr_set_fog(w.ctx, w.mist, 127, 90) else p.pyr_set_fog(w.ctx, w.mist, 0, 10_000));
     }
     fn lay(w: *World) !void {
         if (w.laid) return;
@@ -308,6 +355,8 @@ const World = struct {
     /// `mark` steht für alles, wovon das Erzeugte abhängt
     fn feed(w: *World, source: Source, mark: u64) !void {
         w.halt();
+        w.wide.halt(); // fragt noch die alte
+        if (w.cache.made != mark) try w.wide.clear(w.ctx);
         w.source = source;
         const was = w.cache.made;
         w.cache.made = mark;
@@ -322,9 +371,13 @@ const World = struct {
             w.came.clearRetainingCapacity();
         }
         try w.seek(w.eye);
+        w.narrow = true;
     }
     fn enter(w: *World, folder: []const u8, cache: []const u8, roof: bool, haze: ?*const [3]f32) !void {
         try w.empty(false);
+        try w.wide.clear(w.ctx);
+        try check(p.pyr_commit(w.ctx, null));
+        w.mist = if (haze == null) clear_air else 0.0004;
         gpa.free(w.folder);
         w.folder = &.{};
         w.folder = try gpa.dupe(u8, folder);
@@ -1363,6 +1416,7 @@ const World = struct {
             w.lock.unlock();
             if (over) try w.renew(q) else if (q.state == .old) try w.aged.put(gpa, q.region, {});
             try w.came.put(gpa, q.region, q.state == .whole);
+            w.unveiled = true;
             drop(q);
             var room: [2]u64 = undefined;
             try check(p.pyr_memory(w.ctx, &room[0], &room[1]));
@@ -1602,13 +1656,26 @@ const World = struct {
         w.stats.trace_ms = s.trace_ms;
         w.stats.filter_ms = s.filter_ms;
         const start = now();
+        var near_edge = false;
         if (w.opened) for (w.base, [2]f64{ v.eye[0], v.eye[2] }) |b, e| {
             const d = e - @as(f64, @floatFromInt(b));
-            if (d < 1024 or d > edge * 512 - 1024) {
+            // Ohne Ringe muss das Feld nur die Kamera umgeben; mit ihnen liegt erst bereit, was es
+            // vertritt, solange es am neuen Ort noch leer ist
+            const left = @min(d, edge * 512 - d);
+            if (w.wide.open() and left < 3584 and !w.wide.keep) {
+                w.wide.keep = true;
+                w.narrow = true;
+            }
+            near_edge = near_edge or left < 5120;
+            if (left < 1024 or w.wide.open() and left < 3072 and !w.narrow and w.wide.prepared()) {
                 try w.empty(true);
                 break;
             }
         };
+        if (w.wide.keep and !near_edge) { // umgekehrt: der Vorrat kann weg
+            w.wide.keep = false;
+            w.unveiled = true;
+        }
         try w.balance();
         const first = !w.opened;
         if (first) try w.open(v.eye);
@@ -1642,6 +1709,21 @@ const World = struct {
             const from = now();
             while (now() - from < 40 and try w.receive()) far = true;
         } else if (!near or now() - start < 3) far = try w.receive();
+        if ((w.narrow or w.wide.strayed(v.eye)) and !w.landing) {
+            try w.widen();
+            far = true;
+        }
+        if (!w.landing and !w.full) far = try w.wide.receive(w.ctx, 2, v.eye, Known{ .w = w }) or far;
+        if (w.wide.later.items.len != 0) {
+            const n = w.wide.later.items.len;
+            try w.wide.settle(w.ctx, 0.5);
+            far = far or w.wide.later.items.len != n;
+        }
+        const here = [2]i32{ @intFromFloat(@floor(v.eye[0] / 512)), @intFromFloat(@floor(v.eye[2] / 512)) };
+        if (w.unveiled or near or !std.meta.eql(here, w.veiled)) far = try w.wide.veil(w.ctx, v.eye, Known{ .w = w }) or far;
+        w.veiled = here;
+        w.unveiled = false;
+        try w.clearUp(dt);
         const lit = try w.light(v.eye);
         if (near or far or lit) try check(p.pyr_commit(w.ctx, null));
         // Solange die Umgebung noch fehlt, darf sie mehr Zeit kosten als später beim Laufen
@@ -1679,8 +1761,10 @@ export fn pmc_resize(width: u32, height: u32) c_int {
     const w = world orelse return 1;
     if (w.width == width and w.height == height) return 0;
     if (p.pyr_resize(w.ctx, width, height) != 0) return done(check(1));
+    const other = w.wide.open() and height != w.height;
     w.width = width;
     w.height = height;
+    if (other) return done(w.widen());
     return 0;
 }
 /// Anteil der Strahlen je Kante, 0,25 bis 1; 0: richtet sich nach der Rechenzeit
@@ -1697,9 +1781,9 @@ export fn pmc_enter(folder: [*]const u8, folder_len: usize, cache: [*]const u8, 
     return done(w.enter(folder[0..folder_len], cache[0..cache_len], roof != 0, haze));
 }
 /// Weltgenerierung für Chunks, die es noch nicht gibt; `blocks` 0: keine. Gilt bis zum nächsten Aufruf
-export fn pmc_source(blocks: u64, handle: i64, mark: u64, floor: c_int) c_int {
+export fn pmc_source(blocks: u64, land: u64, handle: i64, mark: u64, floor: c_int) c_int {
     const w = world orelse return 1;
-    return done(w.feed(.{ .blocks = @ptrFromInt(@as(usize, @intCast(blocks))), .handle = handle, .floor = @intCast(std.math.clamp(floor, 0, tall)) }, mark));
+    return done(w.feed(.{ .blocks = @ptrFromInt(@as(usize, @intCast(blocks))), .land = @ptrFromInt(@as(usize, @intCast(land))), .handle = handle, .floor = @intCast(std.math.clamp(floor, 0, tall)) }, mark));
 }
 /// Anderes Licht von überall, nur in Dimensionen ohne Himmel
 export fn pmc_haze(r: f32, g: f32, b: f32) c_int {

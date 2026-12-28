@@ -18,6 +18,9 @@ const rock = @import("rock.zig");
 const N = w.N;
 const STRIP = 4;
 const bau = @import("bau.zig");
+const far = @import("far.zig");
+const krone = @import("krone.zig");
+const Crown = krone.Crown;
 const big = std.heap.page_allocator;
 const gpa = std.heap.smp_allocator;
 
@@ -118,6 +121,16 @@ const Hand = struct {
 };
 /// Platz, um das Licht einer Kachel zu rechnen; nur so viele, wie es zugleich braucht
 const Lamp = struct { ar: std.heap.ArenaAllocator, ws: *li.Ws };
+const Plain = struct { ar: std.heap.ArenaAllocator, f: far.Far, t: far.Tile };
+/// Eine Spalte der weiten Ferne; Höhen zählen ab dem Boden der Dimension
+pub const Spot = extern struct {
+    high: u16, // so viele Blöcke hoch ist das Gelände
+    grown: u16, // so viele stehen als Bewuchs darauf
+    block: u16, // oberster Block; für 0 steht hier nichts
+    leaf: u16, // Bewuchs
+    sea: u16, // so hoch steht Wasser oder Eis, 0: keines
+    water: u16, // und das ist es
+};
 const State = enum { none, asked, there, lost };
 const Node = struct {
     x: i32,
@@ -176,6 +189,11 @@ pub const Service = struct {
     lamps: std.ArrayList(*Lamp) = .empty,
     hands: std.ArrayList(*Hand) = .empty, // für Fragen nach Anfängen
 
+    plains: std.ArrayList(*Plain) = .empty, // für die weite Ferne, einer je Faden, der gerade fragt
+    crown: ?*const Crown = null,
+    crowning: Lock = .{},
+    flat: bool = true, // falsch: diese Dimension hat keine Landform, die man von oben sieht
+
     pub fn open(own: []const u8, all: []const u8, seed: i64, build: bool, layers: usize, threads: usize, bytes: usize) !*Service {
         const s = try big.create(Service);
         errdefer big.destroy(s);
@@ -212,6 +230,12 @@ pub const Service = struct {
     }
     pub fn close(s: *Service) void {
         s.halt();
+        for (s.plains.items) |q| {
+            var a = q.ar;
+            a.deinit();
+        }
+        s.plains.deinit(gpa);
+        if (s.crown) |c| big.destroy(c);
         for (s.epochs.items) |e| s.forget(e);
         s.epochs.deinit(gpa);
         for (s.pool.items) |t| {
@@ -385,6 +409,69 @@ pub const Service = struct {
         return t;
     }
 
+    // -------------------------------------------------------- weite Ferne
+    /// 16x16 Spalten im Abstand `step`, nur Landform, Oberfläche und Bewuchs. Rechnet auf dem Faden, der fragt
+    pub fn plain(s: *Service, step: i32, x: i32, z: i32, out: *[256]Spot) bool {
+        s.crowning.hold();
+        if (s.flat and s.crown == null) s.crown = krone.learn(big, &s.all, s.seed, 6, @max(1, s.threads.len / 2)) catch null;
+        const flat = s.flat;
+        s.crowning.free();
+        if (!flat) return false;
+        s.lock.hold();
+        const idle = s.plains.pop();
+        const stop = s.stop;
+        s.lock.free();
+        if (stop and idle == null) return false;
+        const q = idle orelse new: {
+            var ar = std.heap.ArenaAllocator.init(big);
+            const n = ar.allocator().create(Plain) catch @panic("Speicher");
+            n.f = far.Far.init(ar.allocator(), s.all.g, s.all.bt, s.all.sys) catch {
+                ar.deinit();
+                s.crowning.hold();
+                defer s.crowning.free();
+                s.flat = false;
+                return false;
+            };
+            n.f.crown = s.crown;
+            n.ar = ar;
+            break :new n;
+        };
+        defer {
+            s.lock.hold();
+            s.plains.append(gpa, q) catch @panic("Speicher");
+            s.lock.free();
+        }
+        q.f.pace(step);
+        q.f.tile(x, z, &q.t);
+        const g = s.all.g;
+        const level: i32 = g.sea - g.minY;
+        var bed: u16 = g.stone; // der letzte feste Boden
+        for (out, 0..) |*o, i| {
+            const a = i >> 4;
+            const b = i & 15;
+            const h: i32 = q.t.h[a][b] - g.minY;
+            const cold = q.t.ice[a] >> @intCast(b) & 1 != 0;
+            o.* = .{ .high = @intCast(@max(h, 0)), .grown = 0, .block = q.t.block[a][b], .leaf = 0, .sea = 0, .water = 0 };
+            if (q.f.rough != null) {
+                if (h <= 0) o.block = 0;
+            } else if (h < level) {
+                o.sea = @intCast(level);
+                o.water = if (cold) s.all.sys.ice else g.water;
+            } else if (h > 0 and s.all.d.block[o.block] == s.all.d.block[g.water]) {
+                // Pfützen in Sümpfen: die Oberfläche selbst ist Wasser
+                o.sea = o.high;
+                o.water = if (cold) s.all.sys.ice else g.water;
+                o.high -= 1;
+                o.block = bed;
+            } else if (q.t.high[a][b] != 0) {
+                o.grown = q.t.high[a][b];
+                o.leaf = q.t.leaf[a][b];
+                if (cold) o.water = s.all.sys.snow; // liegt auf dem Laub
+            } else if (cold) o.block = s.all.sys.snow;
+            if (o.sea == 0 and o.block != 0) bed = o.block;
+        }
+        return true;
+    }
     // -------------------------------------------------------- Fragen von außen
     /// Das Spiel braucht diese Kachel; sie erscheint in `next`
     pub fn want(s: *Service, x: i32, z: i32) void {
@@ -876,6 +963,13 @@ const Buf = struct {
 threadlocal var fault: [256:0]u8 = @splat(0);
 fn fail(e: anyerror) void {
     _ = std.fmt.bufPrintSentinel(&fault, "{s}", .{@errorName(e)}, 0) catch {};
+}
+/// Kachel x, z aus 16x16 Spalten im Abstand `step` (4 mal eine Zweierpotenz); 0: gibt es hier nicht
+pub const Land = *const fn (h: i64, step: i32, x: i32, z: i32, out: *[256]Spot) callconv(.c) c_int;
+export fn pg_land(h: i64, step: i32, x: i32, z: i32, out: *[256]Spot) c_int {
+    const g = Guest.in(h) orelse return 0;
+    defer g.out();
+    return @intFromBool(g.s.plain(step, x, z, out));
 }
 export fn pg_error() [*:0]const u8 {
     return &fault;

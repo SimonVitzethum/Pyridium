@@ -150,7 +150,7 @@ public final class PyritWorld {
 	static void lay(Minecraft mc, Arrival.Stay s) {
 		far(mc, null, 0);
 		haze = s.haze();
-		if (s.mark() != 0) WorldNative.source(0, 0, mark = s.mark(), s.floor() + 64);
+		if (s.mark() != 0) WorldNative.source(0, 0, 0, mark = s.mark(), s.floor() + 64);
 		WorldNative.enter(s.regions().toString(), s.cache().toString(), s.roof(), haze);
 	}
 
@@ -169,7 +169,7 @@ public final class PyritWorld {
 		// Solange sie noch aufgeht, gilt, was beim letzten Mal hier erzeugt wurde
 		if (now == source && (now != 0 || mark == 0 || name != null && Source.opening(name, mc.level == null))) return;
 		mark = now == 0 ? 0 : Source.mark(name);
-		WorldNative.source(now == 0 ? 0 : Source.blocks(), now, mark, floor + 64);
+		WorldNative.source(now == 0 ? 0 : Source.blocks(), now == 0 ? 0 : Source.land(), now, mark, floor + 64);
 		if (now != 0) LOGGER.info("Pyridium: Fernsicht aus Pyridgen");
 		source = now;
 	}

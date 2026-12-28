@@ -97,6 +97,11 @@ public final class Source {
 		return Zig.blocks();
 	}
 
+	/** Adresse der Funktion, die nur die Landform liefert: pg_land in dienst.zig */
+	public static long land() {
+		return Zig.land();
+	}
+
 	/** Ohne zu warten; geht im Hintergrund auf */
 	boolean there() {
 		if (state == State.NEW && asked.compareAndSet(false, true)) Thread.ofPlatform().daemon().name("Pyridgen öffnet " + level.dimension().identifier()).start(this::ready);

@@ -93,6 +93,7 @@ pub const State = struct {
     skyNode: u16 = 0xffff,
     skyPlan: std.ArrayList(Ins) = .empty,
     skyBuf: [][BL][2]V = &.{},
+    step: i32 = 4, // Abstand der Säulen in Blöcken; anders nur in der Fernsicht
     coarse: f32 = 0, // Fernsicht: Oktaven unter diesem Anteil der Schranke fallen weg
 
     pub fn init(al: std.mem.Allocator, g: *const gr.Graph) !State {
@@ -187,7 +188,8 @@ pub const State = struct {
     pub const Pts = struct { x: D, y: D = @splat(0), z: D, h: ?usize = null };
     /// Acht Säulen der Kachel
     pub fn cols(st: *const State, h: usize) Pts {
-        return .{ .x = D{ 0, 4, 8, 12, 0, 4, 8, 12 } + @as(D, @splat(@floatFromInt(st.bx))), .z = D{ 0, 0, 0, 0, 4, 4, 4, 4 } + @as(D, @splat(@floatFromInt(st.bz + @as(i32, @intCast(h)) * 8))), .h = h };
+        const k: D = @splat(@floatFromInt(st.step));
+        return .{ .x = D{ 0, 1, 2, 3, 0, 1, 2, 3 } * k + @as(D, @splat(@floatFromInt(st.bx))), .z = D{ 0, 0, 0, 0, 1, 1, 1, 1 } * k + @as(D, @splat(@floatFromInt(st.bz + @as(i32, @intCast(h)) * 2 * st.step))), .h = h };
     }
     fn find(st: *State, nd: *const gr.Node, up: V, p0: Pts) V {
         var p = p0;
@@ -704,8 +706,9 @@ pub const State = struct {
         while (next(&it)) |i| out[i] = s(0);
         const b0: usize = @ctz(ymask);
         const b1: usize = 7 - @as(usize, @clz(ymask));
-        const X = D4{ 0, 4, 8, 12 } + @as(D4, @splat(@floatFromInt(st.bx)));
-        const Z = D4{ 0, 4, 8, 12 } + @as(D4, @splat(@floatFromInt(st.bz)));
+        const k = D4{ 0, 1, 2, 3 } * @as(D4, @splat(@floatFromInt(st.step)));
+        const X = k + @as(D4, @splat(@floatFromInt(st.bx)));
+        const Z = k + @as(D4, @splat(@floatFromInt(st.bz)));
         const least = st.coarse * u.bound;
         for (u.oct) |*o| {
             if (@abs(o.amp) < least) continue;

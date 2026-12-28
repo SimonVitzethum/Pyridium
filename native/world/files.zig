@@ -1,6 +1,7 @@
 //! Dateien, wie Welt und Zwischenspeicher sie brauchen: lesen und schreiben an einer Stelle, einblenden,
 //! ersetzen. Namen sind UTF-8. Andere dürfen jede Datei nebenher lesen, schreiben und löschen.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const c = std.c;
 const windows = @import("builtin").os.tag == .windows;
@@ -222,4 +223,16 @@ test "schreiben, ersetzen, einblenden, kürzen" {
     f.close();
     remove(b);
     try std.testing.expect(stamp(b) == null);
+}
+/// Dieser Faden lässt allen anderen den Vortritt
+pub fn gentle(level: i32) void {
+    if (builtin.os.tag == .linux) {
+        _ = std.os.linux.syscall3(.setpriority, 0, 0, @as(usize, @intCast(level))); // gilt unter Linux je Faden
+    } else if (builtin.os.tag == .windows) {
+        const F = struct {
+            extern "kernel32" fn GetCurrentThread() callconv(.winapi) *anyopaque;
+            extern "kernel32" fn SetThreadPriority(t: *anyopaque, p: c_int) callconv(.winapi) c_int;
+        };
+        _ = F.SetThreadPriority(F.GetCurrentThread(), -2);
+    }
 }

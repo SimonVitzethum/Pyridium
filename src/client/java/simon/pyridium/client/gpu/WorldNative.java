@@ -30,7 +30,7 @@ public final class WorldNative {
 		create = fn("pmc_create", FunctionDescriptor.of(I, I, I, L));
 		destroy = fn("pmc_destroy", FunctionDescriptor.ofVoid());
 		resize = fn("pmc_resize", FunctionDescriptor.of(I, I, I));
-		source = fn("pmc_source", FunctionDescriptor.of(I, L, L, L, I));
+		source = fn("pmc_source", FunctionDescriptor.of(I, L, L, L, L, I));
 		haze = fn("pmc_haze", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
 		scale = fn("pmc_scale", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT));
 		order = fn("pmc_order", FunctionDescriptor.of(I, L));
@@ -148,9 +148,9 @@ public final class WorldNative {
 
 	/** Licht von überall in Dimensionen ohne Himmel */
 	/** Weltgenerierung für Chunks, die es noch nicht gibt. blocks 0: keine; floor: Schichten zwischen -64 und ihrem Boden */
-	public static void source(long blocks, long handle, long mark, int floor) {
+	public static void source(long blocks, long land, long handle, long mark, int floor) {
 		try {
-			check((int)source.invokeExact(blocks, handle, mark, floor), "Fernsicht");
+			check((int)source.invokeExact(blocks, land, handle, mark, floor), "Fernsicht");
 		} catch (Throwable t) { throw wrap(t); }
 	}
 

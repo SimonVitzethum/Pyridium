@@ -4,8 +4,11 @@ Path-traced renderer for Minecraft Java 26.4.1 as a Fabric client mod. It draws 
 entities, particles, interface – on the GPU without OpenGL or Vulkan. The world is rendered by
 Pyrit (`native/renderer`), an engine written in Zig and hand-written PTX (CUDA + OptiX).
 
-- **World:** loaded chunks, and beyond them everything that was ever saved, up to 512 chunks away. Pyridium
-  does not generate chunks.
+- **World:** loaded chunks, and beyond them everything that was ever saved, up to 512 chunks away. In single player
+  Pyridgen (included) computes what was never generated.
+- **Far view:** in single player the land goes on for 16,384 chunks in every direction, to the horizon. Beyond 512
+  chunks it shows the shape of the land, water, surfaces and trees, but neither buildings nor what players changed.
+  The Nether and servers end at 512 chunks.
 - **Far chunks** come from the region files of the save (read only) or, on servers, from Bobby's `.bobby` folder.
   If Bobby is not installed, Pyridium writes received chunks there itself, in the same format.
 - **Field cache:** the compact form of far regions is kept in `<game directory>/pyridium-cache`. It can be deleted
