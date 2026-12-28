@@ -23,6 +23,10 @@ dependencies {
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
 	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
 	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+	// Weltgenerierung in Zig: eigene Mod, steckt im Jar
+	implementation project(":pyridgen")
+	include project(":pyridgen")
+	if (project.hasProperty("probe")) runtimeOnly files("pyridgen/build/classes/java/probe", "pyridgen/build/resources/probe").builtBy(":pyridgen:probeClasses")
 }
 
 java {

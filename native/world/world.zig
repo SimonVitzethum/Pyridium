@@ -81,6 +81,12 @@ const Column = struct {
     sections: [layers]?*[4096]u16 = @splat(null), // Zellen, x + 16 (z + 16 y); null: Luft
 };
 const Made = Cache.Made;
+/// Wer Chunks liefert, die es auf der Platte noch nicht gibt: pg_blocks aus Pyridgen
+const Source = struct {
+    blocks: ?*const fn (h: i64, cx: i32, cz: i32, nx: u32, nz: u32, ctx: *anyopaque, need: *const fn (*anyopaque, i32, i32) callconv(.c) c_int, sink: *const fn (*anyopaque, i32, i32, *const regions.Chunk) callconv(.c) c_int) callconv(.c) c_int = null,
+    handle: i64 = 0,
+    floor: usize = 0, // unterste Schicht der Dimension im Feld
+};
 const Lamps = std.ArrayList(p.Light);
 /// Fertig gerechnet von einem Faden für die Ferne
 const Batch = struct { made: std.ArrayList(Made) = .empty, used: Kinds.Set = .empty, lamps: std.AutoHashMapUnmanaged([2]i32, Lamps) = .empty, next: usize = 0 };
@@ -126,6 +132,8 @@ const World = struct {
     rings: std.ArrayList(p.Ripple) = .empty,
     // Ferne
     folder: []u8 = &.{},
+    source: Source = .{},
+    eye: [3]f64 = @splat(0), // da begann das Feld
     cache: Cache = .{},
     roof: bool = false, // die Dimension hat eine Decke und keinen Himmel
     haze: ?V3 = null, // eigenes Licht statt Himmel und Sonne
@@ -210,6 +218,7 @@ const World = struct {
             if (full != 0) try w.kinds.wake(w.ctx, &.{full});
         }
         w.opened = true;
+        w.eye = eye;
         try w.seek(eye);
     }
     /// Räumt das Feld. `stay`: die geladenen Chunks bleiben und kommen am neuen Ort wieder hinein
@@ -258,6 +267,13 @@ const World = struct {
         return .{ @intCast(x), @intCast(q[1]), @intCast(z) };
     }
 
+    /// `mark` steht für alles, wovon das Erzeugte abhängt
+    fn feed(w: *World, source: Source, mark: u64) !void {
+        w.halt();
+        w.source = source;
+        w.cache.made = mark;
+        if (w.opened) try w.seek(w.eye);
+    }
     fn enter(w: *World, folder: []const u8, cache: []const u8, roof: bool, haze: ?*const [3]f32) !void {
         try w.empty(false);
         gpa.free(w.folder);
@@ -559,12 +575,12 @@ const World = struct {
     /// Sammelt die Regionen um `eye`, die es gibt, und fängt an
     fn seek(w: *World, eye: [3]f64) !void {
         w.halt();
-        if (w.folder.len == 0 or !w.opened) return;
+        if (w.folder.len == 0 and w.source.blocks == null or !w.opened) return;
         for (0..edge) |j| for (0..edge) |i| {
             const r = [2]i32{ @divExact(w.base[0], 512) + @as(i32, @intCast(i)), @divExact(w.base[1], 512) + @as(i32, @intCast(j)) };
             var path: [4200]u8 = undefined;
             const name = try std.fmt.bufPrintSentinel(&path, "{s}/r.{d}.{d}.mca", .{ w.folder, r[0], r[1] }, 0);
-            if (files.stamp(name) != null) try w.todo.append(gpa, r);
+            if (w.source.blocks != null or files.stamp(name) != null) try w.todo.append(gpa, r);
         };
         const Order = struct {
             fn d(e: [3]f64, r: [2]i32) f64 {
@@ -662,6 +678,48 @@ const World = struct {
     const rim = 32; // so viel vom Nachbarn: genug für `reach`
     const reach = 24; // so weit dringt der Blick von außen seitlich in Höhlen
     const n_ = 512 + 2 * rim;
+    /// Nimmt entgegen, was die Weltgenerierung liefert
+    const Taker = struct {
+        w: *World,
+        g: []u16,
+        there: []bool,
+        at: [2]i32,
+        any: bool = false,
+        failed: bool = false,
+        fn index(t: *const Taker, x: i32, z: i32) usize {
+            return @intCast(x - t.at[0] + 36 * (z - t.at[1]));
+        }
+        fn need(c: *anyopaque, x: i32, z: i32) callconv(.c) c_int {
+            const t: *Taker = @ptrCast(@alignCast(c));
+            return @intFromBool(!t.there[t.index(x, z)]);
+        }
+        fn sink(c: *anyopaque, x: i32, z: i32, blocks: *const regions.Chunk) callconv(.c) c_int {
+            const t: *Taker = @ptrCast(@alignCast(c));
+            const k = t.index(x, z);
+            const cx = k % 36;
+            const cz = k / 36;
+            t.w.fill(t.g, cx, cz, blocks, t.w.source.floor) catch {
+                t.failed = true;
+                return 0;
+            };
+            t.there[k] = true;
+            t.any = t.any or (cx >= 2 and cx < 34 and cz >= 2 and cz < 34);
+            return @intFromBool(!t.w.stop.load(.monotonic));
+        }
+    };
+    /// Trägt einen Chunk ins Feld einer Region ein, `floor` Schichten höher
+    fn fill(w: *World, g: []u16, cx: usize, cz: usize, chunk: *const regions.Chunk, floor: usize) !void {
+        for (0..tall - floor) |y| {
+            const row: @Vector(256, u16) = chunk[256 * y ..][0..256].*;
+            if (@reduce(.Or, row) == 0) continue; // Luft steht schon da
+            for (0..16) |j| for (0..16) |i| {
+                const k = i + 16 * (j + 16 * y);
+                const q = w.states[@min(w.states.len - 1, chunk[k])];
+                const over = k + 256 < chunk.len and w.states[@min(w.states.len - 1, chunk[k + 256])].liquid != 0;
+                g[cx * 16 + i + n_ * (y + floor + tall * (cz * 16 + j))] = try w.kinds.number(if (over) q.full else q.form);
+            };
+        }
+    }
     /// Eine Region: was man sehen kann. Weg bleibt, was auf allen Seiten an Volles stößt, und Höhlen ohne Licht
     fn region(w: *World, r: [2]i32) !?*Batch {
         const n = n_;
@@ -683,13 +741,15 @@ const World = struct {
             there[cx + 36 * cz] = ok;
             if (!ok) continue;
             any = any or (cx >= 2 and cx < 34 and cz >= 2 and cz < 34);
-            for (0..tall) |y| for (0..16) |j| for (0..16) |i| {
-                const k = i + 16 * (j + 16 * y);
-                const q = w.states[@min(w.states.len - 1, chunk[k])];
-                const over = k + 256 < chunk.len and w.states[@min(w.states.len - 1, chunk[k + 256])].liquid != 0;
-                g[cx * 16 + i + n * (y + tall * (cz * 16 + j))] = try w.kinds.number(if (over) q.full else q.form);
-            };
+            try w.fill(g, cx, cz, chunk, 0);
         };
+        if (w.source.blocks) |f| {
+            var t = Taker{ .w = w, .g = g, .there = there, .at = .{ r[0] * 32 - 2, r[1] * 32 - 2 } };
+            _ = f(w.source.handle, t.at[0], t.at[1], 36, 36, &t, Taker.need, Taker.sink);
+            if (t.failed) return error.OutOfMemory;
+            if (w.stop.load(.monotonic)) return null;
+            any = any or t.any;
+        }
         if (!any) return null;
         const solid = w.kinds.solid;
         const parts = w.kinds.parts;
@@ -1073,6 +1133,11 @@ export fn pmc_enter(folder: [*]const u8, folder_len: usize, cache: [*]const u8, 
     return done(w.enter(folder[0..folder_len], cache[0..cache_len], roof != 0, haze));
 }
 /// Anderes Licht von überall, nur in Dimensionen ohne Himmel
+/// Weltgenerierung für Chunks, die es noch nicht gibt; `blocks` 0: keine. Gilt bis zum nächsten Aufruf
+export fn pmc_source(blocks: u64, handle: i64, mark: u64, floor: c_int) c_int {
+    const w = world orelse return 1;
+    return done(w.feed(.{ .blocks = @ptrFromInt(@as(usize, @intCast(blocks))), .handle = handle, .floor = @intCast(std.math.clamp(floor, 0, tall)) }, mark));
+}
 export fn pmc_haze(r: f32, g: f32, b: f32) c_int {
     const w = world orelse return 1;
     return if (w.haze == null) 0 else done(w.glow(.{ r, g, b }));

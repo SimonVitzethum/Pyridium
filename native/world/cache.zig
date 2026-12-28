@@ -8,7 +8,7 @@ const files = @import("files.zig");
 const Allocator = std.mem.Allocator;
 const Cache = @This();
 
-const version = 3;
+const version = 4;
 const magic: u64 = 0x646c_6566_7472_6970; // "pirtfeld"
 const page = files.page;
 
@@ -43,6 +43,7 @@ comptime {
 }
 
 look: u64 = 0,
+made: u64 = 0, // womit erzeugt wird, was in den Regionen fehlt
 roof: bool = false,
 folder: []u8 = &.{},
 lock: std.atomic.Mutex = .unlocked,
@@ -76,6 +77,7 @@ pub fn close(s: *Cache, gpa: Allocator) void {
 pub fn key(s: *const Cache, regions: []const u8, r: [2]i32) u64 {
     var h = std.hash.Wyhash.init(version);
     h.update(std.mem.asBytes(&s.look));
+    h.update(std.mem.asBytes(&s.made));
     h.update(&.{@intFromBool(s.roof)});
     var z = r[1] - 1;
     while (z <= r[1] + 1) : (z += 1) {

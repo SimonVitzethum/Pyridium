@@ -1,0 +1,61 @@
+plugins {
+	id 'net.fabricmc.fabric-loom'
+}
+
+repositories {
+	mavenCentral()
+}
+
+base { archivesName = "pyridgen" }
+group = "simon.pyridgen"
+version = rootProject.version
+
+// Prüflauf (tools/check_pyridgen.sh), nicht im Jar
+sourceSets {
+	probe {
+		compileClasspath += main.compileClasspath + main.output
+		runtimeClasspath += main.runtimeClasspath + main.output
+	}
+}
+
+loom {
+	mods {
+		"pyridgen" { sourceSet sourceSets.main }
+		"pyridgen-probe" { sourceSet sourceSets.probe }
+	}
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+}
+
+java {
+	toolchain { languageVersion = JavaLanguageVersion.of(25) }
+}
+
+// ---- Native Seite (Zig): die Weltgenerierung. Linux und Windows, beide auf Linux übersetzt ----
+def out = file("$buildDir/native")
+def source = { fileTree("native") { exclude '**/.zig-cache/**', '**/zig-out/**' } }
+tasks.register("buildNative", Exec) {
+	inputs.files(source()).withPropertyName("src")
+	outputs.files("$out/linux-x86_64/libpyridgen.so")
+	workingDir "native"
+	commandLine "zig", "build", "--prefix", "$out/linux-x86_64", "--prefix-lib-dir", "$out/linux-x86_64"
+}
+tasks.register("buildNativeWindows", Exec) {
+	inputs.files(source()).withPropertyName("src")
+	outputs.files("$out/windows-x86_64/pyridgen.dll")
+	workingDir "native"
+	commandLine "zig", "build", "-Dtarget=x86_64-windows-gnu", "-Dcpu=x86_64_v3", "--prefix", "$out/windows-x86_64", "--prefix-exe-dir", "$out/windows-x86_64", "--prefix-lib-dir", "$out/windows-x86_64"
+}
+processResources {
+	inputs.property("version", project.version)
+	filesMatching("fabric.mod.json") { expand(version: project.version) }
+	dependsOn("buildNative", "buildNativeWindows")
+	from(out) {
+		include "**/*.so", "**/*.dll"
+		into "natives"
+	}
+}
