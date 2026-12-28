@@ -112,11 +112,25 @@ public class PydSurface implements GpuSurfaceBackend {
 		}
 		this.frames++;
 		long now = System.nanoTime();
+		if (this.lastFrame != 0) {
+			long took = now - this.lastFrame;
+			this.longest = Math.max(this.longest, took);
+			if (took > 20_000_000L) {
+				this.slow++;
+				if (SPIKES) {
+					System.err.printf("Pyridium: Bild %d dauerte %.1f ms%n", this.frames, took / 1e6);
+				}
+			}
+		}
+		this.lastFrame = now;
 		if (this.fpsStart == 0) {
 			this.fpsStart = now;
             this.cpuStart = processCpuTime();
 		} else if (now - this.fpsStart > 5_000_000_000L) {
-			LOGGER.info("Pyridium: {} FPS ({}x{})", String.format("%.1f", (this.frames - this.fpsFrames) * 1e9 / (now - this.fpsStart)), s.getWidth(0), s.getHeight(0));
+			LOGGER.info("Pyridium: {} FPS ({}x{}), längstes Bild {} ms, {} über 20 ms", String.format("%.1f", (this.frames - this.fpsFrames) * 1e9 / (now - this.fpsStart)), s.getWidth(0), s.getHeight(0),
+				String.format("%.1f", this.longest / 1e6), this.slow);
+			this.longest = 0;
+			this.slow = 0;
             long cpu = processCpuTime();
             if (cpu >= this.cpuStart && this.cpuStart >= 0) {
                 double cores = (double)(cpu - this.cpuStart) / (now - this.fpsStart);
@@ -130,6 +144,8 @@ public class PydSurface implements GpuSurfaceBackend {
 		this.maybeShot(t, s);
 	}
 
+	private static final boolean SPIKES = Boolean.getBoolean("pyridium.spikes");
+	private long lastFrame, longest, slow;
 	private long frames;
 	private long lastFrameEvent;
 	private long fpsStart, fpsFrames;

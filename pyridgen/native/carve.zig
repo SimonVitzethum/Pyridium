@@ -22,7 +22,7 @@ pub fn sin(i: f64) f32 {
 pub fn cos(i: f64) f32 {
     return SIN[@intCast(@as(i64, @intFromFloat(i * 10430.378350470453 + 16384.0)) & 65535)];
 }
-const Mem = std.heap.smp_allocator;
+const Mem = @import("vault.zig").allocator;
 /// Speicher der Gänge einer Säule zurückgeben
 pub fn release(c: *w.Col) void {
     var last: ?[*]const f32 = null;
@@ -88,7 +88,7 @@ pub const Carvers = struct {
     pub fn source(c: *const Carvers, a: *w.Area, st: *ev.State, col: *w.Col, cx: i32, cz: i32) void {
         col.caves = &.{};
         const l = c.same orelse c.by[a.biomes(st, cx, cz).biome[@intCast(std.math.clamp(-@divFloor(a.g.minY, 4), 0, 95))][0]];
-        var o = Out{ .al = std.heap.page_allocator, .g = a.g, .l = scratch };
+        var o = Out{ .al = @import("vault.zig").allocator, .g = a.g, .l = scratch };
         o.l.clearRetainingCapacity();
         defer scratch = o.l;
         for (l, 0..) |id, i| {
@@ -267,7 +267,7 @@ pub const Carvers = struct {
                 while (i < l.len) {
                     // oberste Köpfe; Abzweige liegen darin
                     const q = &l[i];
-                    if (q.x < x0 + e and q.y > x0 and q.z < z0 + e and q.vr > z0) reg.tunnels.append(std.heap.page_allocator, l[i..q.end]) catch @panic("Speicher");
+                    if (q.x < x0 + e and q.y > x0 and q.z < z0 + e and q.vr > z0) reg.tunnels.append(@import("vault.zig").allocator, l[i..q.end]) catch @panic("Speicher");
                     i = q.end;
                 }
             };

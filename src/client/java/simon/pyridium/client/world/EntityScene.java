@@ -234,7 +234,8 @@ public final class EntityScene {
         for (int pass = 0; !todo.isEmpty(); pass++) {
             List<Track> now = todo;
             boolean first = pass == 0, end = pass == 3;
-            Crew.run(now.size(), 32, (worker, from, to) -> some(now, worker, from, to, first, end, mc, camera, eye, pixel));
+            if (dispatchers[dispatchers.length - 1] == null) some(now, 0, 0, now.size(), first, end, mc, camera, eye, pixel); // die übrigen entstehen noch
+            else Crew.run(now.size(), 32, (worker, from, to) -> some(now, worker, from, to, first, end, mc, camera, eye, pixel));
             for (Poser p : posers) p.serve();
             todo = new ArrayList<>(again);
             again.clear();
@@ -411,15 +412,43 @@ public final class EntityScene {
             BROKEN.clear();
             for (EntityType<?> t : List.of(EntityTypes.ITEM_FRAME, EntityTypes.GLOW_ITEM_FRAME, EntityTypes.TEXT_DISPLAY, EntityTypes.PLAYER, EntityTypes.MANNEQUIN)) ALONE.add(t);
             dispatchers[0] = main;
-            for (int i = 1; i < dispatchers.length; i++) {
-                dispatchers[i] = new EntityRenderDispatcher(main.textureManager, a.pyridium$blocks(), a.pyridium$items(), a.pyridium$maps(), a.pyridium$atlas(),
-                    a.pyridium$font(), main.options, a.pyridium$models(), a.pyridium$equipment(), a.pyridium$skins(), a.pyridium$palettes());
-                dispatchers[i].onResourceManagerReload(mc.getResourceManager());
-            }
+            for (int i = 1; i < dispatchers.length; i++) dispatchers[i] = null;
             for (Poser p : posers) p.reset();
+            // Alle Modelle für jeden Faden: zusammen 300 ms, so lange darf kein Bild warten
+            Object mine = built;
+            var beside = new Thread(() -> {
+                var made = new EntityRenderDispatcher[dispatchers.length];
+                try {
+                    for (int i = 1; i < made.length; i++) made[i] = copy(mc, main);
+                } catch (Throwable x) { // manche Mod verlangt dafür den Hauptfaden
+                    LOG.warn("Pyridium: Wesen lassen sich nicht nebenher vorbereiten", x);
+                    made = null;
+                }
+                ready = new Ready(mine, made);
+            }, "Pyridium-Modelle");
+            beside.setDaemon(true);
+            beside.start();
+        }
+        Ready r = ready;
+        if (r != null && r.of == built && dispatchers[dispatchers.length - 1] == null) {
+            if (r.made != null) System.arraycopy(r.made, 1, dispatchers, 1, dispatchers.length - 1);
+            else for (int i = 1; i < dispatchers.length; i++) if (dispatchers[i] == null) { // dann je Takt einer
+                dispatchers[i] = copy(mc, main);
+                break;
+            }
+            if (dispatchers[dispatchers.length - 1] != null) ready = null;
         }
         Camera camera = mc.gameRenderer.mainCamera();
-        for (var d : dispatchers) d.prepare(camera, mc.crosshairPickEntity);
+        for (var d : dispatchers) if (d != null) d.prepare(camera, mc.crosshairPickEntity);
+    }
+    private record Ready(Object of, EntityRenderDispatcher[] made) {}
+    private static volatile Ready ready;
+    private static EntityRenderDispatcher copy(Minecraft mc, EntityRenderDispatcher main) {
+        var a = (EntityRenderDispatcherAccessor)main;
+        var d = new EntityRenderDispatcher(main.textureManager, a.pyridium$blocks(), a.pyridium$items(), a.pyridium$maps(), a.pyridium$atlas(),
+            a.pyridium$font(), main.options, a.pyridium$models(), a.pyridium$equipment(), a.pyridium$skins(), a.pyridium$palettes());
+        d.onResourceManagerReload(mc.getResourceManager());
+        return d;
     }
 
     /**

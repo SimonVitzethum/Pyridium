@@ -18,7 +18,7 @@ public final class WorldNative {
 	private static final ValueLayout.OfInt I = ValueLayout.JAVA_INT;
 	private static final ValueLayout.OfLong L = ValueLayout.JAVA_LONG;
 	private static SymbolLookup lib;
-	private static MethodHandle error, paint, around, land, prepare, create, destroy, resize, scale, reach, source, haze, order, enter, section, leave, frame, image, stats, mesh, freeMesh, crowdRoom, dropCrowd, clearCrowd, pose, showCrowd, particles, sprite, pictureBytes, press, addPicture, showPicture;
+	private static MethodHandle error, paint, around, land, prepare, create, destroy, resize, scale, reach, source, haze, order, enter, section, leave, frame, aside, image, stats, mesh, freeMesh, crowdRoom, dropCrowd, clearCrowd, pose, showCrowd, particles, sprite, pictureBytes, press, offerPicture, takePicture, showPicture;
 
 	private WorldNative() {
 	}
@@ -43,6 +43,7 @@ public final class WorldNative {
 		around = fn("pmc_around", FunctionDescriptor.of(L, I));
 		leave = fn("pmc_leave", FunctionDescriptor.of(I, I, I));
 		frame = fn("pmc_frame", FunctionDescriptor.of(I, L));
+		aside = fn("pmc_aside", FunctionDescriptor.of(I));
 		image = fn("pmc_image", FunctionDescriptor.of(L));
 		stats = fn("pmc_stats", FunctionDescriptor.ofVoid(L));
 		mesh = fn("pmc_mesh", FunctionDescriptor.of(I, L, I));
@@ -55,7 +56,8 @@ public final class WorldNative {
 		particles = fn("pmc_particles", FunctionDescriptor.of(I, L, I, L));
 		pictureBytes = fn("pmc_picture_bytes", FunctionDescriptor.of(L, I));
 		press = fn("pmc_press", FunctionDescriptor.of(I, I, L, L, L));
-		addPicture = fn("pmc_add_picture", FunctionDescriptor.of(I, L, L));
+		offerPicture = fn("pmc_offer_picture", FunctionDescriptor.of(I, L, L));
+		takePicture = fn("pmc_take_picture", FunctionDescriptor.of(I, I));
 		showPicture = fn("pmc_show_picture", FunctionDescriptor.of(I, I, I));
 		sprite = fn("pmc_sprite", FunctionDescriptor.of(I, I, I, L));
 	}
@@ -107,10 +109,17 @@ public final class WorldNative {
 		} catch (Throwable t) { throw wrap(t); }
 	}
 
-	/** Nummer des Bilds, 0: ging nicht */
-	public static int addPicture(long data, long bytes) {
+	/** Ein Bild soll nebenher auf die Karte: Nummer des Auftrags, 0: ging nicht */
+	public static int offerPicture(long data, long bytes) {
 		try {
-			return (int)addPicture.invokeExact(data, bytes);
+			return (int)offerPicture.invokeExact(data, bytes);
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
+	/** Nummer des Bilds, 0: noch nicht da, -1: ging nicht */
+	public static int takePicture(int ticket) {
+		try {
+			return (int)takePicture.invokeExact(ticket);
 		} catch (Throwable t) { throw wrap(t); }
 	}
 
@@ -227,6 +236,13 @@ public final class WorldNative {
 			check((int)frame.invokeExact(view), "Bild");
 		} catch (Throwable t) { throw wrap(t); }
 	}
+	/** Nach dem Bild: die Welt führt es neben dem Spiel zu Ende. Alles andere hier wartet darauf */
+	public static void aside() {
+		try {
+			check((int)aside.invokeExact(), "Feld");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
 
 	public static long image() {
 		try {

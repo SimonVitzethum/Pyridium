@@ -92,7 +92,7 @@ pub fn learn(al: std.mem.Allocator, a: *const la.All, seed: i64, each: usize, th
                             const x_ = cells[k & 15];
                             if (j.a.d.leaves.has(x_) or j.a.d.ex[x_].top) break x_;
                         } else continue;
-                        try j.hit[b].append(std.heap.smp_allocator, .{ .h = @intCast(h - h0), .s = top });
+                        try j.hit[b].append(@import("vault.zig").allocator, .{ .h = @intCast(h - h0), .s = top });
                     }
                 };
             }
@@ -104,7 +104,7 @@ pub fn learn(al: std.mem.Allocator, a: *const la.All, seed: i64, each: usize, th
     for (ths) |*t| t.* = try std.Thread.spawn(.{}, Job.run, .{job});
     for (ths) |t| t.join();
     for (&job.hit, job.n, 0..) |*l, n, b| {
-        defer l.deinit(std.heap.smp_allocator);
+        defer l.deinit(@import("vault.zig").allocator);
         if (l.items.len == 0 or n < 2000) continue; // zu wenig gesehen
         // nach Höhe und Block geordnet gleichmäßig auswählen
         std.mem.sort(Hit, l.items, {}, struct {

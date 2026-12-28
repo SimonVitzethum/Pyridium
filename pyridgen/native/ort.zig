@@ -498,7 +498,7 @@ pub const World = struct {
         const key = @as(u64, i) << 56 | @as(u64, @as(u28, @truncate(@as(u32, @bitCast(x))))) << 28 | @as(u28, @truncate(@as(u32, @bitCast(z))));
         const h = &q.shards[(key *% 0x9e3779b97f4a7c15) >> 58];
         while (h.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-        const got = h.m.getOrPut(std.heap.smp_allocator, key) catch @panic("Speicher");
+        const got = h.m.getOrPut(@import("vault.zig").allocator, key) catch @panic("Speicher");
         if (got.found_existing) {
             const e = got.value_ptr.*;
             if (e.seen.raw < time) e.seen.raw = time;
@@ -506,7 +506,7 @@ pub const World = struct {
             while (e.ok.load(.acquire) == 0) std.Thread.yield() catch {};
             return e.s;
         }
-        const e = std.heap.smp_allocator.create(Slot) catch @panic("Speicher");
+        const e = @import("vault.zig").allocator.create(Slot) catch @panic("Speicher");
         e.* = .{ .seen = .init(time) };
         got.value_ptr.* = e;
         h.lock.store(0, .release);
@@ -534,10 +534,10 @@ pub const World = struct {
                 for (dead[0..n]) |k| {
                     const e = h.m.fetchRemove(k).?.value;
                     if (e.s) |s| {
-                        var ar = s.ar.promote(std.heap.smp_allocator);
+                        var ar = s.ar.promote(@import("vault.zig").allocator);
                         ar.deinit();
                     }
-                    std.heap.smp_allocator.destroy(e);
+                    @import("vault.zig").allocator.destroy(e);
                 }
             }
         }
@@ -573,7 +573,7 @@ pub const World = struct {
     }
     pub fn make(q: *World, gd: *Ground, s: *const Struct, x: i32, z: i32) ?*const Start {
         if (s.bio == 0 or s.how == .none) return null;
-        var ar = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var ar = std.heap.ArenaAllocator.init(@import("vault.zig").allocator);
         const o = ar.allocator().create(Start) catch @panic("Speicher");
         o.* = .{ .s = s, .x = x, .z = z, .box = undefined };
         const ok = switch (s.how) {
@@ -636,7 +636,7 @@ pub const World = struct {
     }
     fn build(q: *World, al: std.mem.Allocator, gd: *Ground, j: *const Jigs, o: *Start) bool {
         const oom = "Speicher";
-        var tmp = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var tmp = std.heap.ArenaAllocator.init(@import("vault.zig").allocator);
         defer tmp.deinit();
         const ta = tmp.allocator();
         var r = large(q.seed, o.x, o.z);

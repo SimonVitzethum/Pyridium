@@ -224,10 +224,10 @@ test "schreiben, ersetzen, einblenden, kürzen" {
     remove(b);
     try std.testing.expect(stamp(b) == null);
 }
-/// Dieser Faden lässt allen anderen den Vortritt
+/// Dieser Faden läuft nur nebenher: Er rechnet auf allen Kernen, weicht aber dem Bild
 pub fn gentle(level: i32) void {
     if (builtin.os.tag == .linux) {
-        _ = std.os.linux.syscall3(.setpriority, 0, 0, @as(usize, @intCast(level))); // gilt unter Linux je Faden
+        yield(0, level); // beides gilt unter Linux je Faden
     } else if (builtin.os.tag == .windows) {
         const F = struct {
             extern "kernel32" fn GetCurrentThread() callconv(.winapi) *anyopaque;
@@ -235,4 +235,64 @@ pub fn gentle(level: i32) void {
         };
         _ = F.SetThreadPriority(F.GetCurrentThread(), -2);
     }
+}
+/// Name dieses Fadens, wie ihn Werkzeuge zeigen
+pub fn title(text: [*:0]const u8) void {
+    if (builtin.os.tag == .linux) _ = linux.prctl(@intFromEnum(linux.PR.SET_NAME), @intFromPtr(text), 0, 0, 0);
+}
+fn yield(thread: usize, level: i32) void {
+    _ = linux.syscall3(.setpriority, 0, thread, @as(usize, @intCast(level)));
+}
+const linux = std.os.linux;
+fn read(path: [*:0]const u8, buf: []u8) []const u8 {
+    const f = linux.syscall4(.openat, @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr(path), 0, 0);
+    if (@as(isize, @bitCast(f)) < 0) return "";
+    defer _ = linux.syscall1(.close, f);
+    const n: isize = @bitCast(linux.syscall3(.read, f, @intFromPtr(buf.ptr), buf.len));
+    return if (n <= 0) "" else buf[0..@intCast(n)];
+}
+
+/// Auch die Helfer des Spiels weichen dem Bild: Chunks erzeugen, Dateien lesen, Code übersetzen. Der Server selbst
+/// und die Speicherbereinigung nicht, auf die wartet das Bild. Die Fäden kommen und gehen, also immer wieder.
+pub fn calm() void {
+    if (builtin.os.tag != .linux) return;
+    const S = struct {
+        var once: std.atomic.Value(bool) = .init(false);
+        fn run() void {
+            var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            while (true) {
+                pass(&seen);
+                const t = linux.timespec{ .sec = 1, .nsec = 0 };
+                _ = linux.syscall2(.nanosleep, @intFromPtr(&t), 0);
+            }
+        }
+        fn pass(seen: *std.AutoHashMapUnmanaged(u32, void)) void {
+            const d = linux.syscall4(.openat, @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr("/proc/self/task"), 0o200000, 0); // O_DIRECTORY
+            if (@as(isize, @bitCast(d)) < 0) return;
+            defer _ = linux.syscall1(.close, d);
+            var buf: [8192]u8 align(8) = undefined;
+            while (true) {
+                const n: isize = @bitCast(linux.syscall3(.getdents64, d, @intFromPtr(&buf), buf.len));
+                if (n <= 0) return;
+                var at: usize = 0;
+                while (at < @as(usize, @intCast(n))) {
+                    const len = std.mem.readInt(u16, buf[at + 16 ..][0..2], .little);
+                    const name = std.mem.sliceTo(buf[at + 19 .. at + len], 0);
+                    at += len;
+                    const id = std.fmt.parseInt(u32, name, 10) catch continue;
+                    if (seen.contains(id)) continue;
+                    var b: [64]u8 = undefined;
+                    var text: [32]u8 = undefined;
+                    const comm = read(std.fmt.bufPrintSentinel(&b, "/proc/self/task/{d}/comm", .{id}, 0) catch continue, &text);
+                    for ([_][]const u8{ "Worker-", "IO-Worker-", "C1 Compiler", "C2 Compiler", "ForkJoinPool", "Download-" }) |k| if (std.mem.startsWith(u8, comm, k)) {
+                        yield(id, if (std.mem.startsWith(u8, comm, "Worker-Pyridgen")) 10 else 5);
+                        seen.put(std.heap.smp_allocator, id, {}) catch {};
+                        break;
+                    };
+                }
+            }
+        }
+    };
+    if (S.once.swap(true, .monotonic)) return;
+    (std.Thread.spawn(.{}, S.run, .{}) catch return).detach();
 }

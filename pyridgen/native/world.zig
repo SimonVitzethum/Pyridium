@@ -33,7 +33,7 @@ pub const Col = struct {
     seen: std.atomic.Value(u32), // Zeitpunkt der letzten Nutzung
     stage: [4]std.atomic.Value(u8),
 };
-const Mem = std.heap.smp_allocator;
+const Mem = @import("vault.zig").allocator;
 /// Säulen in einer Streutabelle. Suchen und Einfügen laufen ohne Sperre; entfernt wird nur,
 /// was seit dem ältesten laufenden Auftrag niemand mehr angefasst hat (siehe `sweep`).
 pub const Area = struct {
@@ -100,7 +100,7 @@ pub const Area = struct {
         a.hold();
         defer a.lock.store(0, .release);
         if (a.pool == null) {
-            const l = std.heap.page_allocator.alloc(Col, 64) catch @panic("Speicher");
+            const l = @import("vault.zig").allocator.alloc(Col, 64) catch @panic("Speicher");
             a.blocks.append(Mem, l) catch @panic("Speicher");
             for (l) |*c| {
                 c.next = .init(a.pool);
@@ -123,7 +123,7 @@ pub const Area = struct {
         }
         for (a.gone.items) |e| carve.release(e.c);
         a.gone.deinit(Mem);
-        for (a.blocks.items) |l| std.heap.page_allocator.free(l);
+        for (a.blocks.items) |l| @import("vault.zig").allocator.free(l);
         a.blocks.deinit(Mem);
     }
     /// Alles vergessen; nur, wenn gerade niemand rechnet
@@ -137,7 +137,7 @@ pub const Area = struct {
         }
         for (a.gone.items) |e| carve.release(e.c);
         a.gone.clearAndFree(Mem);
-        for (a.blocks.items) |l| std.heap.page_allocator.free(l);
+        for (a.blocks.items) |l| @import("vault.zig").allocator.free(l);
         a.blocks.clearAndFree(Mem);
         a.pool = null;
         a.count.store(0, .release);

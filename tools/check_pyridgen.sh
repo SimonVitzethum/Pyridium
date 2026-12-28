@@ -10,6 +10,8 @@ dir=$out/$mode
 rm -rf -- "$dir/saves/probe"
 mkdir -p -- "$dir"
 cat > "$dir/options.txt" <<O
+enableVsync:false
+maxFps:260
 renderDistance:${VIEW:-8}
 simulationDistance:5
 onboardAccessibility:false

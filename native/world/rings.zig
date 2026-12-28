@@ -12,7 +12,7 @@ const files = @import("files.zig");
 const Kinds = @import("kinds.zig");
 const Data = @import("cache.zig").Data;
 const Rings = @This();
-const gpa = std.heap.smp_allocator;
+const gpa = p.vault;
 
 pub const Spot = extern struct { high: u16, grown: u16, block: u16, leaf: u16, sea: u16, water: u16 };
 /// pg_land: 16x16 Spalten im Abstand `step`, x und z in Kacheln dieser Größe; 0: gibt es nicht
@@ -76,8 +76,9 @@ most: i32 = 1 << 18, // so weit soll der äußerste Ring reichen: 16384 Chunks
 staged: i32 = 0, // dafür sind die Stufen gemacht
 mid: [2]i32 = @splat(0),
 keep: bool = false, // auch unter dem genauen Gelände liegt alles bereit, nur verborgen: das Feld zieht gleich um
-threads: [16]?std.Thread = @splat(null),
+threads: [64]?std.Thread = @splat(null),
 stop: std.atomic.Value(bool) = .init(false),
+alive: std.atomic.Value(u32) = .init(0), // so viele rechnen oder fangen gleich an
 next: std.atomic.Value(usize) = .init(0),
 jobs: std.ArrayList(Job) = .empty,
 lock: std.atomic.Mutex = .unlocked,
@@ -91,6 +92,9 @@ dead: std.ArrayList(Data) = .empty,
 later: std.ArrayList(Late) = .empty, // wird abgelöst: geht erst, wenn der Ersatz steht
 steady: f64 = 0, // so weit steht auch beim Nachrücken noch alles
 full: bool = false, // kein Platz mehr auf der Karte
+unswept: bool = false, // `veil` ist noch nicht fertig
+seams: ?*Seams = null,
+each: f64 = 0.003, // Millisekunden, die `receive` für einen Abschnitt braucht
 
 fn check(rc: c_int) !void {
     try Kinds.check(rc);
@@ -115,13 +119,24 @@ pub fn strayed(q: *const Rings, eye: [3]f64) bool {
 
 /// Für jede Stelle des Felds liegt ein Vertreter bereit
 pub fn prepared(q: *const Rings) bool {
+    return q.keep and q.standing();
+}
+/// Für alles, was dem Feld gerade fehlt oder es gleich verlässt
+pub fn standing(q: *const Rings) bool {
     for (q.levels[0..q.count]) |*l| if (l.over and l.left != 0) return false;
-    return q.keep;
+    return true;
+}
+/// Macht für `plan` alles bereit, ohne auf jemanden zu warten; wahr, sobald es so weit ist
+pub fn lull(q: *Rings, ctx: *p.Context, ms: f64) !bool {
+    q.stop.store(true, .release);
+    if (q.alive.load(.acquire) != 0) return false;
+    try q.clean(ctx, ms, true);
+    return q.later.items.len == 0;
 }
 /// Niemand rechnet mehr; was fertig ist, bleibt
 fn pause(q: *Rings) void {
     q.stop.store(true, .release);
-    for (&q.threads) |*t| if (t.*) |x| {
+    for (&q.threads) |*t| if (t.*) |x| { // der Reihe nach: jeder startet den nächsten
         x.join();
         t.* = null;
     };
@@ -144,6 +159,7 @@ fn drop(r: *Result) void {
 /// Alles weg, auch von der Karte
 pub fn clear(q: *Rings, ctx: *p.Context) !void {
     q.halt();
+    q.unseam();
     if (!q.open()) return;
     for (q.levels[0..q.count]) |*l| try q.vacate(ctx, l);
     q.pixel = 0;
@@ -175,6 +191,7 @@ fn free(h: *Held) void {
 }
 pub fn deinit(q: *Rings) void {
     q.halt();
+    q.unseam();
     for (q.levels[0..q.count]) |*l| q.forget(l);
     q.opened.deinit(gpa);
     q.leaving.deinit(gpa);
@@ -260,6 +277,10 @@ pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, e
     if (q.pixel != pixel) try q.clear(ctx);
     if (q.pixel != pixel or q.staged != q.most) try q.stage(ctx, pixel);
     q.from = from;
+    if (q.seams == null) if (gpa.create(Seams) catch null) |m| {
+        for (&m.slots) |*x| x.* = .{};
+        q.seams = m;
+    };
     q.full = false;
     var gentle = q.count != 0;
     for (&q.mid, [2]f64{ eye[0], eye[2] }) |*m, e| {
@@ -269,7 +290,12 @@ pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, e
     }
     q.steady = if (gentle) @min(q.reach, @as(f64, @floatFromInt(q.most))) else 0;
     try check(p.pyr_place_rings(ctx, &.{ -@as(i64, base[0]), 0, -@as(i64, base[1]) }));
-    for (q.ready.items) |a| a.fits = false;
+    var waits: std.AutoHashMapUnmanaged([3]i32, void) = .empty;
+    defer waits.deinit(gpa);
+    for (q.ready.items) |a| {
+        a.fits = false;
+        try waits.put(gpa, .{ a.job.level, a.job.at[0], a.job.at[1] }, {});
+    }
     var hole: [2][2]i32 = @splat(@splat(0)); // was der Ring davor deckt
     for (q.levels[0..q.count], 0..) |*l, number_| {
         const number: u8 = @intCast(number_);
@@ -287,13 +313,18 @@ pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, e
         l.left = 0;
         const first = q.jobs.items.len;
         const w = 16 * l.cell;
+        var whole = Mask.empty;
+        for (0..@intCast(l.tile)) |j| for (0..@intCast(l.tile)) |i| whole.set(i + 16 * j);
         var z = l.lo[1];
         while (z < l.hi[1]) : (z += 1) {
             var x = l.lo[0];
             while (x < l.hi[0]) : (x += 1) {
                 var want = Mask.empty;
-                if (!l.over or q.keep or !came.has(regionOf(l, .{ x, z }))) {
-                    for (0..@intCast(l.tile)) |j| for (0..@intCast(l.tile)) |i| {
+                if (!l.over or q.keep or !came.has(regionOf(l, .{ x, z })) or came.leaves(regionOf(l, .{ x, z }))) {
+                    const at = [2]i32{ x * s, z * s };
+                    const inside = at[0] >= hole[0][0] and at[0] + s <= hole[0][1] and at[1] >= hole[1][0] and at[1] + s <= hole[1][1];
+                    const apart = at[0] >= hole[0][1] or at[0] + s <= hole[0][0] or at[1] >= hole[1][1] or at[1] + s <= hole[1][0];
+                    if (apart) want = whole else if (!inside) for (0..@intCast(l.tile)) |j| for (0..@intCast(l.tile)) |i| {
                         const bx = x * s + @as(i32, @intCast(i)) * w;
                         const bz = z * s + @as(i32, @intCast(j)) * w;
                         if (bx < hole[0][0] or bx >= hole[0][1] or bz < hole[1][0] or bz >= hole[1][1]) want.set(i + 16 * j);
@@ -309,7 +340,7 @@ pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, e
                     need = want.differenceWith(h.done);
                 }
                 // was schon fertig wartet, zählt mit, sofern es noch ganz hierher gehört
-                for (q.ready.items) |a| if (a.job.level == number and a.job.at[0] == x and a.job.at[1] == z) {
+                if (waits.contains(.{ number, x, z })) for (q.ready.items) |a| if (a.job.level == number and a.job.at[0] == x and a.job.at[1] == z) {
                     a.fits = a.job.need.subsetOf(need);
                     if (a.fits) {
                         need = need.differenceWith(a.job.need);
@@ -337,21 +368,34 @@ pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, e
     std.mem.reverse(Late, q.later.items); // die feinsten zuerst
     q.measure();
     if (q.jobs.items.len == 0 or q.bare.load(.monotonic)) return;
-    const n = @min(q.threads.len, @max(2, (std.Thread.getCpuCount() catch 4) / 2));
-    for (q.threads[0..n]) |*t| t.* = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, work, .{q});
+    const n = std.math.clamp(std.Thread.getCpuCount() catch 4, 2, q.threads.len);
+    q.alive.store(@intCast(n), .release);
+    q.start(0, n);
+}
+/// Startet Nummer `i` von `n`; der startet den nächsten, so wartet hier niemand darauf
+fn start(q: *Rings, i: usize, n: usize) void {
+    if (i == n) return;
+    q.threads[i] = std.Thread.spawn(.{ .stack_size = 16 << 20 }, work, .{ q, i, n }) catch {
+        _ = q.alive.fetchSub(@intCast(n - i), .release);
+        return;
+    };
 }
 fn regionOf(l: *const Level, t: [2]i32) [2]i32 {
     return .{ @divFloor(t[0] * l.size(), region), @divFloor(t[1] * l.size(), region) };
 }
 /// Räumt weg, was sein Ersatz abgelöst hat, höchstens `ms` lang
 pub fn settle(q: *Rings, ctx: *p.Context, ms: f64) !void {
-    const start = files.now();
+    return q.clean(ctx, ms, ms == std.math.inf(f64));
+}
+/// Mit `now` auch, wenn der Ersatz noch fehlt
+fn clean(q: *Rings, ctx: *p.Context, ms: f64, now: bool) !void {
+    const from = files.now();
     while (q.later.getLastOrNull()) |top| {
-        if (ms != std.math.inf(f64)) {
+        if (!now) {
             // davor und dahinter muss alles stehen
             if (!q.full) for (q.levels[0..@min(q.count, top.level + 2)]) |*l| if (l.left != 0) return;
-            if (files.now() - start > ms) return;
         }
+        if (files.now() - from > ms) return;
         const l = &q.levels[top.level];
         var n: usize = 0;
         while (n < 8 or ms == std.math.inf(f64)) : (n += 1) {
@@ -389,7 +433,9 @@ fn measure(q: *Rings) void {
     }
 }
 
-fn work(q: *Rings) void {
+fn work(q: *Rings, i_: usize, n: usize) void {
+    q.start(i_ + 1, n);
+    defer _ = q.alive.fetchSub(1, .release);
     files.gentle(15);
     while (!q.stop.load(.acquire)) {
         if (q.waiting.load(.monotonic) > 12 << 10) {
@@ -472,6 +518,40 @@ fn ask(q: *Rings, step: i32, x: i32, z: i32, out: *[256]Spot) bool {
     if (!q.stop.load(.monotonic)) q.bare.store(true, .monotonic);
     return false;
 }
+/// Randkacheln im Abstand `knot`: Jede brauchen auch die Nachbarn, gerechnet wird sie nur einmal
+const Seams = struct {
+    const wide = 128;
+    const Slot = struct { busy: std.atomic.Mutex = .unlocked, at: [2]i32 = undefined, spots: ?*[256]Spot = null };
+    slots: [wide * wide]Slot,
+
+    fn slot(m: *Seams, x: i32, z: i32) ?*Slot {
+        const s = &m.slots[@intCast(@mod(x, wide) + wide * @mod(z, wide))];
+        return if (s.busy.tryLock()) s else null;
+    }
+    fn get(m: *Seams, x: i32, z: i32, out: *[256]Spot) bool {
+        const s = m.slot(x, z) orelse return false;
+        defer s.busy.unlock();
+        const from = s.spots orelse return false;
+        if (s.at[0] != x or s.at[1] != z) return false;
+        out.* = from.*;
+        return true;
+    }
+    fn put(m: *Seams, x: i32, z: i32, in: *const [256]Spot) void {
+        const s = m.slot(x, z) orelse return;
+        defer s.busy.unlock();
+        const to = s.spots orelse gpa.create([256]Spot) catch return;
+        to.* = in.*;
+        s.spots = to;
+        s.at = .{ x, z };
+    }
+};
+/// Vergisst die Randkacheln; niemand rechnet gerade
+fn unseam(q: *Rings) void {
+    const m = q.seams orelse return;
+    for (&m.slots) |*s| if (s.spots) |x| gpa.destroy(x);
+    gpa.destroy(m);
+    q.seams = null;
+}
 /// Feinere Spalten als `knot`: die Höhe dazwischen geglättet, alles andere von der nächsten Stelle,
 /// und wo etwas wächst, runde Kronen statt Säulen
 const Fine = struct {
@@ -481,7 +561,13 @@ const Fine = struct {
         const n = @divExact(l.size(), 16 * knot);
         for (0..@intCast(n + 2)) |j| for (0..@intCast(n + 2)) |i| { // ringsum eine mehr
             if (q.stop.load(.monotonic)) return false;
-            if (!q.ask(knot, t[0] * n + @as(i32, @intCast(i)) - 1, t[1] * n + @as(i32, @intCast(j)) - 1, &f.at[i + most * j])) return false;
+            const x = t[0] * n + @as(i32, @intCast(i)) - 1;
+            const z = t[1] * n + @as(i32, @intCast(j)) - 1;
+            const to = &f.at[i + most * j];
+            const seams = if (@min(i, j) < 2 or @max(i, j) >= n) q.seams else null;
+            if (seams) |m| if (m.get(x, z, to)) continue;
+            if (!q.ask(knot, x, z, to)) return false;
+            if (seams) |m| m.put(x, z, to);
         };
         return true;
     }
@@ -651,44 +737,73 @@ pub fn receive(q: *Rings, ctx: *p.Context, ms: f64, eye: [3]f64, came: anytype) 
         q.full = true;
         return false;
     }
-    const start = files.now();
+    const begun = files.now();
     var any = false;
-    while (files.now() - start < ms) {
-        q.hold();
-        const first = if (q.ready.items.len != 0) q.ready.items[0] else null;
-        q.lock.unlock();
-        const r = first orelse break;
-        if (!try q.from.kinds.dress(ctx, &r.used, 24)) break;
-        q.hold();
-        _ = q.ready.orderedRemove(0);
-        q.lock.unlock();
-        _ = q.waiting.fetchSub(@intCast(r.data.items.len), .monotonic);
-        defer drop(r);
-        const l = &q.levels[r.job.level];
-        l.left -= 1;
-        if (l.left == 0) q.measure();
-        const real = l.over and came.has(regionOf(l, r.job.at)); // inzwischen steht das Genaue
-        if (real and !q.keep) continue;
-        const e = try l.held.getOrPut(gpa, r.job.at);
-        if (!e.found_existing) {
-            errdefer _ = l.held.remove(r.job.at);
-            e.value_ptr.* = try gpa.create(Held);
-            e.value_ptr.*.* = .{ .shown = !l.over or !real and clearOf(l, r.job.at, eye, came) };
-            if (l.over) try check(p.pyr_show_ring_tile(ctx, l.id, &r.job.at, @intFromBool(e.value_ptr.*.shown)));
+    var batch: std.ArrayList(*Result) = .empty; // was zusammen hinübergeht: alles aus einer Stufe
+    defer batch.deinit(gpa);
+    var at: std.ArrayList([3]i32) = .empty;
+    defer at.deinit(gpa);
+    var packs: std.ArrayList(?[*]const u8) = .empty;
+    defer packs.deinit(gpa);
+    while (true) {
+        const spent = files.now() - begun;
+        if (spent >= ms) break;
+        const most: usize = @intFromFloat(std.math.clamp((ms - spent) / q.each, 1, 1 << 15)); // Abschnitte
+        batch.clearRetainingCapacity();
+        at.clearRetainingCapacity();
+        packs.clearRetainingCapacity();
+        var sum: usize = 0;
+        {
+            q.hold();
+            defer q.lock.unlock();
+            try batch.ensureTotalCapacity(gpa, q.ready.items.len);
+            for (q.ready.items) |r| {
+                if (batch.items.len != 0 and (r.job.level != batch.items[0].job.level or sum + r.data.items.len > most)) break;
+                batch.appendAssumeCapacity(r);
+                sum += r.data.items.len;
+            }
         }
-        const h = e.value_ptr.*;
-        h.done.setUnion(r.job.need);
-        if (r.data.items.len == 0) continue;
-        const packs = try gpa.alloc(?[*]const u8, r.data.items.len);
-        defer gpa.free(packs);
-        for (packs, r.data.items) |*x, d| x.* = d.bytes.ptr;
-        try h.places.ensureUnusedCapacity(gpa, packs.len);
-        try h.data.ensureUnusedCapacity(gpa, packs.len);
-        try check(p.pyr_set_ring_sections(ctx, l.id, r.places.items.ptr, packs.ptr, @intCast(packs.len)));
-        h.places.appendSliceAssumeCapacity(r.places.items);
-        h.data.appendSliceAssumeCapacity(r.data.items);
-        r.data.clearRetainingCapacity();
+        // Ihre Arten von Blöcken müssen da sein
+        var n: usize = 0;
+        while (n < batch.items.len and try q.from.kinds.dress(ctx, &batch.items[n].used, 4)) n += 1;
+        if (n == 0) break;
+        {
+            q.hold();
+            defer q.lock.unlock();
+            q.ready.replaceRangeAssumeCapacity(0, n, &.{});
+        }
+        const before = files.now();
+        defer for (batch.items[0..n]) |r| drop(r);
+        const l = &q.levels[batch.items[0].job.level];
+        for (batch.items[0..n]) |r| {
+            _ = q.waiting.fetchSub(@intCast(r.data.items.len), .monotonic);
+            l.left -= 1;
+            const real = l.over and came.has(regionOf(l, r.job.at)); // inzwischen steht das Genaue
+            if (real and !q.keep and !came.leaves(regionOf(l, r.job.at))) continue;
+            const e = try l.held.getOrPut(gpa, r.job.at);
+            if (!e.found_existing) {
+                errdefer _ = l.held.remove(r.job.at);
+                e.value_ptr.* = try gpa.create(Held);
+                e.value_ptr.*.* = .{ .shown = !l.over or (!real or came.leaves(regionOf(l, r.job.at))) and clearOf(l, r.job.at, eye, came) };
+                if (l.over) try check(p.pyr_show_ring_tile(ctx, l.id, &r.job.at, @intFromBool(e.value_ptr.*.shown)));
+            }
+            const h = e.value_ptr.*;
+            h.done.setUnion(r.job.need);
+            if (r.data.items.len == 0) continue;
+            try h.places.ensureUnusedCapacity(gpa, r.data.items.len);
+            try h.data.ensureUnusedCapacity(gpa, r.data.items.len);
+            try at.appendSlice(gpa, r.places.items);
+            for (r.data.items) |d| try packs.append(gpa, d.bytes.ptr);
+            h.places.appendSliceAssumeCapacity(r.places.items);
+            h.data.appendSliceAssumeCapacity(r.data.items);
+            r.data.clearRetainingCapacity();
+        }
+        if (l.left == 0) q.measure();
+        if (at.items.len == 0) continue;
+        try check(p.pyr_set_ring_sections(ctx, l.id, at.items.ptr, packs.items.ptr, @intCast(at.items.len)));
         any = true;
+        const each = (files.now() - before) / @as(f64, @floatFromInt(at.items.len));
+        q.each += 0.3 * (std.math.clamp(each, 1e-4, 0.1) - q.each);
     }
     return any;
 }
@@ -708,7 +823,9 @@ fn clearOf(l: *const Level, t: [2]i32, eye: [3]f64, came: anytype) bool {
     return 2 * there < n * n;
 }
 /// Wo das genaue Gelände jetzt steht, gehen die Ringe weg
-pub fn veil(q: *Rings, ctx: *p.Context, eye: [3]f64, came: anytype) !bool {
+pub fn veil(q: *Rings, ctx: *p.Context, eye: [3]f64, came: anytype, ms: f64) !bool {
+    const from = files.now();
+    q.unswept = false;
     var any = false;
     for (q.levels[0..q.count]) |*l| if (l.over) {
         var gone: std.ArrayList([2]i32) = .empty;
@@ -717,19 +834,32 @@ pub fn veil(q: *Rings, ctx: *p.Context, eye: [3]f64, came: anytype) !bool {
         while (it.next()) |e| {
             const at = e.key_ptr.*;
             const real = came.has(regionOf(l, at));
-            if (real and !q.keep) {
+            if (real and !q.keep and !came.leaves(regionOf(l, at))) {
                 try gone.append(gpa, at);
+                if (!e.value_ptr.*.shown) continue;
+                e.value_ptr.*.shown = false; // gleich nicht mehr zu sehen, weggeräumt nach und nach
+                try check(p.pyr_show_ring_tile(ctx, l.id, &at, 0));
+                any = true;
                 continue;
             }
-            const on = !real and clearOf(l, at, eye, came);
+            const on = (!real or came.leaves(regionOf(l, at))) and clearOf(l, at, eye, came);
             if (e.value_ptr.*.shown == on) continue;
             e.value_ptr.*.shown = on;
             try check(p.pyr_show_ring_tile(ctx, l.id, &at, @intFromBool(on)));
             any = true;
         }
-        for (gone.items) |t| try q.remove(l, t);
+        for (gone.items, 0..) |t, i| {
+            if (i & 3 == 0) {
+                try q.flush(ctx, l);
+                if (files.now() - from > ms) {
+                    q.unswept = true;
+                    break;
+                }
+            }
+            try q.remove(l, t);
+            any = true;
+        }
         try q.flush(ctx, l);
-        any = any or gone.items.len != 0;
     };
     return any;
 }

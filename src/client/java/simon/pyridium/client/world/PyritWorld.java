@@ -316,6 +316,7 @@ public final class PyritWorld {
 			if (!ready) ready = Arrival.complete();
 			Arrival.report(mc);
 			report((t1 - t0) * 1e-6, (t2 - t1) * 1e-6);
+			WorldNative.aside();
 		} catch (RuntimeException e) {
 			failed = true;
 			LOGGER.error("Pyridium: Welt abgeschaltet", e);

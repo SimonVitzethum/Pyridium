@@ -38,6 +38,9 @@ inline fn gather(t: [*]const u8, i: I) I {
         : .{ .memory = true });
     return o;
 }
+inline fn pick(t: [*]const u8, i: i32) i32 {
+    return @bitCast(t[@intCast(i & 255)..][0..4].*);
+}
 inline fn i8x(x: i32) I {
     return @splat(x);
 }
@@ -849,13 +852,24 @@ pub fn noisePoints(o: *const gr.Octave, x: D, y: D, z: D) V {
     }
     const fz, const rz = w(z, o.off[2]);
     const m = i8x(255);
-    const px = gather(o.p, fx & m);
-    const h0 = gather(o.p, ((px & m) + fy) & m);
-    const h1 = gather(o.p, ((shr(px, 8) & m) + fy) & m);
-    const c00 = gather(o.q, ((h0 & m) + fz) & m);
-    const c01 = gather(o.q, ((shr(h0, 8) & m) + fz) & m);
-    const c10 = gather(o.q, ((h1 & m) + fz) & m);
-    const c11 = gather(o.q, ((shr(h1, 8) & m) + fz) & m);
+    // Große Wellen: alle acht Punkte liegen oft im selben Gitterfeld, dann genügt ein Zugriff für alle
+    const far = (fx ^ i8x(fx[0])) | (fy ^ i8x(fy[0])) | (fz ^ i8x(fz[0]));
+    const c00, const c01, const c10, const c11 = if (@reduce(.Or, far) == 0) one: {
+        const px = pick(o.p, fx[0]);
+        const h0 = pick(o.p, (px & 255) +% fy[0]);
+        const h1 = pick(o.p, (px >> 8 & 255) +% fy[0]);
+        break :one .{ i8x(pick(o.q, (h0 & 255) +% fz[0])), i8x(pick(o.q, (h0 >> 8 & 255) +% fz[0])), i8x(pick(o.q, (h1 & 255) +% fz[0])), i8x(pick(o.q, (h1 >> 8 & 255) +% fz[0])) };
+    } else each: {
+        const px = gather(o.p, fx & m);
+        const h0 = gather(o.p, ((px & m) + fy) & m);
+        const h1 = gather(o.p, ((shr(px, 8) & m) + fy) & m);
+        break :each .{
+            gather(o.q, ((h0 & m) + fz) & m),
+            gather(o.q, ((shr(h0, 8) & m) + fz) & m),
+            gather(o.q, ((h1 & m) + fz) & m),
+            gather(o.q, ((shr(h1, 8) & m) + fz) & m),
+        };
+    };
     const d = struct {
         inline fn f(c: I, a: V, b: V, e: V) V {
             return permf(gr.GX, c) * a + permf(gr.GZ, c) * e + yterm(c, b);

@@ -21,8 +21,8 @@ const bau = @import("bau.zig");
 const far = @import("far.zig");
 const krone = @import("krone.zig");
 const Crown = krone.Crown;
-const big = std.heap.page_allocator;
-const gpa = std.heap.smp_allocator;
+const big = std.heap.page_allocator; // leer, darauf verlassen sich Kacheln und Licht
+const gpa = @import("vault.zig").allocator;
 
 // ------------------------------------------------------------ Schloss mit Warteliste
 const Lock = if (builtin.os.tag == .windows) struct {
@@ -611,7 +611,10 @@ pub const Service = struct {
     }
     // -------------------------------------------------------- Arbeit
     fn run(s: *Service, own: *Own) void {
-        if (builtin.os.tag == .linux) _ = setpriority(0, 0, 10); // gilt unter Linux je Faden
+        if (builtin.os.tag == .linux) {
+            _ = setpriority(0, 0, 10); // gilt unter Linux je Faden
+            _ = std.os.linux.syscall2(.prctl, 15, @intFromPtr("Worker-Pyridgen")); // PR_SET_NAME; Pyridium hält Kerne vor ihnen frei
+        }
         while (true) {
             s.lock.hold();
             while (!s.stop and s.tasks.items.len + s.first.items.len + s.later.items.len == 0) s.work_.wait(&s.lock);
@@ -691,6 +694,8 @@ pub const Service = struct {
                     s.land(&q, &v, own, t);
                     s.lock.hold();
                     t.n.st = .there;
+                    // Erst jetzt: dazwischen wüsste das Aufräumen nicht, dass das Stück seine Bauwerke noch braucht
+                    own.born.store(std.math.maxInt(u32), .release);
                     s.met(e, .vert, x, z);
                     s.met(e, .vert, x - 1, z);
                 },
@@ -770,14 +775,15 @@ pub const Service = struct {
     }
     fn land(s: *Service, q: *gen.Worker, v: *vw.View, own: *Own, t: Task) void {
         const m = t.n.t.?;
-        const born = s.area.tick.fetchAdd(1, .acq_rel) + 1;
-        own.born.store(born, .release);
-        defer own.born.store(std.math.maxInt(u32), .release);
+        // Angemeldet vor dem Zählen: wer uns beim Aufräumen übersieht, hat eine kleinere Nummer als wir
+        own.born.store(s.area.tick.load(.seq_cst), .seq_cst);
+        const born = s.area.tick.fetchAdd(1, .seq_cst) + 1;
+        own.born.store(born, .seq_cst);
         s.lock.hold();
         if (born -% s.swept >= sweeps) {
             s.swept = born;
             var min = born;
-            for (s.owns) |*o| min = @min(min, o.born.load(.acquire));
+            for (s.owns) |*o| min = @min(min, o.born.load(.seq_cst));
             for (s.epochs.items) |e| {
                 var it = e.m.valueIterator();
                 while (it.next()) |n| if (n.*.t) |c| if (n.*.st == .there) for (c.starts.items) |x| @constCast(x).used.store(min, .monotonic);

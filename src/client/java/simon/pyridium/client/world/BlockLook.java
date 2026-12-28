@@ -449,6 +449,11 @@ final class BlockLook {
 		}
 	}
 
+	private record Offered(Motion of, int picture, int ticket) {
+	}
+
+	private final List<Offered> offered = new ArrayList<>(); // nur im Render-Thread
+
 	private record Pressed(Motion of, int picture, MemorySegment data) {
 	}
 
@@ -462,7 +467,7 @@ final class BlockLook {
 	private static final long MOST_PICTURES = 256L << 20;
 	private final java.util.Queue<Pressed> pressed = new java.util.concurrent.ConcurrentLinkedQueue<>();
 	private final java.util.concurrent.atomic.AtomicLong pictureBytes = new java.util.concurrent.atomic.AtomicLong();
-	private final List<Motion> motions = new ArrayList<>();
+	private final List<Motion> motions = new java.util.concurrent.CopyOnWriteArrayList<>();
 	private final Map<TextureAtlasSprite, List<Step>> steps = new ConcurrentHashMap<>();
 
 	/** Der Ablauf einer Textur, leer: sie steht */
@@ -511,12 +516,16 @@ final class BlockLook {
 	static void animate(long tick) {
 		BlockLook look = current;
 		if (look == null) return;
-		for (int i = 0; i < 2; i++) {
-			Pressed p = look.pressed.poll();
-			if (p == null) break;
-			int id = WorldNative.addPicture(p.data.address(), p.data.byteSize());
-			if (id != 0) p.of.pictures.put(p.picture, id);
+		Pressed p = look.pressed.poll();
+		if (p != null) {
+			int ticket = WorldNative.offerPicture(p.data.address(), p.data.byteSize());
+			if (ticket != 0) look.offered.add(new Offered(p.of, p.picture, ticket));
 		}
+		look.offered.removeIf(o -> {
+			int id = WorldNative.takePicture(o.ticket);
+			if (id > 0) o.of.pictures.put(o.picture, id);
+			return id != 0;
+		});
 		for (Motion m : look.motions) {
 			int at = (int)Math.floorMod(tick, (long)m.length), k = 0;
 			while (k < m.steps.size() - 1 && at >= m.steps.get(k).ticks) at -= m.steps.get(k++).ticks;

@@ -9,7 +9,7 @@ const p = @import("pyrit");
 const regions = @import("regions.zig");
 const files = @import("files.zig");
 const File = files.File;
-const gpa = std.heap.smp_allocator;
+const gpa = p.vault;
 const Kinds = @This();
 
 pub const most = p.inner - 2;
@@ -73,6 +73,15 @@ index: []u16, // Stoff bei Pyrit, 0: noch keiner
 next: [2]u16 = .{ 1 + special.len, first_clear }, // Undurchsichtiges, Durchsichtiges
 users: std.ArrayList(std.ArrayList([2]u32)) = .empty, // je Kachel alle Stoffe und Seiten damit
 home: std.ArrayList([2]u32) = .empty, // je Kachel Stoff und Seite, die das Bild haben
+// Bilder der Kacheln, die ein Nebenfaden schon malt, bevor sie gebraucht werden
+needs: std.AutoHashMapUnmanaged(u16, []u32) = .empty, // je Zelle, die noch nicht angemeldet ist, ihre Kacheln
+wishes: std.ArrayList(u32) = .empty, // unter `lock`
+pressed: std.AutoHashMapUnmanaged(u32, Painted) = .empty, // unter `lock`
+pictures: std.AutoHashMapUnmanaged(u32, Moving) = .empty, // unter `lock`, je Auftrag
+ticket: u32 = 0,
+baker: ?std.Thread = null,
+baked: std.atomic.Value(bool) = .init(false), // der Nebenfaden ist fertig
+quit: std.atomic.Value(bool) = .init(false),
 // Datei
 file: ?File = null,
 seed: u64 = 0, // 0: keine Datei, dann taugen die Nummern nicht für die Platte
@@ -107,7 +116,29 @@ pub fn open(size: u32, painter: Painter, forms: u32, path: []const u8) !Kinds {
     if (path.len != 0) q.table(path);
     return q;
 }
+/// Bevor der Renderer geht: Danach entsteht nichts mehr für ihn
+pub fn halt(q: *Kinds, ctx: *p.Context) void {
+    q.quit.store(true, .monotonic);
+    if (q.baker) |t| t.join();
+    q.baker = null;
+    var done = q.pressed.valueIterator();
+    while (done.next()) |x| if (x.* == .ready) p.pyr_free_prepared_texture(ctx, x.ready);
+    q.pressed.clearRetainingCapacity();
+    var left = q.pictures.valueIterator();
+    while (left.next()) |x| switch (x.*) {
+        .raw => |d| gpa.free(d),
+        .done => |t| p.pyr_free_prepared_texture(ctx, t),
+        else => {},
+    };
+    q.pictures.clearRetainingCapacity();
+}
 pub fn close(q: *Kinds) void {
+    var needs = q.needs.valueIterator();
+    while (needs.next()) |x| gpa.free(x.*);
+    q.needs.deinit(gpa);
+    q.pressed.deinit(gpa);
+    q.pictures.deinit(gpa);
+    q.wishes.deinit(gpa);
     if (q.file) |f| f.close();
     for (q.voxels) |v| if (v) |x| gpa.destroy(x);
     q.home.deinit(gpa);
@@ -370,6 +401,156 @@ const Press = struct {
         if (p.pyr_compress_texture(q.size, @ptrCast(q.color.ptr + i * n), @ptrCast(q.surface.ptr + i * n), q.out[i * q.bytes ..].ptr) != 0) q.failed.store(true, .monotonic);
     }
 };
+/// Malt die Kacheln `tiles` und presst sie nach `out`
+fn bake(q: *const Kinds, tiles: []const u32, out: []u8, threads: usize) !void {
+    const plain = @as(usize, q.size) * q.size * 4;
+    const bytes = p.pyr_texture_bytes(q.size, 1);
+    const at_once = 64;
+    const raw = try gpa.alloc(u8, 2 * plain * @min(tiles.len, at_once));
+    defer gpa.free(raw);
+    var from: usize = 0;
+    while (from < tiles.len) : (from += at_once) {
+        const k = @min(tiles.len - from, at_once);
+        const color = raw[0 .. k * plain];
+        const surface = raw[k * plain ..][0 .. k * plain];
+        q.painter.bake(@intCast(k), tiles[from..].ptr, color.ptr, surface.ptr);
+        var failed: std.atomic.Value(bool) = .init(false);
+        regions.parallel(k, @min(k, threads), Press{ .size = q.size, .color = color, .surface = surface, .out = out[from * bytes ..], .bytes = bytes, .failed = &failed }, Press.run);
+        if (failed.load(.monotonic)) return error.BadTexture;
+    }
+}
+const Painted = union(enum) { work, ready: *p.Prepared, bad };
+const Moving = union(enum) { raw: []u8, work, done: *p.Prepared, bad };
+/// Ein gepresstes Bild soll auf die Karte; die Nummer des Auftrags
+pub fn offer(q: *Kinds, ctx: *p.Context, data: []const u8) !u32 {
+    const own = try gpa.dupe(u8, data);
+    errdefer gpa.free(own);
+    q.ticket += 1;
+    {
+        q.hold();
+        defer q.lock.unlock();
+        try q.pictures.put(gpa, q.ticket, .{ .raw = own });
+    }
+    try q.serve(ctx);
+    return q.ticket;
+}
+/// Die Nummer des Bilds, sobald es da ist; 0: noch nicht, null: ging nicht
+pub fn take(q: *Kinds, ctx: *p.Context, ticket: u32) !?u32 {
+    q.hold();
+    const have = q.pictures.get(ticket) orelse Moving.bad;
+    if (have == .done or have == .bad) _ = q.pictures.remove(ticket);
+    q.lock.unlock();
+    switch (have) {
+        .bad => return null,
+        .done => |t| {
+            var id: u32 = 0;
+            errdefer p.pyr_free_prepared_texture(ctx, t);
+            try check(p.pyr_add_prepared_texture(ctx, t, &id));
+            return id;
+        },
+        else => {
+            try q.serve(ctx); // der Nebenfaden könnte gerade aufgehört haben
+            return 0;
+        },
+    }
+}
+/// Sorgt dafür, dass jemand die Aufträge abarbeitet
+fn serve(q: *Kinds, ctx: *p.Context) !void {
+    if (q.baker) |t| {
+        if (!q.baked.load(.acquire)) return;
+        t.join();
+        q.baker = null;
+    }
+    q.baked.store(false, .monotonic);
+    q.baker = try std.Thread.spawn(.{ .stack_size = 4 << 20 }, bakery, .{ q, ctx });
+}
+fn moving(q: *Kinds, ctx: *p.Context) bool {
+    q.hold();
+    var it = q.pictures.iterator();
+    const next: ?struct { u32, []u8 } = while (it.next()) |e| {
+        if (e.value_ptr.* == .raw) {
+            const d = e.value_ptr.raw;
+            e.value_ptr.* = .work;
+            break .{ e.key_ptr.*, d };
+        }
+    } else null;
+    q.lock.unlock();
+    const x = next orelse return false;
+    defer gpa.free(x[1]);
+    var t: ?*p.Prepared = null;
+    const good = p.pyr_prepare_texture(ctx, x[1].ptr, x[1].len, &t) == 0;
+    q.hold();
+    defer q.lock.unlock();
+    q.pictures.putAssumeCapacity(x[0], if (good) .{ .done = t.? } else .bad);
+    return true;
+}
+fn bakery(q: *Kinds, ctx: *p.Context) void {
+    files.gentle(5);
+    defer q.baked.store(true, .release);
+    const bytes = p.pyr_texture_bytes(q.size, 1);
+    while (!q.quit.load(.monotonic)) {
+        q.hold();
+        var some: [8]u32 = undefined;
+        const n = @min(some.len, q.wishes.items.len);
+        @memcpy(some[0..n], q.wishes.items[0..n]);
+        q.wishes.replaceRangeAssumeCapacity(0, n, &.{});
+        q.lock.unlock();
+        if (n == 0) {
+            if (q.moving(ctx)) continue;
+            return;
+        }
+        const out = gpa.alloc(u8, bytes * n) catch return;
+        defer gpa.free(out);
+        // Was hier misslingt, malt `wake` selbst
+        const good = if (q.bake(some[0..n], out, 4)) true else |_| false;
+        for (some[0..n], 0..) |t, i| {
+            var own: ?*p.Prepared = null;
+            if (good and p.pyr_prepare_texture(ctx, out[i * bytes ..].ptr, bytes, &own) != 0) own = null;
+            q.hold();
+            defer q.lock.unlock();
+            q.pressed.putAssumeCapacity(t, if (own) |x| .{ .ready = x } else .bad);
+        }
+    }
+}
+/// Sind alle Bilder der Zelle k gemalt? Sonst werden sie es nebenher
+fn painted(q: *Kinds, k: u16, room: *[most_facets]Facet) !bool {
+    const e = try q.needs.getOrPut(gpa, k);
+    if (!e.found_existing) {
+        errdefer _ = q.needs.remove(k);
+        var tiles: std.ArrayList(u32) = .empty;
+        defer tiles.deinit(gpa);
+        const L = struct {
+            fn add(x: *Kinds, list: *std.ArrayList(u32), m: u16) !void {
+                if (m == 0 or x.index[m - 1] != 0) return;
+                var s: Material = undefined;
+                x.painter.stuff(m - 1, &s);
+                if (s.kind != 1) for (s.tiles) |t| if (std.mem.indexOfScalar(u32, list.items, t) == null) try list.append(gpa, t);
+            }
+        };
+        var last: u16 = 0;
+        for (q.voxels[k].?) |m| if (m != last) {
+            last = m;
+            try L.add(q, &tiles, m);
+        };
+        if (!@as(Slope, @bitCast(q.of[k])).mark) for (room[0..q.painter.mesh(@intCast(q.of[k]), room)]) |f| try L.add(q, &tiles, @intCast(f.stuff));
+        e.value_ptr.* = try tiles.toOwnedSlice(gpa);
+    }
+    var all = true;
+    q.hold();
+    defer q.lock.unlock();
+    for (e.value_ptr.*) |t| {
+        if (t < q.home.items.len and q.home.items[t][0] != 0) continue;
+        if (q.pressed.get(t)) |x| {
+            if (x == .work) all = false;
+            continue;
+        }
+        all = false;
+        try q.wishes.append(gpa, t);
+        errdefer _ = q.wishes.pop();
+        try q.pressed.put(gpa, t, .work);
+    }
+    return all;
+}
 /// Zeigt auf einer Kachel ein anderes Bild einer Bewegung
 pub fn show(q: *Kinds, ctx: *p.Context, tile: u32, id: u32) !void {
     if (tile < q.users.items.len) for (q.users.items[tile].items) |u| try check(p.pyr_use_texture(ctx, u[0], u[1], id));
@@ -418,23 +599,34 @@ pub fn wake(q: *Kinds, ctx: *p.Context, list: []const u16) !void {
     }
     for (facets.items) |f| try q.want(@intCast(f.stuff), &fresh, &tiles);
     const n = tiles.items.len;
-    const plain = @as(usize, q.size) * q.size * 4;
     const bytes = p.pyr_texture_bytes(q.size, 1);
-    const at_once = 64;
-    const raw = try gpa.alloc(u8, 2 * plain * @min(n, at_once));
-    defer gpa.free(raw);
-    const pressed = try gpa.alloc(u8, bytes * n);
-    defer gpa.free(pressed);
-    var from: usize = 0;
-    while (from < n) : (from += at_once) {
-        const k = @min(n - from, at_once);
-        const color = raw[0 .. k * plain];
-        const surface = raw[k * plain ..][0 .. k * plain];
-        q.painter.bake(@intCast(k), tiles.items[from..].ptr, color.ptr, surface.ptr);
-        var failed: std.atomic.Value(bool) = .init(false);
-        regions.parallel(k, @min(k, 16), Press{ .size = q.size, .color = color, .surface = surface, .out = pressed[from * bytes ..], .bytes = bytes, .failed = &failed }, Press.run);
-        if (failed.load(.monotonic)) return error.BadTexture;
+    // Das meiste liegt schon fertig auf der Karte
+    const ready = try gpa.alloc(?*p.Prepared, n);
+    defer gpa.free(ready);
+    @memset(ready, null);
+    defer for (ready) |x| p.pyr_free_prepared_texture(ctx, x);
+    const place = try gpa.alloc(usize, n); // die übrigen in `rest`
+    defer gpa.free(place);
+    var left: std.ArrayList(u32) = .empty;
+    defer left.deinit(gpa);
+    try left.ensureTotalCapacity(gpa, n);
+    {
+        q.hold();
+        defer q.lock.unlock();
+        for (tiles.items, ready, place) |t, *x, *at| {
+            const have = q.pressed.get(t) orelse Painted.bad;
+            if (have != .work) _ = q.pressed.remove(t);
+            if (have == .ready) {
+                x.* = have.ready;
+            } else {
+                at.* = left.items.len;
+                left.appendAssumeCapacity(t);
+            }
+        }
     }
+    const rest = try gpa.alloc(u8, bytes * left.items.len);
+    defer gpa.free(rest);
+    if (left.items.len != 0) try q.bake(left.items, rest, 16);
     for (fresh.items) |m| {
         const s = q.stuffs[m - 1];
         const i = q.index[m - 1];
@@ -455,7 +647,10 @@ pub fn wake(q: *Kinds, ctx: *p.Context, list: []const u16) !void {
                 continue;
             }
             const j = std.mem.indexOfScalar(u32, tiles.items, t).?;
-            try check(p.pyr_set_compressed_texture(ctx, i, faces, pressed[j * bytes ..].ptr, bytes));
+            if (ready[j]) |x| {
+                try check(p.pyr_set_prepared_texture(ctx, i, faces, x));
+                ready[j] = null;
+            } else try check(p.pyr_set_compressed_texture(ctx, i, faces, rest[place[j] * bytes ..].ptr, bytes));
             h.* = .{ i, @as(u32, 1) << @intCast(k) };
         }
     }
@@ -486,6 +681,7 @@ pub fn wake(q: *Kinds, ctx: *p.Context, list: []const u16) !void {
         q.awake.set(k);
         gpa.destroy(q.voxels[k].?);
         q.voxels[k] = null;
+        if (q.needs.fetchRemove(k)) |e| gpa.free(e.value);
     }
 }
 /// Flüssigkeit mit runder Oberfläche: nah ein Netz, fern ihre Voxel
@@ -585,15 +781,32 @@ fn prism(ctx: *p.Context, w: Slope, voxels: *const [4096]u16, out: *u32) !void {
 }
 const V = @Vector(4, f32);
 /// Weckt, was in `wanted` noch schläft, höchstens `limit`; wahr, wenn nichts mehr fehlt
+/// So viele neue Zellen auf einmal: dann eilt es, und die Bilder entstehen gleich hier, sonst vorher nebenher
+pub const at_once_most = 64;
 pub fn dress(q: *Kinds, ctx: *p.Context, wanted: *const Set, limit: usize) !bool {
     var list: std.ArrayList(u16) = .empty;
     defer list.deinit(gpa);
     var missing = wanted.differenceWith(q.awake);
     missing.unset(0);
+    if (missing.count() == 0) return true;
     var it = missing.iterator(.{});
-    while (it.next()) |k| {
-        if (list.items.len == limit) break;
-        try list.append(gpa, @intCast(k));
+    if (limit >= at_once_most) {
+        while (it.next()) |k| {
+            if (list.items.len == limit) break;
+            try list.append(gpa, @intCast(k));
+        }
+    } else {
+        const room = try gpa.create([most_facets]Facet);
+        defer gpa.destroy(room);
+        var seen: usize = 0;
+        while (it.next()) |k| : (seen += 1) {
+            if (list.items.len == limit or seen == 8 * limit) break;
+            if (try q.painted(@intCast(k), room)) try list.append(gpa, @intCast(k));
+        }
+        q.hold();
+        const some = q.wishes.items.len != 0;
+        q.lock.unlock();
+        if (some) try q.serve(ctx);
     }
     if (list.items.len != 0) try q.wake(ctx, list.items);
     return missing.count() == list.items.len;

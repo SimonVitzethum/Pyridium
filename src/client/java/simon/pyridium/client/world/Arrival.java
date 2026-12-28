@@ -296,6 +296,7 @@ public final class Arrival {
 		nextReport = now + 100;
 		long a = WorldNative.around(4), b = WorldNative.around(12), c = WorldNative.around(32);
 		LOGGER.info("Ankunft {} ms: es fehlen {}+{} von 81, {}+{} von 625, {}+{} von 4225", now, (int)a, a >> 32, (int)b, b >> 32, (int)c, c >> 32);
+		if (landed && c == 0) nextReport = Long.MAX_VALUE; // die Frage hält die Welt auf
 	}
 
 	// ------------------------------------------------------------ Erinnerung
