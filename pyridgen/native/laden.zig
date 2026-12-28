@@ -71,6 +71,9 @@ fn show(a: std.mem.Allocator, m: *Maps, path: [*:0]const u8) ![]const u8 {
     try m.append(a, l);
     return l;
 }
+fn either(a: std.mem.Allocator, own: []const u8, all: []const u8, n: []const u8) ![]u8 {
+    return read(a, try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ own, n }, 0)) catch read(a, try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ all, n }, 0));
+}
 pub const All = struct {
     maps: Maps,
     g: *gr.Graph,
@@ -83,13 +86,14 @@ pub const All = struct {
     steps: []const ft.Step,
     world: *ort.World,
     own: []const u8 = "",
+    all: []const u8 = "",
     pub fn close(q: *All) void {
         if (@import("builtin").os.tag == .windows) return;
         for (q.maps.items) |m| _ = std.c.munmap(@constCast(m.ptr), m.len);
     }
     /// eine weitere Datei der Welt
     pub fn text(q: *const All, a: std.mem.Allocator, n: []const u8) ![]u8 {
-        return read(a, try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ q.own, n }, 0));
+        return either(a, q.own, q.all, n);
     }
     pub fn init(aa: std.mem.Allocator, seed: i64) !All {
         return open(aa, std.fs.path.dirname(std.mem.span(way("x"))).?, "ex", seed);
@@ -103,7 +107,7 @@ pub const All = struct {
             all: []const u8,
             m: *Maps,
             fn get(f: @This(), n: []const u8) ![]u8 {
-                return read(f.a, try std.fmt.allocPrintSentinel(f.a, "{s}/{s}", .{ f.own, n }, 0));
+                return either(f.a, f.own, f.all, n);
             }
             fn same(f: @This(), n: []const u8) ![]const u8 {
                 return show(f.a, f.m, try std.fmt.allocPrintSentinel(f.a, "{s}/{s}", .{ f.all, n }, 0));
@@ -119,6 +123,31 @@ pub const All = struct {
         };
         var maps: Maps = .empty;
         const f = F{ .a = aa, .own = own, .all = all, .m = &maps };
+        // Die großen Listen lesen andere Fäden
+        const Aside = struct {
+            a: std.mem.Allocator,
+            text: []const u8,
+            r: anyerror!Js = error.Json,
+            t: ?std.Thread = null,
+            fn run(o: *@This()) void {
+                o.r = std.json.parseFromSliceLeaky(Js, o.a, o.text, .{});
+            }
+            fn start(o: *@This()) void {
+                o.t = std.Thread.spawn(.{}, run, .{o}) catch null;
+                if (o.t == null) o.run();
+            }
+            fn wait(o: *@This()) anyerror!Js {
+                if (o.t) |t| t.join();
+                o.t = null;
+                return o.r;
+            }
+        };
+        var rules = Aside{ .a = aa, .text = try f.same("bau.json") };
+        var builds = Aside{ .a = aa, .text = try f.same("bauten.json") };
+        rules.start();
+        defer _ = rules.wait() catch {};
+        builds.start();
+        defer _ = builds.wait() catch {};
         const g = try gr.parse(aa, try f.get("export.txt"));
         try g.readStates(aa, try f.get("states.txt"));
         const sys = try aa.create(sf.Sys);
@@ -132,12 +161,13 @@ pub const All = struct {
         const plan = try aa.create(w.Plan);
         plan.* = try w.Plan.init(aa, g, roots.items);
         const d = try dt.Data.init(aa, g, js, try f.get("states2.txt"), try f.get("rauschen.txt"));
-        const lib = try bau.Lib.init(aa, d, try f.json("bau.json"), try f.json("bauten.json"), try f.same("bauten.bin"), try f.same("drehung.bin"), try f.same("form.bin"));
+        const lib = try bau.Lib.init(aa, d, try rules.wait(), try builds.wait(), try f.same("bauten.bin"), try f.same("drehung.bin"), try f.same("form.bin"));
         const l = try aa.create(ft.Loader);
         l.* = .{ .d = d, .al = aa, .lib = lib };
+        defer l.join();
         const steps = try l.steps(try f.get("reihe.txt"));
         @import("bart.zig").setup();
         const world = try ort.World.init(l, seed, try auf.Lib.init(aa, d, try f.takes()));
-        return .{ .maps = maps, .g = g, .sys = sys, .bt = try bio.Table.init(aa, g), .cv = cv, .plan = plan, .d = d, .l = l, .steps = steps, .world = world, .own = own };
+        return .{ .maps = maps, .g = g, .sys = sys, .bt = try bio.Table.init(aa, g), .cv = cv, .plan = plan, .d = d, .l = l, .steps = steps, .world = world, .own = own, .all = all };
     }
 };

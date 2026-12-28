@@ -20,6 +20,13 @@
 		"SpriteContentsAccessor",
 		"BiomeManagerAccessor",
 		"MinecraftMixin",
+		"ConnectScreenMixin",
+		"WorldOpenFlowsMixin",
+		"LevelLoadingScreenMixin",
+		"LevelLoadDelayMixin",
+		"ClientPacketListenerMixin",
+		"PrepareSpawnTaskMixin",
+		"MinecraftServerMixin",
 		"GameRendererMixin"
 	],
 	"injectors": { "defaultRequire": 1 }

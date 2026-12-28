@@ -86,6 +86,7 @@ pub const Loader = struct {
     placed: std.StringHashMapUnmanaged(*const Placed) = .empty,
     feats: std.StringHashMapUnmanaged(*const Feat) = .empty,
     miss: std.StringHashMapUnmanaged(void) = .empty,
+    forms: std.ArrayList(*Shape) = .empty,
     fn obj(l: *Loader, reg: []const u8, n: []const u8) !J {
         return l.d.js.object.get(reg).?.object.get(n) orelse error.Name;
     }
@@ -328,6 +329,32 @@ pub const Loader = struct {
         }
         return error.Regel;
     }
+    /// Die Formen einer Adergröße rechnet ein anderer Faden; fertig sind sie nach `join`
+    fn shape(l: *Loader, size: i32) ![]const []const Ore.Row {
+        for (l.forms.items) |j| if (j.size == size) return j.out;
+        const j = try l.al.create(Shape);
+        j.* = .{ .al = l.al, .size = size, .out = try l.al.alloc([]const Ore.Row, 64) };
+        for (j.out) |*e| e.* = &.{};
+        try l.forms.append(l.al, j);
+        j.t = std.Thread.spawn(.{}, Shape.run, .{j}) catch null;
+        if (j.t == null) j.run();
+        return j.out;
+    }
+    pub fn join(l: *Loader) void {
+        for (l.forms.items) |j| {
+            if (j.t) |t| t.join();
+            j.t = null;
+        }
+    }
+    const Shape = struct {
+        al: std.mem.Allocator,
+        size: i32,
+        out: [][]const Ore.Row,
+        t: ?std.Thread = null,
+        fn run(j: *Shape) void {
+            shapes(j.al, j.size, j.out) catch {}; // ohne Speicher bleiben die Adern leer
+        }
+    };
     pub fn ore(l: *Loader, o: std.json.ObjectMap) !Ore {
         var r: std.ArrayList(Ore.Part) = .empty;
         for (o.get("targets").?.array.items) |e| {
@@ -345,7 +372,7 @@ pub const Loader = struct {
             }
         }
         const size: i32 = @intCast(int(o, "size", 0));
-        return .{ .p = r.items, .size = size, .forms = try shapes(l.al, size), .skip = pv.num(o.get("discard_chance_on_air_exposure").?) };
+        return .{ .p = r.items, .size = size, .forms = try l.shape(size), .skip = pv.num(o.get("discard_chance_on_air_exposure").?) };
     }
     /// Schritte in fester Reihenfolge: Zeilen „Schritt Nummer Name“
     pub fn steps(l: *Loader, text: []const u8) ![]Step {
@@ -1232,7 +1259,7 @@ fn stamp(v: *V, q: *const Ore, at: P, form: []const Ore.Row, flip: bool, wide: i
     return any;
 }
 /// Vorrat an Formen einer Adergröße, y zuerst, damit der Speicher der Reihe nach kommt
-fn shapes(al: std.mem.Allocator, size: i32) ![]const []const Ore.Row {
+fn shapes(al: std.mem.Allocator, size: i32, out: [][]const Ore.Row) !void {
     const all = try al.alloc([]const Ore.Row, 64 * 32);
     var r: @import("rnd.zig").Rng = undefined;
     r.seed(size);
@@ -1267,9 +1294,7 @@ fn shapes(al: std.mem.Allocator, size: i32) ![]const []const Ore.Row {
         }
     };
     std.mem.sort([]const Ore.Row, all, {}, S.less);
-    const l = try al.alloc([]const Ore.Row, 64);
-    for (l, 0..) |*e, i| e.* = try al.dupe(Ore.Row, all[i * 32 + 16]);
-    return l;
+    for (out, 0..) |*e, i| e.* = try al.dupe(Ore.Row, all[i * 32 + 16]);
 }
 /// eine Zeile einer Ader einsetzen: Bit i steht für x + i
 fn swap(v: *V, q: *const Ore, x: i32, wy: i32, z: i32, m0: u32) bool {

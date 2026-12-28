@@ -91,6 +91,14 @@ pub fn key(s: *const Cache, regions: []const u8, r: [2]i32) u64 {
     }
     return h.final();
 }
+/// Bleibt gleich, solange nur die Regionen neuer sind: dann taugt das Alte, bis das Neue gerechnet ist
+fn kind(s: *const Cache) u64 {
+    var h = std.hash.Wyhash.init(version + 1);
+    h.update(std.mem.asBytes(&s.look));
+    h.update(std.mem.asBytes(&s.made));
+    h.update(&.{@intFromBool(s.roof)});
+    return h.final();
+}
 fn name(s: *const Cache, buf: []u8, r: [2]i32, end: []const u8) ![:0]u8 {
     return std.fmt.bufPrintSentinel(buf, "{s}/r.{d}.{d}.feld{s}", .{ s.folder, r[0], r[1], end }, 0);
 }
@@ -117,6 +125,7 @@ pub fn store(s: *Cache, gpa: Allocator, r: [2]i32, k: u64, made: []const Made, l
         try out.put(std.mem.sliceAsBytes(entries));
         try out.put(std.mem.sliceAsBytes(lamps));
         for (made) |m| try out.put(m.data.bytes);
+        try out.put(std.mem.asBytes(&s.kind()));
         try out.flush();
     }
     if (!files.replace(part, path)) return error.CannotWrite;
@@ -151,7 +160,7 @@ const Out = struct {
 };
 
 /// Null, wenn es die Datei nicht gibt oder sie nicht mehr passt. Was sie liefert, gilt bis `forget`
-pub fn load(s: *Cache, gpa: Allocator, r: [2]i32, k: u64) !?File {
+pub fn load(s: *Cache, gpa: Allocator, r: [2]i32, k: ?u64) !?File {
     var a: [4200]u8 = undefined;
     const path = try s.name(&a, r, "");
     const disk = files.File.open(path) orelse return null;
@@ -159,7 +168,7 @@ pub fn load(s: *Cache, gpa: Allocator, r: [2]i32, k: u64) !?File {
     const size: usize = @intCast(disk.length() orelse return null);
     if (size < @sizeOf(Head)) return null;
     const m = files.map(disk, size) orelse return null;
-    const f = check(m, k) orelse {
+    const f = check(m, k, s.kind()) orelse {
         files.unmap(m);
         return null;
     };
@@ -172,17 +181,21 @@ pub fn load(s: *Cache, gpa: Allocator, r: [2]i32, k: u64) !?File {
     _ = s.hits.fetchAdd(1, .monotonic);
     return f;
 }
-fn check(m: []align(page) const u8, k: u64) ?File {
+/// Ohne `k` genügt, dass die Sorte stimmt
+fn check(m: []align(page) const u8, k: ?u64, sort: u64) ?File {
     const h: *const Head = @ptrCast(m.ptr);
-    if (h.magic != magic or h.key != k) return null;
+    if (h.magic != magic or h.key != k orelse h.key) return null;
     const e = @sizeOf(Head);
     const l = e + @as(u64, h.entries) * @sizeOf(Entry);
     const d = std.mem.alignForward(u64, l + @as(u64, h.lamps) * @sizeOf(Lamp), 8);
-    if (h.bytes > m.len or d + h.bytes != m.len) return null;
+    if (h.bytes > m.len or h.bytes % 8 != 0) return null;
+    const marked = d + h.bytes + 8 == m.len; // ältere Dateien nennen ihre Sorte nicht
+    if (!marked and (k == null or d + h.bytes != m.len)) return null;
+    if (k == null and @as(*const u64, @ptrCast(@alignCast(m.ptr + m.len - 8))).* != sort) return null;
     const f = File{
         .entries = @as([*]const Entry, @ptrCast(@alignCast(m.ptr + e)))[0..h.entries],
         .lamps = @as([*]const Lamp, @ptrCast(@alignCast(m.ptr + @as(usize, @intCast(l)))))[0..h.lamps],
-        .room = @alignCast(m[@intCast(d)..]),
+        .room = @alignCast(m[@intCast(d)..][0..@intCast(h.bytes)]),
     };
     for (f.entries) |x| if (x.len > p.section_bytes or x.from % 8 != 0 or x.from > h.bytes or x.len > h.bytes - x.from) return null;
     return f;

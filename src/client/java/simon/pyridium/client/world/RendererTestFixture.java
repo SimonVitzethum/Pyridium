@@ -25,7 +25,36 @@ public final class RendererTestFixture {
 	private RendererTestFixture() {
 	}
 
+	private static long titleSince, worldSince;
+	private static int opened;
+
+	/** -Dpyridium.testOpen=Spielstand,Sekunden im Menü,Sekunden in der Welt,wie oft: öffnen und verlassen wie ein Spieler */
+	private static void open(Minecraft mc) {
+		String[] o = System.getProperty("pyridium.testOpen", "").split(",");
+		if (o.length != 4 || !Boolean.getBoolean("pyridium.headless") || mc.gui.overlay() != null) return;
+		long now = System.currentTimeMillis();
+		if (mc.level == null && mc.getSingleplayerServer() == null && mc.gui.screen() instanceof net.minecraft.client.gui.screens.TitleScreen) {
+			worldSince = 0;
+			if (titleSince == 0) titleSince = now;
+			if (now - titleSince < Long.parseLong(o[1]) * 1000) return;
+			titleSince = 0;
+			if (opened++ == Integer.parseInt(o[3])) {
+				mc.stop();
+				return;
+			}
+			LOGGER.info("Pyridium: Test: Klick auf {}", o[0]);
+			mc.createWorldOpenFlows().openWorld(o[0], () -> { });
+		} else if (mc.level != null && PyritWorld.isReady() && !(mc.gui.screen() instanceof net.minecraft.client.gui.screens.LevelLoadingScreen)) {
+			if (worldSince == 0) worldSince = now;
+			if (now - worldSince < Long.parseLong(o[2]) * 1000) return;
+			worldSince = now;
+			LOGGER.info("Pyridium: Test: Verlassen");
+			mc.disconnectFromWorld(net.minecraft.client.multiplayer.ClientLevel.DEFAULT_QUIT_MESSAGE);
+		}
+	}
+
 	public static void tick(Minecraft mc) {
+		open(mc);
 		String file = System.getProperty("pyridium.testCommands");
 		if (file == null || !Boolean.getBoolean("pyridium.headless") || mc.player == null || mc.getSingleplayerServer() == null || !PyritWorld.isReady()) return;
 		if (steps == null) {

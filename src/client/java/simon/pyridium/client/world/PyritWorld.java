@@ -20,7 +20,8 @@ import simon.pyridium.client.gpu.WorldNative;
 /** Die Welt durch Pyrit: Kamera, Sonne und Chunks des Spiels hinein, das Bild ins Hauptziel. */
 public final class PyritWorld {
 	private static final Logger LOGGER = LogUtils.getLogger();
-	private static final long VIEW = MemoryUtil.nmemCalloc(1, 136), STATS = MemoryUtil.nmemCalloc(1, 48);
+	private static final int VIEW_BYTES = 136;
+	private static final long VIEW = MemoryUtil.nmemCalloc(1, VIEW_BYTES), STATS = MemoryUtil.nmemCalloc(1, 48);
 	private static final long START = System.nanoTime();
 	/** Höchstens so viel eines Bilds für geladene Chunks */
 	private static final long SYNC_NANOS = Long.getLong("pyridium.sectionNanos", 1_500_000L);
@@ -28,7 +29,7 @@ public final class PyritWorld {
 	static final float SHARE = Float.parseFloat(System.getProperty("pyridium.scale", "0"));
 	private static final float BUDGET_MS = Float.parseFloat(System.getProperty("pyridium.budgetMs", "8"));
 
-	private static boolean created, entered, failed;
+	private static volatile boolean created, entered, failed;
 	private static BlockStateModelSet models; // nach neuen Ressourcen ein anderes Objekt
 	private static ClientLevel level;
 	private static volatile boolean ready;
@@ -51,32 +52,125 @@ public final class PyritWorld {
 	/** Weltwechsel oder Verlassen. Das Aussehen der Blöcke bleibt, das Feld wird geleert */
 	public static void levelChanged(ClientLevel next) {
 		if (next == level) return;
-		if (level != null) ChunkStore.left(level);
+		if (level != null) {
+			if (entered && ready && !failed) remember();
+			ChunkStore.left(level);
+		}
 		level = next;
 		SectionSync.reset();
 		Weather.reset();
 		entered = ready = failed = false;
-		if (next == null && created) try {
-			far(Minecraft.getInstance(), true);
+		Arrival.begin();
+		if (next == null) clear(Minecraft.getInstance());
+	}
+
+	/** Feld leeren */
+	static void clear(Minecraft mc) {
+		Arrival.halt();
+		if (!created) return;
+		try {
+			far(mc, null, 0);
 			WorldNative.enter("", "", false, null);
 		} catch (RuntimeException e) {
 			LOGGER.warn("Pyridium: {}", e.toString());
 		}
 	}
 
+	private static ChunkStore.Places places;
+
+	private static void remember() {
+		DimensionType type = level.dimensionType();
+		double[] eye = {MemoryUtil.memGetDouble(VIEW), MemoryUtil.memGetDouble(VIEW + 8), MemoryUtil.memGetDouble(VIEW + 16)};
+		byte[] view = new byte[VIEW_BYTES];
+		for (int i = 0; i < VIEW_BYTES; i++) view[i] = MemoryUtil.memGetByte(VIEW + i);
+		Arrival.remember(new Arrival.Stay(level.dimension().identifier().toString(), places.regions(), places.cache(), type.hasCeiling(), level.getMinY(), mark,
+			eye, haze, view));
+	}
+
+	/** Noch ohne Welt: anlegen, was jede braucht. false: war schon da */
+	static void create(Minecraft mc, int width, int height) {
+		if (!failed) guard(() -> fresh(mc, width, height));
+	}
+
+	/** Neue Ressourcen: das räumt der Render-Thread */
+	static boolean outdated(Minecraft mc) {
+		return created && models != mc.getModelManager().getBlockStateModelSet();
+	}
+
+	static boolean broken() {
+		return failed;
+	}
+
+	static void guard(Runnable r) {
+		try {
+			r.run();
+		} catch (RuntimeException e) {
+			failed = true;
+			LOGGER.error("Pyridium: Welt abgeschaltet", e);
+		}
+	}
+
+	private static Vector3f sun(float angle) {
+		return new Vector3f((float)-Math.sin(angle), (float)Math.cos(angle), .35f).normalize();
+	}
+
+	/** Ein Blick, den es noch nicht gab */
+	static byte[] view(double[] eye, Vector3f f, Vector3f u, float fov, float angle, float rain, boolean clouds) {
+		var b = java.nio.ByteBuffer.allocate((int)VIEW_BYTES).order(java.nio.ByteOrder.nativeOrder());
+		Vector3f s = sun(angle);
+		b.putDouble(eye[0]).putDouble(eye[1]).putDouble(eye[2]);
+		b.putFloat(f.x).putFloat(f.y).putFloat(f.z).putFloat(u.x).putFloat(u.y).putFloat(u.z).putFloat(fov).putFloat(0);
+		b.putFloat(s.x).putFloat(s.y).putFloat(s.z).putFloat(0).putFloat(BUDGET_MS).putFloat(rain);
+		b.putFloat(92, clouds ? 1 : 0);
+		return b.array();
+	}
+
+	/** Noch ohne Welt: der Blick, mit dem es gleich weitergeht */
+	static void show(Minecraft mc, byte[] view) {
+		if (failed) return;
+		PydTexture target = (PydTexture)mc.gameRenderer.mainRenderTarget().getColorTexture();
+		int width = target.getWidth(0), height = target.getHeight(0);
+		try {
+			for (int i = 0; i < VIEW_BYTES; i++) MemoryUtil.memPutByte(VIEW + i, view[i]);
+			MemoryUtil.memPutFloat(VIEW + 52, (float)((System.nanoTime() - START) * 1e-9));
+			MemoryUtil.memPutFloat(VIEW + 96, 0); // kein Blitz, keine Ringe
+			MemoryUtil.memPutInt(VIEW + 100, 0);
+			MemoryUtil.memPutLong(VIEW + 128, 0);
+			WorldNative.resize(width, height);
+			WorldNative.frame(VIEW);
+			WorldNative.order(Native.stream());
+			Native.worldImage(WorldNative.image(), target.ptr, width, height);
+		} catch (RuntimeException e) {
+			failed = true;
+			LOGGER.error("Pyridium: Welt abgeschaltet", e);
+		}
+	}
+
+	/** Noch ohne Welt: das Feld für diesen Ort */
+	static void lay(Minecraft mc, Arrival.Stay s) {
+		far(mc, null, 0);
+		haze = s.haze();
+		if (s.mark() != 0) WorldNative.source(0, 0, mark = s.mark(), s.floor() + 64);
+		WorldNative.enter(s.regions().toString(), s.cache().toString(), s.roof(), haze);
+	}
+
 	private static float[] haze;
-	private static long source;
+	private static long source, mark;
 
 	/** Was noch niemand betreten hat, kommt in der Ferne direkt aus der Weltgenerierung */
-	private static void far(Minecraft mc, boolean leave) {
-		String name = leave || !mc.hasSingleplayerServer() ? null : mc.level.dimension().identifier().toString();
-		long now = name == null ? 0 : Source.handle(name);
-		if (now == source) return;
-		if (now == 0) WorldNative.source(0, 0, 0, 0);
-		else {
-			WorldNative.source(Source.blocks(), now, Source.mark(name), mc.level.getMinY() + 64);
-			LOGGER.info("Pyridium: Fernsicht aus Pyridgen");
+	static void far(Minecraft mc, String name, int floor) {
+		if (!mc.hasSingleplayerServer()) {
+			if (name != null && mc.level == null) return; // der eigene Server entsteht erst noch
+			name = null;
 		}
+		var server = mc.getSingleplayerServer();
+		if (name != null && (server == null || !server.isRunning())) return; // geht gerade zu oder kommt erst
+		long now = name == null ? 0 : Source.handle(name);
+		// Solange sie noch aufgeht, gilt, was beim letzten Mal hier erzeugt wurde
+		if (now == source && (now != 0 || mark == 0 || name != null && Source.opening(name, mc.level == null))) return;
+		mark = now == 0 ? 0 : Source.mark(name);
+		WorldNative.source(now == 0 ? 0 : Source.blocks(), now, mark, floor + 64);
+		if (now != 0) LOGGER.info("Pyridium: Fernsicht aus Pyridgen");
 		source = now;
 	}
 
@@ -89,27 +183,37 @@ public final class PyritWorld {
 		return h;
 	}
 
-	private static void prepare(Minecraft mc, int width, int height, Vector4f fog) {
-		if (created && models != mc.getModelManager().getBlockStateModelSet()) {
-			LOGGER.info("Pyridium: neue Ressourcen, alles wird neu gebaut");
+	private static void fresh(Minecraft mc, int width, int height) {
+		// Ob die Annahmen stimmten, zeigt sich erst mit den Tags des Servers
+		boolean other = created && !entered && mc.level != null && !Groups.fit();
+		if (created && (other || models != mc.getModelManager().getBlockStateModelSet())) {
+			LOGGER.info("Pyridium: neue {}, alles wird neu gebaut", other ? "Tags" : "Ressourcen");
 			EntityScene.reset();
 			ParticleScene.reset();
 			created = entered = false;
-			source = 0;
+			Arrival.lost();
+			source = mark = 0;
 			WorldNative.destroy();
-			SectionSync.again(mc.level);
+			if (mc.level != null) SectionSync.again(mc.level);
 		}
 		if (!created) {
 			BlockLook.create(width, height, ChunkStore.cache());
 			models = mc.getModelManager().getBlockStateModelSet();
 			created = true;
 		}
+	}
+
+	private static void prepare(Minecraft mc, int width, int height, Vector4f fog) {
+		fresh(mc, width, height);
 		if (!entered) {
-			far(mc, true);
-			ChunkStore.Places places = ChunkStore.enter(mc.level);
-			DimensionType type = mc.level.dimensionType();
-			haze = type.skybox() != DimensionType.Skybox.OVERWORLD ? haze(fog) : null;
-			WorldNative.enter(places.regions().toString(), places.cache().toString(), type.hasCeiling(), haze);
+			places = ChunkStore.enter(mc.level);
+			// Liegt um den Spieler schon alles bereit?
+			if (Arrival.taken(mc, places) == null) {
+				far(mc, null, 0);
+				DimensionType type = mc.level.dimensionType();
+				haze = type.skybox() != DimensionType.Skybox.OVERWORLD ? haze(fog) : null;
+				WorldNative.enter(places.regions().toString(), places.cache().toString(), type.hasCeiling(), haze);
+			}
 			entered = true;
 		} else if (haze != null) {
 			// Die Nebelfarbe kommt verzögert und wandert zwischen den Biomen
@@ -121,17 +225,22 @@ public final class PyritWorld {
 				WorldNative.haze(now[0], now[1], now[2]);
 			}
 		}
-		far(mc, false);
+		far(mc, mc.level.dimension().identifier().toString(), mc.level.getMinY());
 		WorldNative.resize(width, height);
 	}
 
 	public static void render(CameraRenderState camera, Vector4f fog) {
 		Minecraft mc = Minecraft.getInstance();
+		Arrival.halt();
 		if (failed || !camera.initialized || mc.level == null) return;
 		try {
 			if (level != mc.level) levelChanged(mc.level);
 			PydTexture target = (PydTexture)mc.gameRenderer.mainRenderTarget().getColorTexture();
 			int width = target.getWidth(0), height = target.getHeight(0);
+			if (!Arrival.placed()) { // noch steht der Spieler irgendwo
+				Arrival.show(mc);
+				return;
+			}
 			prepare(mc, width, height, fog);
 			long t0 = System.nanoTime();
 			BlockLook.animate(System.nanoTime() / 50_000_000L);
@@ -175,7 +284,7 @@ public final class PyritWorld {
 			// Vanillas Himmelszustand bleibt leer, weil dessen SkyRenderer hier nie entsteht
 			float angle = sunAngle = (float)Math.toRadians(mc.gameRenderer.mainCamera().attributeProbe()
 				.getValue(EnvironmentAttributes.SUN_ANGLE, camera.cameraEntityPartialTicks));
-			Vector3f sun = new Vector3f((float)-Math.sin(angle), (float)Math.cos(angle), .35f).normalize();
+			Vector3f sun = sun(angle);
 			MemoryUtil.memPutDouble(VIEW, p.x);
 			MemoryUtil.memPutDouble(VIEW + 8, p.y);
 			MemoryUtil.memPutDouble(VIEW + 16, p.z);
@@ -198,7 +307,8 @@ public final class PyritWorld {
 			WorldNative.frame(VIEW);
 			WorldNative.order(Native.stream());
 			Native.worldImage(WorldNative.image(), target.ptr, width, height);
-			ready = true;
+			if (!ready) ready = Arrival.complete();
+			Arrival.report(mc);
 			report((t1 - t0) * 1e-6, (t2 - t1) * 1e-6);
 		} catch (RuntimeException e) {
 			failed = true;

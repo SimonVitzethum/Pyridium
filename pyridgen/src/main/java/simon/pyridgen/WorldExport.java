@@ -91,7 +91,8 @@ final class WorldExport {
 		WorldExport e = new WorldExport(level, generator);
 		e.graph(generator);
 		Files.writeString(dir.resolve("export.txt"), e.out);
-		states(dir);
+		Path blocks = PackExport.blocks(pack);
+		for (String n : List.of("states.txt", "states2.txt", "licht.txt")) Files.copy(blocks.resolve(n), dir.resolve(n));
 		e.out.setLength(0);
 		e.featureNoises(pack);
 		Files.writeString(dir.resolve("rauschen.txt"), e.out);
@@ -327,7 +328,8 @@ final class WorldExport {
 
 	// ------------------------------------------------------------ Zustände
 
-	private static void states(Path dir) throws IOException {
+	/** Gilt für alle Welten mit denselben Blöcken */
+	static void states(Path dir) throws IOException {
 		StringBuilder a = new StringBuilder(), b = new StringBuilder(), l = new StringBuilder();
 		EmptyBlockGetter none = EmptyBlockGetter.INSTANCE;
 		BlockPos o = BlockPos.ZERO;

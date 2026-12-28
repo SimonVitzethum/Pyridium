@@ -128,6 +128,7 @@ pub const Data = struct {
         var it = std.mem.tokenizeScalar(u8, more, '\n');
         var last: []const u8 = "";
         var first: u16 = 0;
+        var chain: []const u8 = "";
         for (d.ex, d.block, 0..) |*e, *b, i| {
             const l = it.next() orelse return error.Zustaende;
             const nm = base(g.states[i]);
@@ -144,8 +145,15 @@ pub const Data = struct {
             for (0..4) |k| if (l[3 + k] == 'x') {
                 e.sturdy |= @as(u6, 4) << @intCast(k);
             };
-            const kind = d.alive(l[14..], nm);
-            e.sv = @intFromEnum(kind);
+            // Zustände desselben Blocks folgen aufeinander und haben dieselben Klassen
+            if (i != 0 and std.mem.eql(u8, l[14..], chain)) {
+                e.sv = d.ex[i - 1].sv;
+                e.dbl = d.ex[i - 1].dbl;
+                d.sup[i] = d.sup[i - 1];
+                continue;
+            }
+            chain = l[14..];
+            e.sv = @intFromEnum(d.alive(chain));
             e.dbl = std.mem.indexOf(u8, l, "DoublePlantBlock") != null;
             d.sup[i] = 0;
             for ([_][]const u8{ "AzaleaBlock", "DryVegetationBlock", "Bamboo", "MangrovePropagule" }, 1..) |t, k| if (std.mem.indexOf(u8, l, t) != null) {
@@ -217,8 +225,7 @@ pub const Data = struct {
         @memset(s.b, 0);
         return s;
     }
-    fn alive(d: *Data, chain: []const u8, nm: []const u8) Sv {
-        _ = nm;
+    fn alive(d: *Data, chain: []const u8) Sv {
         const T = struct { n: []const u8, k: Sv };
         const list = [_]T{ .{ .n = "MushroomBlock", .k = .mushroom }, .{ .n = "LeafLitterBlock", .k = .sturdy }, .{ .n = "SeagrassBlock", .k = .sturdyNot }, .{ .n = "TallSeagrassBlock", .k = .tallSea }, .{ .n = "LilyPadBlock", .k = .lily }, .{ .n = "CactusBlock", .k = .cactus }, .{ .n = "SugarCaneBlock", .k = .cane }, .{ .n = "BigDripleafBlock", .k = .drip }, .{ .n = "BigDripleafStemBlock", .k = .drip }, .{ .n = "SmallDripleafBlock", .k = .smallDrip }, .{ .n = "KelpBlock", .k = .kelp }, .{ .n = "KelpPlantBlock", .k = .kelp }, .{ .n = "CaveVinesBlock", .k = .cave }, .{ .n = "CaveVinesPlantBlock", .k = .cave }, .{ .n = "HangingRootsBlock", .k = .roots }, .{ .n = "SnowLayerBlock", .k = .snow }, .{ .n = "MangrovePropaguleBlock", .k = .propagule }, .{ .n = "SporeBlossomBlock", .k = .spore }, .{ .n = "CarpetBlock", .k = .carpet }, .{ .n = "MossyCarpetBlock", .k = .carpet }, .{ .n = "CactusFlowerBlock", .k = .cactusFlower }, .{ .n = "AmethystClusterBlock", .k = .cluster }, .{ .n = "HangingMossBlock", .k = .moss }, .{ .n = "MultifaceBlock", .k = .faces }, .{ .n = "SpeleothemBlock", .k = .speleo }, .{ .n = "SeaPickleBlock", .k = .sturdy }, .{ .n = "BaseCoralPlantTypeBlock", .k = .sturdy }, .{ .n = "VegetationBlock", .k = .below }, .{ .n = "BambooStalkBlock", .k = .below }, .{ .n = "BambooSaplingBlock", .k = .below } };
         var it = std.mem.tokenizeScalar(u8, chain, '<');
@@ -260,7 +267,12 @@ pub const Data = struct {
         if (d.props.get(key)) |t| return t;
         const t = try d.al.alloc(u16, d.g.states.len);
         var buf: [512]u8 = undefined;
-        for (t, 0..) |*o, i| o.* = d.with(@intCast(i), name, val, &buf) orelse @intCast(i);
+        const has = try std.fmt.allocPrint(d.al, "{s}=", .{name});
+        var none = false; // alle Zustände eines Blocks haben dieselben Eigenschaften
+        for (t, d.block, 0..) |*o, b, i| {
+            if (b == i) none = std.mem.indexOf(u8, d.g.states[i], has) == null;
+            o.* = if (none) @intCast(i) else d.with(@intCast(i), name, val, &buf) orelse @intCast(i);
+        }
         try d.props.put(d.al, key, t);
         return t;
     }

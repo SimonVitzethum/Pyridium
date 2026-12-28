@@ -77,9 +77,13 @@ public final class Source {
 	public static long handle(String dimension) {
 		Source s = ALL.get(dimension);
 		if (s == null) return 0;
-		if (s.state == State.OPEN) return s.handle;
-		if (s.state == State.NEW && s.asked.compareAndSet(false, true)) Util.backgroundExecutor().forName("pyridgen").execute(s::ready);
-		return 0;
+		return s.there() ? s.handle : 0;
+	}
+
+	/** Geht dieser Dienst noch auf? `starting`: der Server legt seine Dimensionen vielleicht erst an */
+	public static boolean opening(String dimension, boolean starting) {
+		Source s = ALL.get(dimension);
+		return s == null ? starting : s.state == State.NEW;
 	}
 
 	/** Steht für alles, wovon die Blöcke dieser Dimension abhängen */
@@ -93,6 +97,13 @@ public final class Source {
 		return Zig.blocks();
 	}
 
+	/** Ohne zu warten; geht im Hintergrund auf */
+	boolean there() {
+		if (state == State.NEW && asked.compareAndSet(false, true)) Thread.ofPlatform().daemon().name("Pyridgen öffnet " + level.dimension().identifier()).start(this::ready);
+		return state == State.OPEN;
+	}
+
+	/** Wartet, bis es feststeht */
 	public boolean ready() {
 		if (state == State.NEW) open();
 		return state == State.OPEN;

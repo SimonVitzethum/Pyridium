@@ -83,7 +83,7 @@ public final class Contents {
 			tick = now;
 			spent = 0;
 		}
-		if (spent > MOST || !source.ready()) return;
+		if (spent > MOST || !source.there()) return;
 		long t = System.nanoTime();
 		chunk.removeAttached(Pyridgen.BARE); // zuerst: scheitert etwas, soll es nicht jeden Tick wieder scheitern
 		chunk.markUnsaved();

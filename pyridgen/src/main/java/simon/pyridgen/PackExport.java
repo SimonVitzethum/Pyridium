@@ -20,6 +20,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.SharedConstants;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
@@ -109,6 +110,19 @@ final class PackExport {
 		// zuletzt: erst damit gilt der Ordner als fertig
 		write(dir.resolve("data.json"), text);
 		Pyridgen.LOGGER.info("Pyridgen: Datenpakete ausgeschrieben in {} ms", (System.nanoTime() - t) / 1_000_000);
+		return dir;
+	}
+
+	/** Wie sich die Blöcke verhalten; gilt, solange dieselben Mods in derselben Fassung laufen */
+	static Path blocks(Path pack) throws Exception {
+		MessageDigest sum = MessageDigest.getInstance("SHA-1");
+		FabricLoader.getInstance().getAllMods().stream().map(m -> m.getMetadata().getId() + ' ' + m.getMetadata().getVersion().getFriendlyString() + '\n').sorted()
+			.forEach(m -> sum.update(m.getBytes(StandardCharsets.UTF_8)));
+		Path dir = pack.resolve("bloecke-" + HexFormat.of().formatHex(sum.digest(), 0, 8));
+		if (Files.isDirectory(dir)) return dir;
+		Path part = Files.createTempDirectory(pack, "bloecke");
+		WorldExport.states(part);
+		Files.move(part, dir);
 		return dir;
 	}
 

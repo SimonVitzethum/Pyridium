@@ -486,8 +486,9 @@ pub const Service = struct {
         const wide_: usize = @intCast(@divFloor(cx + @as(i32, @intCast(nx)) - 1, N) - x0 + 1);
         const long: usize = @intCast(@divFloor(cz + @as(i32, @intCast(nz)) - 1, N) - z0 + 1);
         // Zeile für Zeile und nur wenig im Voraus, sonst hielte eine große Fläche alles auf einmal fest
-        var ring: [32]Hold = undefined;
-        const ahead = @min(ring.len, wide_ + 4);
+        // Ein kleines Stück dagegen wird gleich gebraucht: alles auf einmal
+        var ring: [128]Hold = undefined;
+        const ahead = if (wide_ * long <= ring.len) ring.len else @min(32, wide_ + 4);
         var from: usize = 0;
         var to: usize = 0;
         var next_: usize = 0;

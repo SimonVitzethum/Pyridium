@@ -17,6 +17,13 @@ public class MinecraftMixin {
 		PyritWorld.levelChanged(level);
 	}
 
+	/** Ohne Welt */
+	@Inject(method = "runTick", at = @At("TAIL"))
+	private void pyridium$idle(boolean advance, CallbackInfo ci) {
+		Minecraft mc = (Minecraft)(Object)this;
+		if (mc.level == null) simon.pyridium.client.world.Arrival.idle(mc);
+	}
+
 	/** Testschalter -Dpyridium.autoQuit=Sekunden: "Speichern und zum Titelbild" ausloesen */
 	@Inject(method = "tick", at = @At("TAIL"))
 	private void pyridium$autoQuit(CallbackInfo ci) {

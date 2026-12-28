@@ -29,8 +29,6 @@ import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
-import net.minecraft.tags.BlockTags;
-import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -65,7 +63,23 @@ final class BlockLook {
 	private static final float HOLE = 0.1f;
 
 	/** Bildpunkte ARGB, erstes Bild einer Animation */
-	private record Image(int[] argb, int w, int h) {
+	private static final class Image {
+		final int[] argb;
+		final int w, h;
+		private MemorySegment raw;
+
+		Image(int[] argb, int w, int h) {
+			this.argb = argb;
+			this.w = w;
+			this.h = h;
+		}
+
+		/** Dasselbe außerhalb von Java, zum Malen */
+		synchronized MemorySegment raw() {
+			if (this.raw == null) this.raw = Arena.ofAuto().allocateFrom(INT, this.argb);
+			return this.raw;
+		}
+
 		int at(float u, float v) {
 			return this.argb[Math.clamp((int)Math.floor(v * this.h), 0, this.h - 1) * this.w + Math.clamp((int)Math.floor(u * this.w), 0, this.w - 1)];
 		}
@@ -103,7 +117,7 @@ final class BlockLook {
 
 	private static Trait trait(BlockState s) {
 		String name = BuiltInRegistries.BLOCK.getKey(s.getBlock()).getPath();
-		if (s.is(BlockTags.LEAVES)) return new Trait(.55f, .9f, true, 0, 0, name.startsWith("cherry") || name.startsWith("flowering") || name.startsWith("pale") ? List.of(1.2f, 1.1f, 1f) : List.of(1.25f, 1.3f, .5f));
+		if (Groups.leaves(s)) return new Trait(.55f, .9f, true, 0, 0, name.startsWith("cherry") || name.startsWith("flowering") || name.startsWith("pale") ? List.of(1.2f, 1.1f, 1f) : List.of(1.25f, 1.3f, .5f));
 		if (sway(s) != null && !(s.getBlock() instanceof LanternBlock) || name.equals("vine") || name.equals("sugar_cane") || name.equals("glow_lichen") || s.getBlock() instanceof LilyPadBlock)
 			return new Trait(.45f, .6f, true, 0, 0, List.of(1.2f, 1.25f, .6f));
 		if (name.equals("packed_ice") || name.equals("blue_ice")) return new Trait(.5f, .3f, false, 0, 0, List.of(.75f, 1f, 1.2f));
@@ -216,7 +230,7 @@ final class BlockLook {
 			float[] sway = sway(src.state);
 			if (sway != null) for (int k = 0; k < 2; k++) out.set(FLOAT, 8220 + 4 * k, sway[k]);
 			// Aufbau wie Liquid in native/world/kinds.zig
-			if (src.fluid != null) out.set(INT, 8216, (full ? 9 : f.getAmount()) | (f.is(FluidTags.LAVA) ? 16 : 0) | (src.quads.isEmpty() ? 0 : 32));
+			if (src.fluid != null) out.set(INT, 8216, (full ? 9 : f.getAmount()) | (Groups.lava(f) ? 16 : 0) | (src.quads.isEmpty() ? 0 : 32));
 		} catch (Throwable e) { // eine Ausnahme darf nicht durch den nativen Aufrufer
 			LOGGER.error("Pyridium: {} nicht gebaut", src.state, e);
 		}
@@ -299,7 +313,7 @@ final class BlockLook {
 		}
 		if (src.fluid != null) {
 			// Wasser darum herum
-			boolean water = src.state.getFluidState().is(FluidTags.WATER);
+			boolean water = Groups.water(src.state.getFluidState());
 			int stuff = this.number(liquid(src, water));
 			float h = full ? 1 : 14 / 16f;
 			for (Direction d : Direction.values()) {
@@ -405,7 +419,7 @@ final class BlockLook {
 				for (int i = 0; i < count; i++) list[i] = look.tileList.get(which.reinterpret(4L * count).getAtIndex(INT, i));
 			}
 			MemorySegment c = color.reinterpret(pixels * count), s = surface.reinterpret(pixels * count);
-			IntStream.range(0, count).parallel().forEach(i -> look.bake(list[i], look.size, c.asSlice(i * pixels, pixels), s.asSlice(i * pixels, pixels), null, 0));
+			look.bake(list, c, s, null, 0);
 			for (int i = 0; i < count; i++) look.start(which.reinterpret(4L * count).getAtIndex(INT, i), list[i]);
 		} catch (Throwable e) {
 			LOGGER.error("Pyridium: Kacheln nicht gemalt", e);
@@ -484,7 +498,7 @@ final class BlockLook {
 			if (current != this || this.pictureBytes.addAndGet(bytes) > MOST_PICTURES) return;
 			try (Arena a = Arena.ofConfined()) {
 				MemorySegment color = a.allocate(pixels, 8), surface = a.allocate(pixels, 8), out = Arena.ofAuto().allocate(bytes, 8);
-				this.bake(tile, this.size, color, surface, m.sprite, picture);
+				this.bake(new Tile[]{tile}, color, surface, m.sprite, picture);
 				if (WorldNative.press(this.size, color.address(), surface.address(), out.address())) this.pressed.add(new Pressed(m, picture, out));
 			} catch (Throwable e) {
 				LOGGER.error("Pyridium: bewegte Textur {} nicht gemalt", m.sprite.contents().name(), e);
@@ -521,6 +535,7 @@ final class BlockLook {
 	}
 
 	private void run(int width, int height, Path table) {
+		Groups.load();
 		long start = System.nanoTime();
 		Minecraft mc = Minecraft.getInstance();
 		BlockStateModelSet models = mc.getModelManager().getBlockStateModelSet();
@@ -530,15 +545,28 @@ final class BlockLook {
 		Map<BakedQuad, Long> quads = new IdentityHashMap<>();
 		Map<TextureAtlasSprite, Long> sprites = new HashMap<>();
 		int[] states = new int[3 * n];
-		long hash = 1;
-		StringBuilder names = new StringBuilder();
+		long hash = 1 + Groups.hash();
+		// Was jeder Zustand für sich braucht, auf allen Kernen
+		Source[] from = new Source[n];
+		SameLook[] same = new SameLook[n];
+		String[] called = new String[n];
+		IntStream.range(0, n).parallel().forEach(id -> {
+			BlockState s = Block.BLOCK_STATE_REGISTRY.byId(id);
+			if (s == null) return;
+			StringBuilder text = new StringBuilder();
+			name(text, s);
+			called[id] = text.toString();
+			from[id] = source(mc, models, s);
+			if (from[id] != null) same[id] = SameLook.of(from[id]);
+		});
+		StringBuilder names = new StringBuilder(n * 40);
 		for (int id = 0; id < n; id++) {
 			BlockState s = Block.BLOCK_STATE_REGISTRY.byId(id);
 			if (s != null) {
-				name(names, s);
-				Source src = source(mc, models, s);
+				names.append(called[id]);
+				Source src = from[id];
 				if (src != null) {
-					SameLook key = SameLook.of(src);
+					SameLook key = same[id];
 					Integer have = firsts.putIfAbsent(key, this.looks.size());
 					if (have == null) {
 						have = this.looks.size();
@@ -810,7 +838,7 @@ final class BlockLook {
 	/** So weit (in Blöcken) trägt der Wind Fuß und Spitze; null: steht fest */
 	private static float[] sway(BlockState s) {
 		Block b = s.getBlock();
-		if (s.is(BlockTags.LEAVES)) return new float[] {.045f, .045f};
+		if (Groups.leaves(s)) return new float[] {.045f, .045f};
 		// Im Wasser wiegt eine Strömung sie; was aufeinandersteht, hängt zusammen
 		if (b == Blocks.KELP || b == Blocks.KELP_PLANT) return new float[] {.13f, .13f};
 		if (b == Blocks.SEAGRASS) return new float[] {0, .2f};
@@ -834,7 +862,7 @@ final class BlockLook {
 		if (name.equals("slime_block")) return 1.4f;
 		if (name.equals("nether_portal")) return 1; // ein Schleier, der nichts bricht
 		if (name.equals("honey_block")) return 1.5f;
-		return s.is(BlockTags.IMPERMEABLE) && !name.equals("barrier") || name.endsWith("glass") || name.endsWith("glass_pane") ? 1.5f : 0;
+		return Groups.glass(s) && !name.equals("barrier") || name.endsWith("glass") || name.endsWith("glass_pane") ? 1.5f : 0;
 	}
 
 	private static float linear(int c8) {
@@ -948,7 +976,7 @@ final class BlockLook {
 			fill(v);
 		}
 		if (src.fluid != null) {
-			boolean water = state.getFluidState().is(FluidTags.WATER);
+			boolean water = Groups.water(state.getFluidState());
 			stuffs.add(liquid(src, water));
 			short m = (short)stuffs.size();
 			for (int at = 0; at < 4096; at++) if (v[at] == 0 && (at >> 4 & 15) < fluidHigh[at & 15 | at >> 4 & 240]) v[at] = m;
@@ -1011,72 +1039,39 @@ final class BlockLook {
 	// ------------------------------------------------------------ Kacheln
 
 	/** Farbe RGB + Höhe und Normale x y, Rauheit, F0 */
-	private void bake(Tile tile, int size, MemorySegment color, MemorySegment surface, TextureAtlasSprite moving, int picture) {
-		int n = size * size;
-		float[] c = new float[4 * n], f = new float[5 * n];
-		for (int i = 0; i < n; i++) {
-			f[5 * i] = f[5 * i + 1] = .5f;
-			f[5 * i + 2] = .85f;
-			f[5 * i + 3] = .04f;
-			f[5 * i + 4] = 1;
-		}
-		for (Layer l : tile.layers) {
-			Maps maps = this.maps(l.sprite);
-			if (l.sprite == moving) maps = new Maps(this.picture(l.sprite, picture), maps.normal, maps.specular);
-			float[] m = new float[6];
-			for (int k = 0; k < 6; k++) m[k] = l.m.get(k) / 4096f;
-			float si = Math.max((float)Math.hypot(m[0], m[3]), 1e-6f), sj = Math.max((float)Math.hypot(m[1], m[4]), 1e-6f);
-			float tr = (l.tint >> 16 & 255) / 255f, tg = (l.tint >> 8 & 255) / 255f, tb = (l.tint & 255) / 255f;
-			for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) {
-				float i = (x + .5f) / size, j = (y + .5f) / size;
-				if (l.box != null && (i * 256 < l.box.get(0) || j * 256 < l.box.get(1) || i * 256 >= l.box.get(2) || j * 256 >= l.box.get(3))) continue;
-				float u = m[0] * i + m[1] * j + m[2], w = m[3] * i + m[4] * j + m[5];
-				if (l.box == null) { // das Muster geht über die Fläche hinaus weiter
-					u -= (float)Math.floor(u);
-					w -= (float)Math.floor(w);
+	private void bake(Tile[] tiles, MemorySegment color, MemorySegment surface, TextureAtlasSprite moving, int picture) {
+		int layers = 0;
+		for (Tile t : tiles) layers += t.layers.size();
+		List<Image> held = new ArrayList<>(); // bis alles gemalt ist
+		try (Arena a = Arena.ofConfined()) {
+			MemorySegment t = a.allocate(12L * tiles.length, 4), l = a.allocate(96L * Math.max(layers, 1), 8);
+			int n = 0;
+			for (int i = 0; i < tiles.length; i++) {
+				t.set(INT, 12L * i, n);
+				t.set(INT, 12L * i + 4, tiles[i].layers.size());
+				t.set(INT, 12L * i + 8, tiles[i].glass ? 1 : 0);
+				for (Layer q : tiles[i].layers) {
+					Maps maps = this.maps(q.sprite);
+					if (q.sprite == moving) maps = new Maps(this.picture(q.sprite, picture), maps.normal, maps.specular);
+					long o = 96L * n++;
+					for (int k = 0; k < 6; k++) l.set(FLOAT, o + 4 * k, q.m.get(k) / 4096f);
+					l.set(INT, o + 24, q.tint);
+					l.set(INT, o + 28, q.box != null ? 1 : 0);
+					if (q.box != null) for (int k = 0; k < 4; k++) l.set(FLOAT, o + 32 + 4 * k, q.box.get(k));
+					o += 48;
+					for (Image x : new Image[]{maps.color, maps.normal, maps.specular}) {
+						if (x != null) {
+							held.add(x);
+							l.set(LONG, o, x.raw().address());
+							l.set(INT, o + 8, x.w);
+							l.set(INT, o + 12, x.h);
+						}
+						o += 16;
+					}
 				}
-				int p = maps.color.at(u, w), at = y * size + x;
-				float a = (p >>> 24) / 255f;
-				if (a < HOLE) continue;
-				float shade = 1;
-				if (maps.normal != null) {
-					int q = maps.normal.at(u, w);
-					float nu = (q >> 16 & 255) / 127.5f - 1, nv = (q >> 8 & 255) / 127.5f - 1;
-					shade = .4f + .6f * (q & 255) / 255f;
-					f[5 * at] = mix(f[5 * at], .5f + .5f * (nu * m[0] + nv * m[3]) / si, a);
-					f[5 * at + 1] = mix(f[5 * at + 1], .5f + .5f * (nu * m[1] + nv * m[4]) / sj, a);
-					f[5 * at + 4] = mix(f[5 * at + 4], Math.clamp(1 - (1 - (q >>> 24) / 255f) * 3, 0f, 1f), a);
-				}
-				if (maps.specular != null) {
-					int q = maps.specular.at(u, w);
-					f[5 * at + 2] = mix(f[5 * at + 2], 1 - (q >> 16 & 255) / 255f, a);
-					f[5 * at + 3] = a > .5f ? Math.max((q >> 8 & 255) / 255f, .02f) : f[5 * at + 3];
-				}
-				c[4 * at] = mix(c[4 * at], (p >> 16 & 255) / 255f * tr * shade, a);
-				c[4 * at + 1] = mix(c[4 * at + 1], (p >> 8 & 255) / 255f * tg * shade, a);
-				c[4 * at + 2] = mix(c[4 * at + 2], (p & 255) / 255f * tb * shade, a);
-				c[4 * at + 3] += a * (1 - c[4 * at + 3]);
 			}
+			WorldNative.paint(this.size, tiles.length, t.address(), l.address(), color.address(), surface.address());
 		}
-		float[] mean = new float[4];
-		for (int i = 0; i < n; i++) if (c[4 * i + 3] > 0) {
-			for (int k = 0; k < 3; k++) mean[k] += c[4 * i + k] /= c[4 * i + 3];
-			mean[3]++;
-		}
-		for (int i = 0; i < n; i++) {
-			// Löcher sind in den Voxeln schon Luft; ihr Rand soll nicht dunkel werden
-			boolean hole = c[4 * i + 3] == 0;
-			for (int k = 0; k < 3; k++) color.set(ValueLayout.JAVA_BYTE, 4L * i + k, unit(hole ? mean[k] / Math.max(mean[3], 1) : c[4 * i + k]));
-			color.set(ValueLayout.JAVA_BYTE, 4L * i + 3, unit(tile.glass ? c[4 * i + 3] : f[5 * i + 4]));
-			for (int k = 0; k < 4; k++) surface.set(ValueLayout.JAVA_BYTE, 4L * i + k, unit(f[5 * i + k]));
-		}
-	}
-
-	private static float mix(float a, float b, float t) {
-		return a + (b - a) * t;
-	}
-
-	private static byte unit(float x) {
-		return (byte)Math.clamp(Math.round(x * 255), 0, 255);
+		java.lang.ref.Reference.reachabilityFence(held);
 	}
 }
