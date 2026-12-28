@@ -1773,6 +1773,13 @@ export fn pmc_scale(share: f32) c_int {
     w.fixed = share != 0;
     return if (share == 0) 0 else done(w.rays(share));
 }
+/// So weit reicht die Ferne in jede Richtung, in Chunks; das Feld selbst steht immer
+export fn pmc_reach(chunks: c_int) c_int {
+    const w = world orelse return 1;
+    w.wide.extend(@as(i64, chunks) * 16);
+    if (w.wide.open()) w.narrow = true;
+    return 0;
+}
 /// Eine andere Dimension: alles vergessen. `folder`: ihre Regionsdateien (nur gelesen; leer: keine
 /// Ferne), `cache`: hier liegt das fertige Feld (leer: nirgends). `haze`: Licht von überall statt
 /// Himmel und Sonne; null: Himmel

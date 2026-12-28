@@ -27,7 +27,8 @@
 		"ClientPacketListenerMixin",
 		"PrepareSpawnTaskMixin",
 		"MinecraftServerMixin",
-		"GameRendererMixin"
+		"GameRendererMixin",
+		"VideoSettingsScreenMixin"
 	],
 	"injectors": { "defaultRequire": 1 }
 }

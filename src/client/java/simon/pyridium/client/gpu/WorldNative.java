@@ -18,7 +18,7 @@ public final class WorldNative {
 	private static final ValueLayout.OfInt I = ValueLayout.JAVA_INT;
 	private static final ValueLayout.OfLong L = ValueLayout.JAVA_LONG;
 	private static SymbolLookup lib;
-	private static MethodHandle error, paint, around, land, prepare, create, destroy, resize, scale, source, haze, order, enter, section, leave, frame, image, stats, mesh, freeMesh, crowdRoom, dropCrowd, clearCrowd, pose, showCrowd, particles, sprite, pictureBytes, press, addPicture, showPicture;
+	private static MethodHandle error, paint, around, land, prepare, create, destroy, resize, scale, reach, source, haze, order, enter, section, leave, frame, image, stats, mesh, freeMesh, crowdRoom, dropCrowd, clearCrowd, pose, showCrowd, particles, sprite, pictureBytes, press, addPicture, showPicture;
 
 	private WorldNative() {
 	}
@@ -33,6 +33,7 @@ public final class WorldNative {
 		source = fn("pmc_source", FunctionDescriptor.of(I, L, L, L, L, I));
 		haze = fn("pmc_haze", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
 		scale = fn("pmc_scale", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT));
+		reach = fn("pmc_reach", FunctionDescriptor.of(I, I));
 		order = fn("pmc_order", FunctionDescriptor.of(I, L));
 		enter = fn("pmc_enter", FunctionDescriptor.of(I, L, L, L, L, I, L));
 		section = fn("pmc_section", FunctionDescriptor.of(I, I, I, I, L, I));
@@ -146,7 +147,13 @@ public final class WorldNative {
 		} catch (Throwable t) { throw wrap(t); }
 	}
 
-	/** Licht von überall in Dimensionen ohne Himmel */
+	/** So weit reicht die Ferne, in Chunks */
+	public static void reach(int chunks) {
+		try {
+			check((int)reach.invokeExact(chunks), "Fernsicht");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
 	/** Weltgenerierung für Chunks, die es noch nicht gibt. blocks 0: keine; floor: Schichten zwischen -64 und ihrem Boden */
 	public static void source(long blocks, long land, long handle, long mark, int floor) {
 		try {
@@ -154,6 +161,7 @@ public final class WorldNative {
 		} catch (Throwable t) { throw wrap(t); }
 	}
 
+	/** Licht von überall in Dimensionen ohne Himmel */
 	public static void haze(float r, float g, float b) {
 		try {
 			check((int)haze.invokeExact(r, g, b), "Licht");

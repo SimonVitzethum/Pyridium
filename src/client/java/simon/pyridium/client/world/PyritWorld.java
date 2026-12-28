@@ -15,6 +15,7 @@ import org.slf4j.Logger;
 import simon.pyridgen.Source;
 import simon.pyridium.client.backend.PydTexture;
 import simon.pyridium.client.gpu.Native;
+import simon.pyridium.client.Settings;
 import simon.pyridium.client.gpu.WorldNative;
 
 /** Die Welt durch Pyrit: Kamera, Sonne und Chunks des Spiels hinein, das Bild ins Hauptziel. */
@@ -152,6 +153,11 @@ public final class PyritWorld {
 		haze = s.haze();
 		if (s.mark() != 0) WorldNative.source(0, 0, 0, mark = s.mark(), s.floor() + 64);
 		WorldNative.enter(s.regions().toString(), s.cache().toString(), s.roof(), haze);
+	}
+
+	/** Die Fernsicht wurde umgestellt */
+	public static void reach() {
+		if (created) WorldNative.reach(Settings.far());
 	}
 
 	private static float[] haze;

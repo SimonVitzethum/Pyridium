@@ -1,0 +1,4 @@
+{
+	"pyridium.options.farView": "Far View",
+	"pyridium.options.farView.tooltip": "How far the land goes on beyond the loaded chunks. Lower values save memory and time. In multiplayer and in the Nether the view ends at 512 chunks."
+}

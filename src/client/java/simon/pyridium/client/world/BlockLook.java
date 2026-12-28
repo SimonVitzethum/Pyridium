@@ -48,6 +48,7 @@ import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.material.FluidState;
 import org.slf4j.Logger;
+import simon.pyridium.client.Settings;
 import simon.pyridium.client.gpu.WorldNative;
 import simon.pyridium.client.mixin.SpriteContentsAccessor;
 
@@ -610,6 +611,7 @@ final class BlockLook {
 			long sent = System.nanoTime();
 			WorldNative.create(width, height, look.address());
 			WorldNative.scale(PyritWorld.SHARE);
+			WorldNative.reach(Settings.far());
 			LOGGER.info("Pyridium: {} Zustände, {} verschieden, Kacheln zu {}² ({} ms Modelle, {} ms Pyrit)", n, this.looks.size(), this.size, (sent - start) / 1000000,
 				(System.nanoTime() - sent) / 1000000);
 		}

@@ -30,8 +30,9 @@ pub const From = struct {
 /// Blöcke je Kante einer Region und des Felds
 const region = 512;
 const span = 32 * region;
-/// So weit reicht der äußerste Ring in jede Richtung: 16384 Chunks
-pub const reach_most = 1 << 18;
+/// So weit reicht der äußerste Ring höchstens und mindestens: 32768 Chunks und das Feld selbst
+const reach_most = 1 << 19;
+const reach_least = span / 2;
 /// So weit darf sich die Kamera von der Mitte der Ringe entfernen, bis sie nachrücken
 const loose = 1536;
 /// Weiter reicht das Feld nie, von der Mitte der Ringe aus: es rückt 2048 vor seinem Rand nach
@@ -72,6 +73,8 @@ levels: [12]Level = undefined,
 count: usize = 0,
 opened: std.ArrayList(struct { cell: i32, tile: i32, across: i32, id: u32 }) = .empty, // was es in Pyrit schon gibt
 pixel: f64 = 0, // so weit weg ist ein Block einen Bildpunkt groß; 0: keine Ringe
+most: i32 = 1 << 18, // so weit soll der äußerste Ring reichen: 16384 Chunks
+staged: i32 = 0, // dafür sind die Stufen gemacht
 mid: [2]i32 = @splat(0),
 keep: bool = false, // auch unter dem genauen Gelände liegt alles bereit, nur verborgen: das Feld zieht gleich um
 threads: [16]?std.Thread = @splat(null),
@@ -143,12 +146,7 @@ fn drop(r: *Result) void {
 pub fn clear(q: *Rings, ctx: *p.Context) !void {
     q.halt();
     if (!q.open()) return;
-    for (q.levels[0..q.count]) |*l| {
-        var it = l.held.iterator();
-        while (it.next()) |e| try q.strip(l, e.value_ptr.*, .empty);
-        try q.flush(ctx, l);
-        q.forget(l);
-    }
+    for (q.levels[0..q.count]) |*l| try q.vacate(ctx, l);
     q.pixel = 0;
     q.count = 0;
     q.keep = false;
@@ -156,6 +154,12 @@ pub fn clear(q: *Rings, ctx: *p.Context) !void {
     q.steady = 0;
     q.full = false;
     q.reach = span / 2;
+}
+fn vacate(q: *Rings, ctx: *p.Context, l: *Level) !void {
+    var it = l.held.iterator();
+    while (it.next()) |e| try q.strip(l, e.value_ptr.*, .empty);
+    try q.flush(ctx, l);
+    q.forget(l);
 }
 fn forget(q: *Rings, l: *Level) void {
     _ = q;
@@ -213,16 +217,23 @@ fn seat(l: *const Level, x: i32, z: i32) usize {
     return @intCast(@mod(x, l.tile) + 16 * @mod(z, l.tile));
 }
 
-/// Die Stufen für ein Bild, in dem ein Block ab `pixel` nur noch ein Bildpunkt ist
+/// Gilt ab dem nächsten `plan`
+pub fn extend(q: *Rings, blocks: i64) void {
+    q.most = @intCast(std.math.clamp(blocks, reach_least, reach_most));
+}
+/// Die Stufen für ein Bild, in dem ein Block ab `pixel` nur noch ein Bildpunkt ist. Was es davon
+/// schon gibt, behält seinen Inhalt: mit `most` ändert sich nur, wo die äußerste endet
 fn stage(q: *Rings, ctx: *p.Context, pixel: f64) !void {
     var before: i32 = 0;
     var cell: i32 = 1;
+    const had = q.count;
     q.count = 0;
-    while (before < reach_most and q.count < q.levels.len) : (cell *= 2) {
-        const radius: i32 = @intFromFloat(@min(reach_most, 2 * pixel * @as(f64, @floatFromInt(cell)) + loose));
+    while (before < q.most and q.count < q.levels.len) : (cell *= 2) {
+        const whole: i32 = @intFromFloat(@min(reach_most, 2 * pixel * @as(f64, @floatFromInt(cell)) + loose));
+        const radius = @min(q.most, whole);
         const over = before < field_most;
         const tile: i32 = if (over) std.math.clamp(@divFloor(region, 16 * cell), 1, 16) else 16;
-        const across = @divFloor(2 * (radius + stride), tile * 16 * cell) + 3; // Altes und Neues zugleich
+        const across = @divFloor(2 * (whole + stride), tile * 16 * cell) + 3; // Altes und Neues zugleich
         const id = for (q.opened.items) |o| {
             if (o.cell == cell and o.tile == tile and o.across >= across) break o.id;
         } else new: {
@@ -231,11 +242,14 @@ fn stage(q: *Rings, ctx: *p.Context, pixel: f64) !void {
             try q.opened.append(gpa, .{ .cell = cell, .tile = tile, .across = across, .id = n });
             break :new n;
         };
-        q.levels[q.count] = .{ .cell = cell, .tile = tile, .id = id, .radius = radius, .over = over };
+        const l = &q.levels[q.count];
+        if (q.count < had) l.radius = radius else l.* = .{ .cell = cell, .tile = tile, .id = id, .radius = radius, .over = over };
         q.count += 1;
         before = radius;
     }
+    for (q.levels[@min(q.count, had)..had]) |*l| try q.vacate(ctx, l);
     q.pixel = pixel;
+    q.staged = q.most;
     q.bare.store(false, .monotonic);
 }
 /// Richtet alles auf die Kamera aus und rechnet, was dafür fehlt. `base`: wo das Feld beginnt;
@@ -244,10 +258,8 @@ pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, e
     q.pause();
     try q.settle(ctx, std.math.inf(f64));
     const pixel = pixelFor(height);
-    if (q.pixel != pixel) {
-        try q.clear(ctx);
-        try q.stage(ctx, pixel);
-    }
+    if (q.pixel != pixel) try q.clear(ctx);
+    if (q.pixel != pixel or q.staged != q.most) try q.stage(ctx, pixel);
     q.from = from;
     q.full = false;
     var gentle = q.count != 0;
@@ -256,7 +268,7 @@ pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, e
         gentle = gentle and @abs(to - m.*) <= stride;
         m.* = to;
     }
-    q.steady = if (gentle) q.reach else 0;
+    q.steady = if (gentle) @min(q.reach, @as(f64, @floatFromInt(q.most))) else 0;
     try check(p.pyr_place_rings(ctx, &.{ -@as(i64, base[0]), 0, -@as(i64, base[1]) }));
     for (q.ready.items) |a| a.fits = false;
     var hole: [2][2]i32 = @splat(@splat(0)); // was der Ring davor deckt

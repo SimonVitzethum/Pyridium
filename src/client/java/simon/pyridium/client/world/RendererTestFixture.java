@@ -78,6 +78,30 @@ public final class RendererTestFixture {
 				mc.options.setCameraType(net.minecraft.client.CameraType.valueOf(command.substring(6)));
 				continue;
 			}
+			if (command.startsWith("fern ")) { // Fernsicht in Chunks
+				simon.pyridium.client.Settings.far(Integer.parseInt(command.substring(5)));
+				continue;
+			}
+			if (command.equals("grafik")) { // Grafikeinstellungen auf und wieder zu
+				boolean open = mc.gui.screen() != null;
+				mc.gui.setScreen(open ? null : new net.minecraft.client.gui.screens.options.VideoSettingsScreen(null, mc, mc.options));
+				continue;
+			}
+			if (command.startsWith("rollen ")) { // in der Mitte des offenen Bildschirms
+				if (mc.gui.screen() != null) mc.gui.screen().mouseScrolled(mc.gui.screen().width / 2.0, mc.gui.screen().height / 2.0, 0, Double.parseDouble(command.substring(7)));
+				continue;
+			}
+			if (command.startsWith("klick ")) { // Anteil der Breite und Höhe des offenen Bildschirms
+				String[] at = command.split(" ");
+				var screen = mc.gui.screen();
+				if (screen == null) continue;
+				var e = new net.minecraft.client.input.MouseButtonEvent(Double.parseDouble(at[1]) * screen.width, Double.parseDouble(at[2]) * screen.height,
+					new net.minecraft.client.input.MouseButtonInfo(com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_LEFT, 0));
+				mc.setLastInputType(net.minecraft.client.InputType.MOUSE);
+				screen.mouseClicked(e, false);
+				screen.mouseReleased(e);
+				continue;
+			}
 			if (command.startsWith("taste ")) { // Taste nach (einem Teil) ihres Namens drücken
 				for (var k : mc.options.keyMappings) {
 					if (k.getName().contains(command.substring(6))) {

@@ -1,0 +1,4 @@
+{
+	"pyridium.options.farView": "Fernsicht",
+	"pyridium.options.farView.tooltip": "So weit geht das Land hinter den geladenen Chunks weiter. Kleinere Werte sparen Speicher und Zeit. Im Mehrspielermodus und im Nether endet die Sicht bei 512 Chunks."
+}
