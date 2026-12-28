@@ -6,6 +6,7 @@
 //! Alle Aufrufe von demselben Faden.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const p = @import("pyrit");
 const files = @import("files.zig");
 const regions = @import("regions.zig");
@@ -137,9 +138,13 @@ const World = struct {
     cache: Cache = .{},
     roof: bool = false, // die Dimension hat eine Decke und keinen Himmel
     haze: ?V3 = null, // eigenes Licht statt Himmel und Sonne
-    workers: [3]?std.Thread = @splat(null),
+    workers: [4]?std.Thread = @splat(null),
     stop: std.atomic.Value(bool) = .init(false),
     todo: std.ArrayList([2]i32) = .empty, // Regionen, die nächste zuletzt
+    groups: std.ArrayList(Group) = .empty, // dasselbe, wenn erzeugt wird: ein Streifen am Stück
+    raw: std.ArrayList(Raw) = .empty, // fertig geholt, noch nicht aufbereitet
+    feeders: u32 = 0,
+    quick: []u32 = &.{}, // je Zustand, was `fill` braucht; 0: noch nicht gefragt
     busy: std.atomic.Value(u32) = .init(0),
     lock: Lock = .{},
     ready: std.ArrayList(*Batch) = .empty,
@@ -172,6 +177,9 @@ const World = struct {
         for (w.ready.items) |b| drop(b);
         w.ready.deinit(gpa);
         w.todo.deinit(gpa);
+        w.groups.deinit(gpa);
+        w.raw.deinit(gpa);
+        gpa.free(w.quick);
         var it = w.columns.valueIterator();
         while (it.next()) |c| free(c.*);
         w.columns.deinit(gpa);
@@ -571,6 +579,10 @@ const World = struct {
         };
         w.stop.store(false, .release);
         w.todo.clearRetainingCapacity();
+        w.groups.clearRetainingCapacity();
+        for (w.raw.items) |*q| q.deinit();
+        w.raw.clearRetainingCapacity();
+        w.feeders = 0;
     }
     /// Sammelt die Regionen um `eye`, die es gibt, und fängt an
     fn seek(w: *World, eye: [3]f64) !void {
@@ -582,6 +594,27 @@ const World = struct {
             const name = try std.fmt.bufPrintSentinel(&path, "{s}/r.{d}.{d}.mca", .{ w.folder, r[0], r[1] }, 0);
             if (w.source.blocks != null or files.stamp(name) != null) try w.todo.append(gpa, r);
         };
+        if (w.source.blocks != null) {
+            for (w.todo.items) |r| {
+                const at = [2]i32{ r[0] >> 1, r[1] >> 2 };
+                const bit = @as(u8, 1) << @intCast((r[0] & 1) + 2 * (r[1] & 3));
+                const g = for (w.groups.items) |*g| {
+                    if (g.at[0] == at[0] and g.at[1] == at[1]) break g;
+                } else new: {
+                    try w.groups.append(gpa, .{ .at = at, .mask = 0 });
+                    break :new &w.groups.items[w.groups.items.len - 1];
+                };
+                g.mask |= bit;
+            }
+            w.todo.clearRetainingCapacity();
+            std.mem.sort(Group, w.groups.items, eye, Group.more);
+        }
+        if (w.quick.len != w.states.len) {
+            gpa.free(w.quick);
+            w.quick = &.{};
+            w.quick = try gpa.alloc(u32, w.states.len);
+            @memset(w.quick, 0);
+        }
         const Order = struct {
             fn d(e: [3]f64, r: [2]i32) f64 {
                 const x = @as(f64, @floatFromInt(r[0] * 512 + 256)) - e[0];
@@ -595,47 +628,121 @@ const World = struct {
         std.mem.sort([2]i32, w.todo.items, eye, Order.more);
         for (&w.workers) |*t| t.* = try std.Thread.spawn(.{}, work, .{w});
     }
+    /// 2 x 4 Regionen, die am Stück erzeugt werden: so rechnet der Dienst ihre gemeinsamen Ränder nur einmal
+    const Group = struct {
+        at: [2]i32,
+        mask: u8,
+        fn d(e: [3]f64, g: Group) f64 {
+            const x = @as(f64, @floatFromInt(g.at[0] * 1024 + 512)) - e[0];
+            const z = @as(f64, @floatFromInt(g.at[1] * 2048 + 1024)) - e[2];
+            return x * x + z * z;
+        }
+        fn more(e: [3]f64, a: Group, b: Group) bool {
+            return d(e, a) > d(e, b);
+        }
+    };
+    /// Die Blöcke einer Region, fertig zum Aufbereiten
+    const Raw = struct {
+        q: Patchwork,
+        there: []bool,
+        r: [2]i32,
+        key: u64,
+        fn init(r: [2]i32, key: u64) !Raw {
+            const there = try gpa.alloc(bool, 36 * 36);
+            errdefer gpa.free(there);
+            @memset(there, false);
+            return .{ .q = try .init(), .there = there, .r = r, .key = key };
+        }
+        fn deinit(q: *Raw) void {
+            q.q.deinit();
+            gpa.free(q.there);
+        }
+    };
+    const feeders_most = 1; // mehr Streifen zugleich verdrängen einander die Kacheln
     fn work(w: *World) void {
         while (!w.stop.load(.acquire)) {
             w.lock.lock();
             const waiting = w.ready.items.len;
-            const r = if (waiting < 4) w.todo.pop() else null;
-            if (r != null) _ = w.busy.fetchAdd(1, .monotonic);
-            const left = w.todo.items.len;
+            var raw: ?Raw = null;
+            var group: ?Group = null;
+            var r: ?[2]i32 = null;
+            if (waiting < 4) {
+                if (w.raw.items.len != 0) raw = w.raw.orderedRemove(0) else if (w.feeders < feeders_most and w.groups.items.len != 0) {
+                    group = w.groups.pop();
+                    w.feeders += 1;
+                } else r = w.todo.pop();
+            }
+            const left = w.todo.items.len + w.groups.items.len + w.raw.items.len + w.feeders;
+            const some = raw != null or group != null or r != null;
+            if (some) _ = w.busy.fetchAdd(1, .monotonic);
             w.lock.unlock();
-            const q = r orelse {
+            if (!some) {
                 if (left == 0) return;
-                rest(10);
+                rest(5);
                 continue;
-            };
+            }
             defer _ = w.busy.fetchSub(1, .monotonic);
-            const b = w.fetch(q) catch continue orelse continue; // eine kaputte Region fehlt eben
-            for (b.made.items) |m| {
-                var v: p.Section = undefined;
-                p.pyr_unpack_section(m.data.bytes.ptr, &v);
-                var last: u16 = 0;
-                for (v) |k| if (k != last) {
-                    last = k;
-                    if (k != p.unseen) b.used.set(k & (p.inner - 1));
-                };
-            }
-            b.used.unset(0);
-            if (!(w.kinds.learn(&b.used) catch false)) {
-                drop(b);
-                continue;
-            }
-            w.lock.lock();
-            defer w.lock.unlock();
-            w.ready.append(gpa, b) catch drop(b);
+            if (raw) |*q| {
+                defer q.deinit();
+                const b = w.finish(q) catch continue orelse continue;
+                w.offer(w.store(b, q.r, q.key));
+            } else if (group) |g| {
+                w.gather(g) catch {}; // was fehlt, fehlt eben
+                w.lock.lock();
+                w.feeders -= 1;
+                w.lock.unlock();
+            } else w.offer(w.fetch(r.?) catch continue orelse continue);
         }
+    }
+    /// Reicht eine fertige Region an den Faden mit der Grafikkarte
+    fn offer(w: *World, b: *Batch) void {
+        for (b.made.items) |m| {
+            var v: p.Section = undefined;
+            p.pyr_unpack_section(m.data.bytes.ptr, &v);
+            var last: u16 = 0;
+            for (v) |k| if (k != last) {
+                last = k;
+                if (k != p.unseen) b.used.set(k & (p.inner - 1));
+            };
+        }
+        b.used.unset(0);
+        if (!(w.kinds.learn(&b.used) catch false)) return drop(b);
+        w.lock.lock();
+        defer w.lock.unlock();
+        w.ready.append(gpa, b) catch drop(b);
+    }
+    /// Holt einen Streifen: was es schon gibt von der Platte, den Rest aus der Weltgenerierung
+    fn gather(w: *World, g: Group) !void {
+        var t = Taker{ .w = w, .s = try .create(gpa), .chunk = undefined };
+        defer t.s.destroy(gpa);
+        t.chunk = try gpa.create(regions.Chunk);
+        defer gpa.destroy(t.chunk);
+        defer for (&t.parts) |*q| if (q.raw) |*x| x.deinit();
+        for (&t.parts, 0..) |*q, i| if (g.mask >> @intCast(i) & 1 != 0) {
+            const r = [2]i32{ g.at[0] * 2 + @as(i32, @intCast(i & 1)), g.at[1] * 4 + @as(i32, @intCast(i >> 1)) };
+            var key: u64 = 0;
+            if (w.cache.on() and w.kinds.seed != 0) {
+                key = w.cache.key(w.folder, r);
+                if (try w.recall(r, key)) |b| {
+                    w.offer(b);
+                    continue;
+                }
+            }
+            q.* = .{ .r = r, .key = key, .left = 36 * 36 };
+        };
+        const f = w.source.blocks orelse return;
+        _ = f(w.source.handle, g.at[0] * 64 - 2, g.at[1] * 128 - 2, 68, 132, &t, Taker.need, Taker.sink);
     }
     /// Von der Platte, wenn sich seit dem letzten Mal nichts geändert hat, sonst gerechnet
     fn fetch(w: *World, r: [2]i32) !?*Batch {
-        if (!w.cache.on() or w.kinds.seed == 0) return w.region(r);
+        if (!w.cache.on() or w.kinds.seed == 0) return w.region(r, 0);
         const key = w.cache.key(w.folder, r);
         if (try w.recall(r, key)) |b| return b;
-        const b = try w.region(r) orelse return null;
-        // Liegt es auf der Platte, muss es nicht auch noch im Speicher liegen
+        return w.store(try w.region(r, key) orelse return null, r, key);
+    }
+    /// Liegt es auf der Platte, muss es nicht auch noch im Speicher liegen
+    fn store(w: *World, b: *Batch, r: [2]i32, key: u64) *Batch {
+        if (!w.cache.on() or w.kinds.seed == 0) return b;
         w.keep(b, r, key) catch return b;
         const x = (w.recall(r, key) catch null) orelse return b;
         drop(b);
@@ -678,176 +785,311 @@ const World = struct {
     const rim = 32; // so viel vom Nachbarn: genug für `reach`
     const reach = 24; // so weit dringt der Blick von außen seitlich in Höhlen
     const n_ = 512 + 2 * rim;
-    /// Nimmt entgegen, was die Weltgenerierung liefert
+    /// Verteilt Chunks auf die Regionen eines Streifens; jeder kommt genau einmal
     const Taker = struct {
         w: *World,
-        g: []u16,
-        there: []bool,
-        at: [2]i32,
-        any: bool = false,
+        s: *regions.Scratch,
+        chunk: *regions.Chunk,
+        parts: [8]struct { r: [2]i32 = .{ 0, 0 }, key: u64 = 0, left: u32 = 0, raw: ?Raw = null } = @splat(.{}),
         failed: bool = false,
-        fn index(t: *const Taker, x: i32, z: i32) usize {
-            return @intCast(x - t.at[0] + 36 * (z - t.at[1]));
-        }
         fn need(c: *anyopaque, x: i32, z: i32) callconv(.c) c_int {
             const t: *Taker = @ptrCast(@alignCast(c));
-            return @intFromBool(!t.there[t.index(x, z)]);
+            const wanted = for (&t.parts) |*q| {
+                if (q.left != 0 and @abs(2 * (x - q.r[0] * 32) - 31) < 36 and @abs(2 * (z - q.r[1] * 32) - 31) < 36) break true;
+            } else false;
+            if (!wanted or t.failed) return 0;
+            if (!(t.s.read(t.w.folder, x, z, &t.w.names, t.chunk) catch false)) return 1;
+            t.place(x, z, t.chunk, 0);
+            return 0;
         }
         fn sink(c: *anyopaque, x: i32, z: i32, blocks: *const regions.Chunk) callconv(.c) c_int {
             const t: *Taker = @ptrCast(@alignCast(c));
-            const k = t.index(x, z);
-            const cx = k % 36;
-            const cz = k / 36;
-            t.w.fill(t.g, cx, cz, blocks, t.w.source.floor) catch {
-                t.failed = true;
-                return 0;
-            };
-            t.there[k] = true;
-            t.any = t.any or (cx >= 2 and cx < 34 and cz >= 2 and cz < 34);
-            return @intFromBool(!t.w.stop.load(.monotonic));
+            t.place(x, z, blocks, t.w.source.floor);
+            return @intFromBool(!t.failed and !t.w.stop.load(.monotonic));
+        }
+        fn place(t: *Taker, x: i32, z: i32, blocks: *const regions.Chunk, floor: usize) void {
+            const w = t.w;
+            for (&t.parts) |*q| {
+                const cx = x - q.r[0] * 32 + 2;
+                const cz = z - q.r[1] * 32 + 2;
+                if (q.left == 0 or cx < 0 or cz < 0 or cx >= 36 or cz >= 36) continue;
+                if (q.raw == null) q.raw = Raw.init(q.r, q.key) catch return t.fail();
+                const raw = &q.raw.?;
+                w.fill(&raw.q, @intCast(cx), @intCast(cz), blocks, floor) catch return t.fail();
+                raw.there[@intCast(cx + 36 * cz)] = true;
+                q.left -= 1;
+                if (q.left != 0) continue;
+                // fertig: aufbereiten kann es ein anderer Faden
+                while (!w.stop.load(.monotonic)) {
+                    w.lock.lock();
+                    defer w.lock.unlock();
+                    if (w.raw.items.len < 2) {
+                        w.raw.append(gpa, raw.*) catch return t.fail();
+                        q.raw = null;
+                        break;
+                    }
+                    w.lock.unlock();
+                    rest(3);
+                    w.lock.lock();
+                }
+            }
+        }
+        fn fail(t: *Taker) void {
+            t.failed = true;
+        }
+    };
+    const lanes = 48; // 36 Chunks zu 16 Bit und an beiden Seiten leere, damit Schieben nie in die Nachbarzeile läuft
+    const Row = @Vector(lanes / 4, u64);
+    const Bits = []align(8) u16;
+    /// Eine Region samt Rand als Nummern und Bitmasken, Zeilen entlang x
+    const Patchwork = struct {
+        g: []u16, // x + n (y + tall z); unberührte Seiten sind Luft und kosten nichts
+        solid: Bits,
+        wet: Bits, // enthält Wasser
+        free: Bits, // vom Himmel her zu sehen
+        top: usize = 0, // ab hier ist alles Luft
+        const pages = std.heap.page_allocator;
+        fn init() !Patchwork {
+            const g = try pages.alloc(u16, n_ * n_ * tall);
+            errdefer pages.free(g);
+            // Große Seiten würden auch die Luft belegen
+            if (builtin.os.tag == .linux) _ = std.os.linux.madvise(@ptrCast(@alignCast(g.ptr)), g.len * 2, std.os.linux.MADV.NOHUGEPAGE);
+            const m = try pages.alignedAlloc(u16, .@"8", 3 * lanes * tall * n_);
+            const l = lanes * tall * n_;
+            return .{ .g = g, .solid = m[0..l], .wet = @alignCast(m[l .. 2 * l]), .free = @alignCast(m[2 * l ..]) };
+        }
+        fn deinit(q: *Patchwork) void {
+            pages.free(q.g);
+            pages.free(@as(Bits, q.solid.ptr[0 .. 3 * lanes * tall * n_]));
+        }
+        inline fn lane(cx: usize, y: usize, z: usize) usize {
+            return 4 + cx + lanes * (y + tall * z);
+        }
+        const Line = [lanes / 4]u64; // ein Vektor wäre im Speicher länger als sein Inhalt
+        inline fn row(m: Bits, y: usize, z: usize) Row {
+            return @as(*const Line, @ptrCast(@alignCast(m[lanes * (y + tall * z) ..].ptr))).*;
+        }
+        inline fn put(m: Bits, y: usize, z: usize, r: Row) void {
+            @as(*Line, @ptrCast(@alignCast(m[lanes * (y + tall * z) ..].ptr))).* = r;
+        }
+        /// was vom Himmel her zu sehen ist, auf Wunsch ohne Wasser
+        inline fn near(q: *const Patchwork, dry: bool, y: usize, z: usize) Row {
+            const f = row(q.free, y, z);
+            return if (dry) f & ~row(q.wet, y, z) else f;
+        }
+        /// die Nachbarn links und rechts
+        inline fn beside(r: Row) Row {
+            const zero: Row = @splat(0);
+            const one: @Vector(lanes / 4, u6) = @splat(1);
+            const all: @Vector(lanes / 4, u6) = @splat(63);
+            return r << one | r >> one | std.simd.shiftElementsRight(r, 1, zero[0]) >> all | std.simd.shiftElementsLeft(r, 1, zero[0]) << all;
         }
     };
     /// Trägt einen Chunk ins Feld einer Region ein, `floor` Schichten höher
-    fn fill(w: *World, g: []u16, cx: usize, cz: usize, chunk: *const regions.Chunk, floor: usize) !void {
+    fn fill(w: *World, q: *Patchwork, cx: usize, cz: usize, chunk: *const regions.Chunk, floor: usize) !void {
         for (0..tall - floor) |y| {
-            const row: @Vector(256, u16) = chunk[256 * y ..][0..256].*;
-            if (@reduce(.Or, row) == 0) continue; // Luft steht schon da
-            for (0..16) |j| for (0..16) |i| {
-                const k = i + 16 * (j + 16 * y);
-                const q = w.states[@min(w.states.len - 1, chunk[k])];
-                const over = k + 256 < chunk.len and w.states[@min(w.states.len - 1, chunk[k + 256])].liquid != 0;
-                g[cx * 16 + i + n_ * (y + floor + tall * (cz * 16 + j))] = try w.kinds.number(if (over) q.full else q.form);
+            const layer: @Vector(256, u16) = chunk[256 * y ..][0..256].*;
+            if (@reduce(.Or, layer) == 0) continue; // Luft steht schon da
+            q.top = @max(q.top, y + floor + 1);
+            for (0..16) |j| {
+                const from = 16 * (j + 16 * y);
+                const cells = chunk[from..][0..16];
+                const line: @Vector(16, u16) = cells.*;
+                const z = cz * 16 + j;
+                const to = q.g[cx * 16 + n_ * (y + floor + tall * z) ..][0..16];
+                const at = Patchwork.lane(cx, y + floor, z);
+                const first = try w.quickly(line[0]);
+                if (!first.liquid and @reduce(.And, line == @as(@Vector(16, u16), @splat(line[0])))) {
+                    if (line[0] == 0) continue;
+                    to.* = @splat(first.k);
+                    q.solid[at] = if (first.solid) 0xffff else 0;
+                    q.wet[at] = if (first.wet) 0xffff else 0;
+                    continue;
+                }
+                var full: u16 = 0;
+                var damp: u16 = 0;
+                for (to, 0..) |*o, i| {
+                    var v = try w.quickly(cells[i]);
+                    if (v.liquid and from + i + 256 < chunk.len and (try w.quickly(chunk[from + i + 256])).liquid) {
+                        v.k = try w.kinds.number(w.states[@min(w.states.len - 1, cells[i])].full);
+                        v.solid = w.kinds.solid[v.k];
+                        v.wet = w.kinds.parts[v.k] & 2 != 0;
+                    }
+                    o.* = v.k;
+                    full |= @as(u16, @intFromBool(v.solid)) << @intCast(i);
+                    damp |= @as(u16, @intFromBool(v.wet)) << @intCast(i);
+                }
+                q.solid[at] = full;
+                q.wet[at] = damp;
+            }
+        }
+    }
+    const Quick = packed struct(u32) { k: u16, solid: bool, wet: bool, liquid: bool, known: bool = true, pad: u12 = 0 };
+    inline fn quickly(w: *World, state: u16) !Quick {
+        const i = @min(w.quick.len - 1, state);
+        const e = @atomicLoad(u32, &w.quick[i], .monotonic);
+        if (e != 0) return @bitCast(e);
+        const k = try w.kinds.number(w.states[i].form);
+        const v = Quick{ .k = k, .solid = w.kinds.solid[k], .wet = w.kinds.parts[k] & 2 != 0, .liquid = w.states[i].liquid != 0 };
+        @atomicStore(u32, &w.quick[i], @bitCast(v), .monotonic);
+        return v;
+    }
+    /// Wohin man von außen sieht: vom freien Himmel aus `reach` Schritte durch alles, was nicht voll ist
+    fn flood(w: *World, q: *Patchwork, there: []const bool, high: usize) void {
+        if (w.roof) { // unter einer Decke gibt es kein Draußen: alles Freie zählt
+            for (0..n_) |z| for (0..high) |y| {
+                Patchwork.put(q.free, y, z, ~Patchwork.row(q.solid, y, z));
             };
+            return;
+        }
+        for (0..36) |cz| for (0..36) |cx| {
+            if (!there[cx + 36 * cz]) continue; // was es nicht gibt, ist kein Himmel
+            for (cz * 16..cz * 16 + 16) |z| {
+                var sky_: u16 = 0xffff;
+                var y = high;
+                while (y != 0 and sky_ != 0) {
+                    y -= 1;
+                    const at = Patchwork.lane(cx, y, z);
+                    sky_ &= ~q.solid[at];
+                    q.free[at] = sky_;
+                }
+            }
+        };
+        const edge_: Row = @bitCast(@as([4]u16, @splat(0)) ++ @as([36]u16, @splat(0xffff)) ++ @as([8]u16, @splat(0)));
+        const zero: Row = @splat(0);
+        for (0..reach) |_| {
+            var before: [tall]Row = @splat(zero); // die vorige Scheibe vor diesem Schritt
+            var any = zero;
+            for (0..n_) |z| {
+                var under = zero;
+                for (0..high) |y| {
+                    const was = Patchwork.row(q.free, y, z);
+                    const near = Patchwork.beside(was) | under | before[y] | (if (y + 1 < high) Patchwork.row(q.free, y + 1, z) else zero) | (if (z + 1 < n_) Patchwork.row(q.free, y, z + 1) else zero);
+                    const next = was | (near & ~Patchwork.row(q.solid, y, z) & edge_);
+                    any |= next ^ was;
+                    Patchwork.put(q.free, y, z, next);
+                    under = was;
+                    before[y] = was;
+                }
+            }
+            if (@reduce(.Or, any) == 0) break;
         }
     }
     /// Eine Region: was man sehen kann. Weg bleibt, was auf allen Seiten an Volles stößt, und Höhlen ohne Licht
-    fn region(w: *World, r: [2]i32) !?*Batch {
-        const n = n_;
+    fn region(w: *World, r: [2]i32, key: u64) !?*Batch {
         const s = try regions.Scratch.create(gpa);
         defer s.destroy(gpa);
         const chunk = try gpa.create(regions.Chunk);
         defer gpa.destroy(chunk);
-        const g = try gpa.alloc(u16, n * n * tall); // x + n (y + tall z)
-        defer gpa.free(g);
-        @memset(g, 0);
-        const there = try gpa.alloc(bool, 36 * 36);
-        defer gpa.free(there);
-        var any = false;
+        var raw = try Raw.init(r, key);
+        defer raw.deinit();
         for (0..36) |cz| for (0..36) |cx| {
             if (w.stop.load(.monotonic)) return null;
             const x = r[0] * 32 + @as(i32, @intCast(cx)) - 2;
             const z = r[1] * 32 + @as(i32, @intCast(cz)) - 2;
-            const ok = s.read(w.folder, x, z, &w.names, chunk) catch false;
-            there[cx + 36 * cz] = ok;
-            if (!ok) continue;
-            any = any or (cx >= 2 and cx < 34 and cz >= 2 and cz < 34);
-            try w.fill(g, cx, cz, chunk, 0);
+            if (!(s.read(w.folder, x, z, &w.names, chunk) catch false)) continue;
+            raw.there[cx + 36 * cz] = true;
+            try w.fill(&raw.q, cx, cz, chunk, 0);
         };
-        if (w.source.blocks) |f| {
-            var t = Taker{ .w = w, .g = g, .there = there, .at = .{ r[0] * 32 - 2, r[1] * 32 - 2 } };
-            _ = f(w.source.handle, t.at[0], t.at[1], 36, 36, &t, Taker.need, Taker.sink);
-            if (t.failed) return error.OutOfMemory;
-            if (w.stop.load(.monotonic)) return null;
-            any = any or t.any;
-        }
+        return w.finish(&raw);
+    }
+    fn finish(w: *World, raw: *Raw) !?*Batch {
+        const q = &raw.q;
+        const there = raw.there;
+        const r = raw.r;
+        const any = for (0..32) |z| {
+            if (std.mem.indexOfScalar(bool, there[2 + 36 * (z + 2) ..][0..32], true) != null) break true;
+        } else false;
         if (!any) return null;
-        const solid = w.kinds.solid;
-        const parts = w.kinds.parts;
-        const far = try gpa.alloc(u8, g.len); // Schritte bis zum freien Himmel; 255: zu weit
-        defer gpa.free(far);
-        // Unter einer Decke gibt es kein Draußen: alles Freie zählt
-        @memset(far, if (w.roof) 0 else 255);
-        if (!w.roof) for (0..n) |z| for (0..n) |x| {
-            if (!there[x / 16 + 36 * (z / 16)]) continue; // was es nicht gibt, ist kein Himmel
-            var y: usize = tall;
-            while (y != 0 and !solid[g[x + n * (y - 1 + tall * z)]]) {
-                y -= 1;
-                far[x + n * (y + tall * z)] = 0;
-            }
-        };
-        var queue: std.ArrayList(u32) = .empty;
-        defer queue.deinit(gpa);
-        if (!w.roof) for (far, 0..) |d, at| if (d == 0) for (around(at)) |o| if (o != none and far[o] != 0) {
-            try queue.append(gpa, @intCast(at));
-            break;
-        };
-        var head: usize = 0;
-        while (head < queue.items.len) : (head += 1) {
-            const at = queue.items[head];
-            if (far[at] == reach) break;
-            for (around(at)) |o| if (o != none and far[o] == 255 and !solid[g[o]]) {
-                far[o] = far[at] + 1;
-                try queue.append(gpa, @intCast(o));
-            };
-        }
+        const high = @min(tall, q.top + 1); // eine Schicht Himmel darüber genügt
+        w.flood(q, there, high);
         const b = try gpa.create(Batch);
         b.* = .{};
         errdefer drop(b);
-        for (0..32) |sz| for (0..32) |sx| {
-            if (!there[sx + 2 + 36 * (sz + 2)]) continue;
-            const cx = r[0] * 32 + @as(i32, @intCast(sx));
-            const cz = r[1] * 32 + @as(i32, @intCast(sz));
-            for (0..layers) |sy| {
-                var v: p.Section = undefined;
-                for (0..16) |z| for (0..16) |y| for (0..16) |x| {
-                    const at = rim + sx * 16 + x + n * (sy * 16 + y + tall * (rim + sz * 16 + z));
-                    const k = g[at];
-                    const o = &v[x + 16 * (y + 16 * z)];
-                    o.* = 0;
-                    if (k == 0) continue;
-                    o.* = p.unseen;
-                    if (!solid[k] and far[at] == 255) continue;
-                    const wet = parts[k] == 2;
-                    if (wet) o.* = k | p.inner;
-                    for (around(at), 0..) |q, side| {
-                        if (q == none) {
-                            if (side == 3) o.* = k; // Himmel
-                            continue;
-                        }
-                        const m = g[q];
-                        if (solid[m] or far[q] == 255 or (wet and parts[m] & 2 != 0)) continue;
-                        o.* = k;
-                        break;
+        const seen = try gpa.alloc([2][lanes]u16, 16 * tall); // davor liegt Freies; Freies außer Wasser
+        defer gpa.free(seen);
+        for (0..32) |sz| {
+            for (0..16) |j| {
+                const z = rim + sz * 16 + j;
+                for (0..high) |y| {
+                    var near: [2]Row = undefined;
+                    inline for (&near, 0..) |*o, k| {
+                        o.* = Patchwork.beside(q.near(k == 1, y, z)) | q.near(k == 1, y, z - 1) | q.near(k == 1, y, z + 1);
+                        if (y > 0) o.* |= q.near(k == 1, y - 1, z);
+                        o.* |= if (y + 1 < tall) (if (y + 1 < high) q.near(k == 1, y + 1, z) else @as(Row, @splat(0))) else @as(Row, @splat(~@as(u64, 0))); // oben ist Himmel
                     }
-                    if (o.* != k) continue;
-                    if (w.kinds.liquids[k].level != 0) {
-                        var here: [9]u16 = undefined;
-                        var over: [9]u16 = @splat(0);
-                        for (&here, &over, 0..) |*e, *f, m| { // der Rand ist breiter als eins
-                            const u = at - n * tall - 1 + m % 3 + n * tall * (m / 3);
-                            e.* = g[u];
-                            if (at / n % tall + 1 < tall) f.* = g[u + n];
-                        }
-                        o.* = try w.kinds.slope(&here, &over);
-                    }
-                    if (w.kinds.lamps[k].light > 0) {
-                        const e = try b.lamps.getOrPut(gpa, .{ cx, cz });
-                        if (!e.found_existing) e.value_ptr.* = .empty;
-                        // Lavaseen: einige genügen
-                        const l = w.lamp(k, .{ cx * 16 + @as(i32, @intCast(x)), @intCast(sy * 16 + y), cz * 16 + @as(i32, @intCast(z)) });
-                        if (w.kinds.liquids[k].level == 0 or (x * 7 + z * 3) % 7 == 0) try e.value_ptr.append(gpa, l);
-                    }
-                };
-                var room: [p.section_bytes]u8 align(8) = undefined;
-                const len = p.pyr_pack_section(parts.ptr, @intCast(parts.len - 1), &v, &room);
-                if (len == 0) continue;
-                const x = try Data.copy(gpa, room[0..len]);
-                b.made.append(gpa, .{ .at = .{ cx, @intCast(sy), cz }, .data = x }) catch |e| {
-                    x.free(gpa);
-                    return e;
-                };
+                    for (&seen[y + tall * j], near) |*o, e| o.* = @bitCast(@as(Patchwork.Line, e));
+                }
             }
-        };
+            for (0..32) |sx| {
+                if (!there[sx + 2 + 36 * (sz + 2)]) continue;
+                for (0..std.math.divCeil(usize, high, 16) catch unreachable) |sy| try w.part(q, b, r, seen, sx, sy, sz, @min(16, high - sy * 16));
+            }
+        }
         return b;
     }
-    const none = std.math.maxInt(usize);
-    /// Nachbarn: -x +x -y +y -z +z
-    fn around(at: usize) [6]usize {
+    /// Ein Abschnitt von 16³
+    fn part(w: *World, q: *const Patchwork, b: *Batch, r: [2]i32, seen: []const [2][lanes]u16, sx: usize, sy: usize, sz: usize, rows: usize) !void {
+        const parts = w.kinds.parts;
         const n = n_;
-        const x = at % n;
-        const y = at / n % tall;
-        const z = at / n / tall;
-        return .{ if (x > 0) at - 1 else none, if (x + 1 < n) at + 1 else none, if (y > 0) at - n else none, if (y + 1 < tall) at + n else none, if (z > 0) at - n * tall else none, if (z + 1 < n) at + n * tall else none };
+        const cx = r[0] * 32 + @as(i32, @intCast(sx));
+        const cz = r[1] * 32 + @as(i32, @intCast(sz));
+        const Line = @Vector(16, u16);
+        const Mask = @Vector(16, bool);
+        var v: p.Section = @splat(0);
+        for (0..16) |z| for (0..rows) |y| {
+            const from = rim + sx * 16 + n * (sy * 16 + y + tall * (rim + sz * 16 + z));
+            const cells = q.g[from..][0..16];
+            const line: Line = cells.*;
+            const block: u16 = @bitCast(line != @as(Line, @splat(0)));
+            if (block == 0) continue;
+            const lane = Patchwork.lane(sx + 2, sy * 16 + y, rim + sz * 16 + z);
+            const near = &seen[sy * 16 + y + tall * z];
+            const may = block & (q.solid[lane] | q.free[lane]);
+            var bare = may & near[0][4 + sx + 2];
+            const out = v[16 * (y + 16 * z) ..][0..16];
+            var o: [16]u16 = @select(u16, line != @as(Line, @splat(0)), @as(Line, @splat(p.unseen)), @as(Line, @splat(0)));
+            var damp = may & q.wet[lane];
+            while (damp != 0) : (damp &= damp - 1) {
+                const x: u4 = @intCast(@ctz(damp));
+                const bit = @as(u16, 1) << x;
+                if (parts[cells[x]] != 2) continue;
+                o[x] = cells[x] | p.inner;
+                bare = (bare & ~bit) | (near[1][4 + sx + 2] & bit);
+            }
+            out.* = @select(u16, @as(Mask, @bitCast(bare)), line, @as(Line, o));
+            while (bare != 0) : (bare &= bare - 1) {
+                const x: usize = @ctz(bare);
+                const k = cells[x];
+                const liquid = w.kinds.liquids[k].level != 0;
+                if (liquid) {
+                    const at = from + x;
+                    var here: [9]u16 = undefined;
+                    var over: [9]u16 = @splat(0);
+                    for (&here, &over, 0..) |*e, *f, m| { // der Rand ist breiter als eins
+                        const u = at - n * tall - 1 + m % 3 + n * tall * (m / 3);
+                        e.* = q.g[u];
+                        if (sy * 16 + y + 1 < tall) f.* = q.g[u + n];
+                    }
+                    out[x] = try w.kinds.slope(&here, &over);
+                }
+                if (w.kinds.lamps[k].light > 0) {
+                    const e = try b.lamps.getOrPut(gpa, .{ cx, cz });
+                    if (!e.found_existing) e.value_ptr.* = .empty;
+                    // Lavaseen: einige genügen
+                    const l = w.lamp(k, .{ cx * 16 + @as(i32, @intCast(x)), @intCast(sy * 16 + y), cz * 16 + @as(i32, @intCast(z)) });
+                    if (!liquid or (x * 7 + z * 3) % 7 == 0) try e.value_ptr.append(gpa, l);
+                }
+            }
+        };
+        var room: [p.section_bytes]u8 align(8) = undefined;
+        const len = p.pyr_pack_section(parts.ptr, @intCast(parts.len - 1), &v, &room);
+        if (len == 0) return;
+        const x = try Data.copy(gpa, room[0..len]);
+        b.made.append(gpa, .{ .at = .{ cx, @intCast(sy), cz }, .data = x }) catch |e| {
+            x.free(gpa);
+            return e;
+        };
     }
     /// Nimmt Fertiges aus der Ferne an; geladene Chunks wissen es besser
     fn receive(w: *World) !bool {
@@ -1093,7 +1335,7 @@ const World = struct {
         w.lock.lock();
         defer w.lock.unlock();
         w.stats.from_disk = w.cache.hits.load(.monotonic);
-        w.stats.regions_left = @intCast(w.todo.items.len + w.ready.items.len + w.busy.load(.monotonic));
+        w.stats.regions_left = @intCast(w.todo.items.len + w.raw.items.len + 8 * w.groups.items.len + w.ready.items.len + w.busy.load(.monotonic));
     }
 };
 
@@ -1132,12 +1374,12 @@ export fn pmc_enter(folder: [*]const u8, folder_len: usize, cache: [*]const u8, 
     const w = world orelse return 1;
     return done(w.enter(folder[0..folder_len], cache[0..cache_len], roof != 0, haze));
 }
-/// Anderes Licht von überall, nur in Dimensionen ohne Himmel
 /// Weltgenerierung für Chunks, die es noch nicht gibt; `blocks` 0: keine. Gilt bis zum nächsten Aufruf
 export fn pmc_source(blocks: u64, handle: i64, mark: u64, floor: c_int) c_int {
     const w = world orelse return 1;
     return done(w.feed(.{ .blocks = @ptrFromInt(@as(usize, @intCast(blocks))), .handle = handle, .floor = @intCast(std.math.clamp(floor, 0, tall)) }, mark));
 }
+/// Anderes Licht von überall, nur in Dimensionen ohne Himmel
 export fn pmc_haze(r: f32, g: f32, b: f32) c_int {
     const w = world orelse return 1;
     return if (w.haze == null) 0 else done(w.glow(.{ r, g, b }));

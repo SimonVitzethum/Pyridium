@@ -12,6 +12,7 @@ import org.joml.Vector3f;
 import org.joml.Vector4f;
 import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
+import simon.pyridgen.Source;
 import simon.pyridium.client.backend.PydTexture;
 import simon.pyridium.client.gpu.Native;
 import simon.pyridium.client.gpu.WorldNative;
@@ -56,6 +57,7 @@ public final class PyritWorld {
 		Weather.reset();
 		entered = ready = failed = false;
 		if (next == null && created) try {
+			far(Minecraft.getInstance(), true);
 			WorldNative.enter("", "", false, null);
 		} catch (RuntimeException e) {
 			LOGGER.warn("Pyridium: {}", e.toString());
@@ -63,6 +65,20 @@ public final class PyritWorld {
 	}
 
 	private static float[] haze;
+	private static long source;
+
+	/** Was noch niemand betreten hat, kommt in der Ferne direkt aus der Weltgenerierung */
+	private static void far(Minecraft mc, boolean leave) {
+		String name = leave || !mc.hasSingleplayerServer() ? null : mc.level.dimension().identifier().toString();
+		long now = name == null ? 0 : Source.handle(name);
+		if (now == source) return;
+		if (now == 0) WorldNative.source(0, 0, 0, 0);
+		else {
+			WorldNative.source(Source.blocks(), now, Source.mark(name), mc.level.getMinY() + 64);
+			LOGGER.info("Pyridium: Fernsicht aus Pyridgen");
+		}
+		source = now;
+	}
 
 	/** Kein Himmel: Licht in der Farbe des Nebels von überall */
 	private static float[] haze(Vector4f fog) {
@@ -79,6 +95,7 @@ public final class PyritWorld {
 			EntityScene.reset();
 			ParticleScene.reset();
 			created = entered = false;
+			source = 0;
 			WorldNative.destroy();
 			SectionSync.again(mc.level);
 		}
@@ -88,6 +105,7 @@ public final class PyritWorld {
 			created = true;
 		}
 		if (!entered) {
+			far(mc, true);
 			ChunkStore.Places places = ChunkStore.enter(mc.level);
 			DimensionType type = mc.level.dimensionType();
 			haze = type.skybox() != DimensionType.Skybox.OVERWORLD ? haze(fog) : null;
@@ -103,6 +121,7 @@ public final class PyritWorld {
 				WorldNative.haze(now[0], now[1], now[2]);
 			}
 		}
+		far(mc, false);
 		WorldNative.resize(width, height);
 	}
 

@@ -80,7 +80,7 @@ public final class Probe implements ClientModInitializer {
 	}
 
 	private void tick(MinecraftServer s) throws Exception {
-		if (s.getPlayerList().getPlayers().isEmpty()) return;
+		if (s.getPlayerList().getPlayers().isEmpty() || System.getProperty("pyridium.testCommands") != null) return; // dann nur die neue Welt
 		ServerPlayer p = s.getPlayerList().getPlayers().get(0);
 		if (!listed) {
 			listed = true;

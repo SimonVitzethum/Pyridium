@@ -6,13 +6,16 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.SharedConstants;
@@ -48,7 +51,9 @@ public final class Source {
 	/** Platz für unfertige Kacheln, ein Viertel des Freien, höchstens so viel */
 	private static final long MOST = Long.getLong("pyridgen.mib", 1300) << 20;
 	/** Läuft in dieser Dimension eines Einzelspielers, damit der Client die Ferne daraus nehmen kann */
-	private static final Map<String, Source> OPEN = new ConcurrentHashMap<>();
+	/** Hoch, wenn aus den gleichen Daten andere Blöcke werden: verwirft, was Pyridium davon gespeichert hat */
+	private static final int VERSION = 1;
+	private static final Map<String, Source> ALL = new ConcurrentHashMap<>();
 
 	private enum State { NEW, OPEN, OFF }
 
@@ -58,18 +63,29 @@ public final class Source {
 	private final Map<String, int[]> starts = new ConcurrentHashMap<>();
 	private Map<String, ListTag> contents = Map.of();
 	private volatile State state = State.NEW;
-	private volatile long handle;
+	private volatile long handle, mark;
+	private final AtomicBoolean asked = new AtomicBoolean();
 	private Thread listener;
 
 	public Source(ServerLevel level, NoiseBasedChunkGenerator generator) {
 		this.level = level;
 		this.generator = generator;
+		ALL.put(level.dimension().identifier().toString(), this);
 	}
 
-	/** Dienst dieser Dimension; 0: keiner. Für Pyridium */
+	/** Dienst dieser Dimension; 0: keiner oder noch nicht bereit, dann geht er im Hintergrund auf. Für Pyridium */
 	public static long handle(String dimension) {
-		Source s = OPEN.get(dimension);
-		return s == null || !s.ready() ? 0 : s.handle;
+		Source s = ALL.get(dimension);
+		if (s == null) return 0;
+		if (s.state == State.OPEN) return s.handle;
+		if (s.state == State.NEW && s.asked.compareAndSet(false, true)) Util.backgroundExecutor().forName("pyridgen").execute(s::ready);
+		return 0;
+	}
+
+	/** Steht für alles, wovon die Blöcke dieser Dimension abhängen */
+	public static long mark(String dimension) {
+		Source s = ALL.get(dimension);
+		return s == null ? 0 : s.mark;
 	}
 
 	/** Adresse der Funktion, die Blöcke liefert: pg_blocks in dienst.zig */
@@ -99,11 +115,11 @@ public final class Source {
 			boolean structures = level.getServer().getWorldGenSettings().options().generateStructures();
 			long free = freeMemory();
 			handle = Zig.open(own, pack, level.getSeed(), structures, level.getSectionsCount(), THREADS, Math.min(MOST, Math.max(400L << 20, free / 4)));
+			mark = UUID.nameUUIDFromBytes((pack.getFileName() + " " + recorded.getFileName() + " " + level.getSeed() + " " + structures + " " + Boolean.getBoolean("pyridgen.exact") + " " + VERSION).getBytes(StandardCharsets.UTF_8)).getMostSignificantBits();
 			listener = new Thread(this::listen, "Pyridgen " + dimension);
 			listener.setDaemon(true);
 			listener.start();
 			to = State.OPEN;
-			OPEN.put(dimension, this);
 			Pyridgen.LOGGER.info("Pyridgen: {} kommt aus Zig, bereit nach {} ms", dimension, (System.nanoTime() - t) / 1_000_000);
 		} catch (Exception | LinkageError e) {
 			Pyridgen.LOGGER.warn("Pyridgen: {} erzeugt Minecraft selbst ({})", dimension, e.toString(), Boolean.getBoolean("pyridgen.debug") ? e : null);
@@ -138,7 +154,7 @@ public final class Source {
 	}
 
 	public synchronized void close() {
-		OPEN.remove(level.dimension().identifier().toString(), this);
+		ALL.remove(level.dimension().identifier().toString(), this);
 		State was = state;
 		state = State.OFF;
 		if (was == State.OPEN) Zig.close(handle);

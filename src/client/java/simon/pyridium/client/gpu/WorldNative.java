@@ -18,7 +18,7 @@ public final class WorldNative {
 	private static final ValueLayout.OfInt I = ValueLayout.JAVA_INT;
 	private static final ValueLayout.OfLong L = ValueLayout.JAVA_LONG;
 	private static SymbolLookup lib;
-	private static MethodHandle error, create, destroy, resize, scale, haze, order, enter, section, leave, frame, image, stats, mesh, freeMesh, crowdRoom, dropCrowd, clearCrowd, pose, showCrowd, particles, sprite, pictureBytes, press, addPicture, showPicture;
+	private static MethodHandle error, create, destroy, resize, scale, source, haze, order, enter, section, leave, frame, image, stats, mesh, freeMesh, crowdRoom, dropCrowd, clearCrowd, pose, showCrowd, particles, sprite, pictureBytes, press, addPicture, showPicture;
 
 	private WorldNative() {
 	}
@@ -30,6 +30,7 @@ public final class WorldNative {
 		create = fn("pmc_create", FunctionDescriptor.of(I, I, I, L));
 		destroy = fn("pmc_destroy", FunctionDescriptor.ofVoid());
 		resize = fn("pmc_resize", FunctionDescriptor.of(I, I, I));
+		source = fn("pmc_source", FunctionDescriptor.of(I, L, L, L, I));
 		haze = fn("pmc_haze", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT));
 		scale = fn("pmc_scale", FunctionDescriptor.of(I, ValueLayout.JAVA_FLOAT));
 		order = fn("pmc_order", FunctionDescriptor.of(I, L));
@@ -142,6 +143,13 @@ public final class WorldNative {
 	}
 
 	/** Licht von überall in Dimensionen ohne Himmel */
+	/** Weltgenerierung für Chunks, die es noch nicht gibt. blocks 0: keine; floor: Schichten zwischen -64 und ihrem Boden */
+	public static void source(long blocks, long handle, long mark, int floor) {
+		try {
+			check((int)source.invokeExact(blocks, handle, mark, floor), "Fernsicht");
+		} catch (Throwable t) { throw wrap(t); }
+	}
+
 	public static void haze(float r, float g, float b) {
 		try {
 			check((int)haze.invokeExact(r, g, b), "Licht");

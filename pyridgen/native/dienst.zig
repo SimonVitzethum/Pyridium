@@ -481,12 +481,21 @@ pub const Service = struct {
 
     pub fn blocks(s: *Service, cx: i32, cz: i32, nx: u32, nz: u32, ctx: *anyopaque, need: Need, sink: Sink) bool {
         const Hold = struct { e: *Epoch, x: i32, z: i32, m: u64 };
-        var l: std.ArrayList(Hold) = .empty;
-        defer l.deinit(gpa);
-        var tz = @divFloor(cz, N);
-        while (tz * N < cz + @as(i32, @intCast(nz))) : (tz += 1) {
-            var tx = @divFloor(cx, N);
-            while (tx * N < cx + @as(i32, @intCast(nx))) : (tx += 1) {
+        const x0 = @divFloor(cx, N);
+        const z0 = @divFloor(cz, N);
+        const wide_: usize = @intCast(@divFloor(cx + @as(i32, @intCast(nx)) - 1, N) - x0 + 1);
+        const long: usize = @intCast(@divFloor(cz + @as(i32, @intCast(nz)) - 1, N) - z0 + 1);
+        // Zeile für Zeile und nur wenig im Voraus, sonst hielte eine große Fläche alles auf einmal fest
+        var ring: [32]Hold = undefined;
+        const ahead = @min(ring.len, wide_ + 4);
+        var from: usize = 0;
+        var to: usize = 0;
+        var next_: usize = 0;
+        var ok = true;
+        while (true) {
+            while (ok and to - from < ahead and next_ < wide_ * long) : (next_ += 1) {
+                const tx = x0 + @as(i32, @intCast(next_ % wide_));
+                const tz = z0 + @as(i32, @intCast(next_ / wide_));
                 var m: u64 = 0;
                 for (0..N * N) |i| {
                     const x = tx * N + @as(i32, @intCast(i % N));
@@ -494,11 +503,13 @@ pub const Service = struct {
                     if (x < cx or z < cz or x >= cx + @as(i32, @intCast(nx)) or z >= cz + @as(i32, @intCast(nz))) continue;
                     if (need(ctx, x, z) != 0) m |= @as(u64, 1) << @intCast(i);
                 }
-                if (m != 0) l.append(gpa, .{ .e = s.hold(tx, tz), .x = tx, .z = tz, .m = m }) catch return false;
+                if (m == 0) continue;
+                ring[to % ring.len] = .{ .e = s.hold(tx, tz), .x = tx, .z = tz, .m = m };
+                to += 1;
             }
-        }
-        var ok = true;
-        for (l.items) |q| {
+            if (from == to) return ok;
+            const q = ring[from % ring.len];
+            from += 1;
             defer s.release(q.e, q.x, q.z);
             if (!ok) continue;
             const t = s.wait(q.e, q.x, q.z) orelse {
@@ -509,7 +520,6 @@ pub const Service = struct {
                 ok = sink(ctx, q.x * N + @as(i32, @intCast(i % N)), q.z * N + @as(i32, @intCast(i / N)), @ptrCast(&c.blk)) != 0;
             };
         }
-        return ok;
     }
     // -------------------------------------------------------- Arbeit
     fn run(s: *Service, own: *Own) void {
