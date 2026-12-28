@@ -78,6 +78,11 @@ public final class RendererTestFixture {
 				mc.options.setCameraType(net.minecraft.client.CameraType.valueOf(command.substring(6)));
 				continue;
 			}
+			if (command.startsWith("lan ")) { // für einen zweiten Client auf diesem Rechner, ohne Anmeldung
+				server.setUsesAuthentication(false);
+				LOGGER.info("Pyridium: Test: offen {}", server.publishServer(net.minecraft.server.MinecraftServer.MultiplayerScope.LAN, true, Integer.parseInt(command.substring(4))));
+				continue;
+			}
 			if (command.startsWith("fern ")) { // Fernsicht in Chunks
 				simon.pyridium.client.Settings.far(Integer.parseInt(command.substring(5)));
 				continue;

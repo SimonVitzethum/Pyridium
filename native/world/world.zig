@@ -31,6 +31,8 @@ const live_step = 256;
 const far_step = 384;
 /// Dunst je Block, wenn man so weit sieht, wie das Feld reicht
 const clear_air = 0.00042;
+/// So viele Blöcke, bevor sie in Sicht kommt, wird eine Region bei kurzer Sicht geholt
+const ahead = 512;
 /// PYR_RESET
 const forget = 2;
 /// So viel Grafikspeicher bleibt frei für das Spiel und die Texturen anderer
@@ -88,6 +90,7 @@ const Lock = struct {
 
 const Column = struct {
     sections: [layers]?*[4096]u16 = @splat(null), // Zellen, x + 16 (z + 16 y); null: Luft
+    got: std.StaticBitSet(layers) = .empty, // schon übergeben; bis dahin gilt, was vorher dort zu sehen war
 };
 const Made = Cache.Made;
 /// Wer Chunks liefert, die es auf der Platte noch nicht gibt: pg_blocks aus Pyridgen
@@ -166,6 +169,12 @@ const World = struct {
     at: [3]f64 = @splat(0), // das Auge im letzten Bild
     landed: u32 = 0, // Bilder, seit alles da ist
     wide: Rings = .{}, // weiter als das Feld
+    sight: i64 = 1 << 18, // so weit soll man sehen, in Blöcken; 0: nur, was das Spiel selbst geladen hat
+    holed: std.AutoHashMapUnmanaged([2]i32, void) = .empty, // davon zeigt das Feld erst einen Teil
+    asked: std.AutoHashMapUnmanaged([2]i32, void) = .empty, // Regionen, die seit `halt` gesucht werden
+    sought: [2]f64 = @splat(0), // dort stand die Kamera dabei
+    trim: bool = false, // das Feld hält mehr, als man noch sehen soll
+    stand: bool = false, // ohne Ferne: die Ringe bleiben, bis die Chunks des Spiels wieder im Feld sind
     mist: f32 = clear_air, // Dunst, der gerade gilt
     veiled: [2]i32 = .{ 0, 0 }, // Region der Kamera, als Ring 0 zuletzt angepasst wurde
     narrow: bool = false, // die Ringe sind neu auszurichten, sobald die Umgebung steht
@@ -202,6 +211,8 @@ const World = struct {
         w.todo.deinit(gpa);
         w.look.deinit(gpa);
         w.came.deinit(gpa);
+        w.asked.deinit(gpa);
+        w.holed.deinit(gpa);
         w.aged.deinit(gpa);
         w.groups.deinit(gpa);
         w.raw.deinit(gpa);
@@ -267,7 +278,7 @@ const World = struct {
         w.unveiled = true;
         w.narrow = false;
         const land = w.source.land orelse return w.wide.halt();
-        if (w.roof or !w.opened) return w.wide.clear(w.ctx);
+        if (w.roof or !w.opened or w.sight == 0 and !w.stand) return w.wide.clear(w.ctx);
         const L = struct {
             fn cell(c: *anyopaque, state: u16) anyerror!u16 {
                 const q: *World = @ptrCast(@alignCast(c));
@@ -279,7 +290,7 @@ const World = struct {
     const Known = struct {
         w: *const World,
         pub fn has(k: @This(), r: [2]i32) bool {
-            return k.w.came.contains(r);
+            return k.w.came.contains(r) and !k.w.holed.contains(r);
         }
         pub fn stands(k: @This(), chunk: [2]i32) bool {
             return k.w.dirty.count() < 256 and k.w.columns.contains(chunk); // sonst fehlt davon noch viel im Feld
@@ -324,6 +335,7 @@ const World = struct {
         while (it.next()) |e| e.value_ptr.free(gpa);
         w.shown.clearRetainingCapacity();
         w.came.clearRetainingCapacity();
+        w.holed.clearRetainingCapacity();
         w.aged.clearRetainingCapacity();
         w.cache.forget();
         var il = w.lamps.valueIterator();
@@ -443,9 +455,11 @@ const World = struct {
             o.* = try w.kinds.number(form);
             any = any or o.* != 0;
         }
+        const first = !c.got.isSet(y);
+        c.got.set(y);
         const old = c.sections[y];
         if (if (old) |x| std.mem.eql(u16, x, &cells) else !any) {
-            if (!w.shown.contains(at)) try w.dirty.put(gpa, at, {});
+            if (first or !w.shown.contains(at)) try w.dirty.put(gpa, at, {});
             return;
         }
         if (any) {
@@ -507,6 +521,10 @@ const World = struct {
                 return;
             };
             const y: usize = @intCast(at[1]);
+            if (!mid.got.isSet(y)) {
+                q.same[i] = true;
+                return;
+            }
             var pad: [18 * 18 * 18]u16 = @splat(0); // x + 18 (z + 18 y)
             if (mid.sections[y]) |s| {
                 for (0..16) |j| for (0..16) |k| @memcpy(pad[1 + 18 * (k + 1 + 18 * (j + 1)) ..][0..16], s[16 * (k + 16 * j) ..][0..16]);
@@ -682,6 +700,71 @@ const World = struct {
         w.feeders = 0;
         w.patch = null;
         w.patched = null;
+        w.asked.clearRetainingCapacity();
+    }
+    /// Reicht die Sicht nicht einmal bis zum Rand des Felds?
+    fn short(w: *const World) bool {
+        return w.sight < edge * 256;
+    }
+    /// So weit stehen in jede Richtung Chunks des Spiels; dahinter sähe man in sie hinein. 0: noch keine
+    fn loaded(w: *const World, eye: [3]f64) f32 {
+        const c = [2]i32{ @intFromFloat(@floor(eye[0] / 16)), @intFromFloat(@floor(eye[2] / 16)) };
+        var least: f64 = std.math.inf(f64);
+        for ([4][2]i32{ .{ 1, 0 }, .{ -1, 0 }, .{ 0, 1 }, .{ 0, -1 } }) |d| {
+            var n: i32 = 0;
+            while (n < 512 and w.columns.contains(.{ c[0] + d[0] * (n + 1), c[1] + d[1] * (n + 1) })) n += 1;
+            const axis: usize = if (d[0] != 0) 0 else 1;
+            const side: i32 = if (d[axis] > 0) c[axis] + n + 1 else c[axis] - n;
+            least = @min(least, @abs(@as(f64, @floatFromInt(side * 16)) - eye[2 * axis]));
+        }
+        return if (least < 32) 0 else @floatCast(least - 1);
+    }
+    /// Liegt etwas von der Region in Sicht oder kurz davor?
+    fn wants(w: *const World, r: [2]i32, eye: [2]f64) bool {
+        if (!w.short()) return true;
+        if (w.sight == 0) return false;
+        var d: f64 = 0;
+        for (r, eye) |a, e| {
+            const from = @as(f64, @floatFromInt(a)) * 512;
+            const x = @max(0, from - e, e - from - 512);
+            d += x * x;
+        }
+        const far = @as(f64, @floatFromInt(w.sight)) + ahead;
+        return d < far * far;
+    }
+    /// Bei kurzer Sicht kommen die Regionen erst, wenn man sich ihnen nähert
+    fn further(w: *World, eye: [3]f64) !void {
+        if (!w.opened or !w.short() and std.math.isFinite(w.sought[0]) or w.sight == 0 or w.quick.len != w.states.len or w.folder.len == 0 and w.source.blocks == null) return;
+        const at = [2]f64{ eye[0], eye[2] };
+        if (@max(@abs(at[0] - w.sought[0]), @abs(at[1] - w.sought[1])) < ahead / 4) return;
+        w.sought = at;
+        var list: std.ArrayList([2]i32) = .empty;
+        defer list.deinit(gpa);
+        for (0..edge) |j| for (0..edge) |i| {
+            const r = w.regionAt(i, j);
+            if (w.came.contains(r) or w.asked.contains(r) or !w.wants(r, at)) continue;
+            if (w.source.blocks != null or w.saved(r) or w.cache.made != 0) try list.append(gpa, r) else try w.came.put(gpa, r, false);
+        };
+        if (list.items.len == 0) return;
+        for (list.items) |r| try w.asked.put(gpa, r, {});
+        w.lock.lock();
+        const idle = w.busy.load(.monotonic) == 0 and w.look.items.len + w.todo.items.len + w.groups.items.len + w.raw.items.len == 0;
+        if (!idle) {
+            defer w.lock.unlock();
+            try w.look.appendSlice(gpa, list.items);
+            return w.arrange(eye);
+        }
+        w.lock.unlock(); // dann hören alle gerade auf oder haben es schon
+        for (&w.workers) |*t| if (t.*) |x| {
+            x.join();
+            t.* = null;
+        };
+        try w.look.appendSlice(gpa, list.items);
+        w.arrange(eye);
+        for (&w.workers) |*t| t.* = try std.Thread.spawn(.{}, work, .{w});
+    }
+    fn regionAt(w: *const World, i: usize, j: usize) [2]i32 {
+        return .{ @divExact(w.base[0], 512) + @as(i32, @intCast(i)), @divExact(w.base[1], 512) + @as(i32, @intCast(j)) };
     }
     /// Beim Betreten kommt zuerst ein kleines Stück um den Spieler: ganze Regionen dauern länger, als jemand warten
     /// will. Sie lösen es ab, wenn sie fertig sind. Nur mit `lock` oder ohne Arbeiter
@@ -704,8 +787,10 @@ const World = struct {
     fn seek(w: *World, eye: [3]f64) !void {
         w.halt();
         if (w.folder.len == 0 and w.source.blocks == null or !w.opened) return;
+        w.sought = .{ eye[0], eye[2] };
         for (0..edge) |j| for (0..edge) |i| {
-            const r = [2]i32{ @divExact(w.base[0], 512) + @as(i32, @intCast(i)), @divExact(w.base[1], 512) + @as(i32, @intCast(j)) };
+            const r = w.regionAt(i, j);
+            if (!w.wants(r, w.sought)) continue;
             if (w.came.get(r)) |whole| {
                 if (whole) continue;
                 _ = w.came.remove(r);
@@ -718,6 +803,7 @@ const World = struct {
             w.quick = try gpa.alloc(u32, w.states.len);
             @memset(w.quick, 0);
         }
+        for (w.look.items) |r| try w.asked.put(gpa, r, {});
         w.arrange(eye);
         w.close(eye);
         w.stats.regions_left = @intCast(w.pending());
@@ -1416,6 +1502,7 @@ const World = struct {
             w.lock.unlock();
             if (over) try w.renew(q) else if (q.state == .old) try w.aged.put(gpa, q.region, {});
             try w.came.put(gpa, q.region, q.state == .whole);
+            if (q.state != .whole and !w.dense(q)) try w.holed.put(gpa, q.region, {}) else _ = w.holed.remove(q.region);
             w.unveiled = true;
             drop(q);
             var room: [2]u64 = undefined;
@@ -1426,6 +1513,16 @@ const World = struct {
         return n != 0;
     }
 
+    /// Steht in jedem Chunk der Region etwas?
+    fn dense(w: *const World, b: *const Batch) bool {
+        var full: std.StaticBitSet(1024) = .empty;
+        for (b.made.items) |m| full.set(@intCast(@mod(m.at[0], 32) + 32 * @mod(m.at[2], 32)));
+        for (0..1024) |i| {
+            const c = [2]i32{ b.region[0] * 32 + @as(i32, @intCast(i % 32)), b.region[1] * 32 + @as(i32, @intCast(i / 32)) };
+            if (!full.isSet(i) and !w.columns.contains(c)) return false;
+        }
+        return true;
+    }
     /// Der ältere Stand hatte hier noch etwas, das es nicht mehr gibt
     fn renew(w: *World, b: *const Batch) !void {
         _ = w.aged.remove(b.region);
@@ -1672,6 +1769,23 @@ const World = struct {
                 break;
             }
         };
+        if (w.trim and w.opened) {
+            // Neu aufsetzen gibt den Platz zurück; die Ringe vertreten es so lange. Ohne sie wäre es kurz
+            // leer: dann bleibt es liegen, zu sehen ist es nicht mehr
+            near_edge = true;
+            if (!w.wide.open()) {
+                w.trim = false;
+            } else if (!w.wide.keep) {
+                w.wide.keep = true;
+                w.narrow = true;
+            } else if (!w.narrow and w.wide.prepared()) {
+                try w.empty(true);
+                w.trim = false;
+            }
+        } else if (w.stand and w.opened and w.dirty.count() == 0) {
+            w.stand = false;
+            w.narrow = true;
+        }
         if (w.wide.keep and !near_edge) { // umgekehrt: der Vorrat kann weg
             w.wide.keep = false;
             w.unveiled = true;
@@ -1691,7 +1805,7 @@ const World = struct {
         const outside = w.haze == null;
         try check(p.pyr_set_wet(w.ctx, if (outside) w.wet else 0, if (outside) std.math.clamp(v.drops, 0, 1) * 0.8 else 0));
         try w.weather(v, dt);
-        const settings = p.Settings{ .exposure = 0.92, .adapt = 0.4, .time = v.time, .budget_ms = v.budget_ms, .flags = p.overlap | @as(u32, if (w.landed == 1) forget else 0) };
+        const settings = p.Settings{ .exposure = 0.92, .adapt = 0.4, .time = v.time, .budget_ms = v.budget_ms, .reach = if (w.sight == 0) w.loaded(v.eye) else if (w.short()) @floatFromInt(w.sight) else 0, .flags = p.overlap | @as(u32, if (w.landed == 1) forget else 0) };
         const camera = p.Camera{ .eye = eye, .forward = v.forward, .up = v.up, .fov_y = v.fov_y };
         try check(p.pyr_begin_render(w.ctx, &camera, &settings));
         // ab hier arbeitet die GPU, und die CPU macht das nächste Bild fertig
@@ -1704,6 +1818,7 @@ const World = struct {
             try w.show(list[0..n]);
             if (!w.landing or now() - start > 40) break;
         }
+        try w.further(v.eye);
         var far = false;
         if (w.landing) {
             const from = now();
@@ -1773,11 +1888,17 @@ export fn pmc_scale(share: f32) c_int {
     w.fixed = share != 0;
     return if (share == 0) 0 else done(w.rays(share));
 }
-/// So weit reicht die Ferne in jede Richtung, in Chunks; das Feld selbst steht immer
+/// So weit reicht die Ferne in jede Richtung, in Chunks; 0: nur, was das Spiel selbst geladen hat
 export fn pmc_reach(chunks: c_int) c_int {
     const w = world orelse return 1;
-    w.wide.extend(@as(i64, chunks) * 16);
-    if (w.wide.open()) w.narrow = true;
+    const sight = @as(i64, @max(0, chunks)) * 16;
+    if (sight == w.sight) return 0;
+    w.trim = sight < w.sight and sight < edge * 256;
+    w.stand = sight == 0 and w.wide.open();
+    w.sight = sight;
+    w.sought = @splat(std.math.inf(f64)); // gleich nachsehen, was fehlt
+    w.wide.extend(sight);
+    w.narrow = true;
     return 0;
 }
 /// Eine andere Dimension: alles vergessen. `folder`: ihre Regionsdateien (nur gelesen; leer: keine

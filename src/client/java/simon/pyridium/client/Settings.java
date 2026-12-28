@@ -20,11 +20,11 @@ public final class Settings implements PreLaunchEntrypoint {
 	private static final String FAR = "farView";
 	private static final String FAR_NOTE = """
 
-		# Fernsicht in Chunks, 512 bis 32768; auch im Spiel unter Grafikeinstellungen.
+		# Fernsicht in Chunks, bis 32768; 0: nur, was das Spiel selbst lädt. Auch im Spiel unter Grafikeinstellungen.
 		""";
-	/** Kleinste Fernsicht und Schritt des Reglers: so weit reicht das genaue Gelände */
-	public static final int FAR_STEP = 512, FAR_MOST = 32768;
 	private static final int FAR_USUAL = 16384;
+	/** Stellungen des Reglers; in der Datei geht jeder Wert dazwischen */
+	public static final int[] FAR_STEPS = {0, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, FAR_USUAL, 24576, 32768};
 
 	private static Path file() {
 		return FabricLoader.getInstance().getConfigDir().resolve("pyridium.properties");
@@ -33,10 +33,17 @@ public final class Settings implements PreLaunchEntrypoint {
 	/** So weit reicht die Ferne, in Chunks */
 	public static int far() {
 		try {
-			return Math.clamp(Integer.parseInt(System.getProperty("pyridium." + FAR, "" + FAR_USUAL).trim()), FAR_STEP, FAR_MOST);
+			return Math.clamp(Integer.parseInt(System.getProperty("pyridium." + FAR, "" + FAR_USUAL).trim()), 0, FAR_STEPS[FAR_STEPS.length - 1]);
 		} catch (NumberFormatException e) {
 			return FAR_USUAL;
 		}
+	}
+
+	/** Die Stellung des Reglers, die dem eingestellten Wert am nächsten kommt */
+	public static int farStep() {
+		int far = far(), best = 0;
+		for (int i = 0; i < FAR_STEPS.length; i++) if (Math.abs(FAR_STEPS[i] - far) < Math.abs(FAR_STEPS[best] - far)) best = i;
+		return best;
 	}
 
 	/** Gilt sofort und bleibt; alles andere in der Datei bleibt, wie es ist */

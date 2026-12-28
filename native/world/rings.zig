@@ -30,9 +30,8 @@ pub const From = struct {
 /// Blöcke je Kante einer Region und des Felds
 const region = 512;
 const span = 32 * region;
-/// So weit reicht der äußerste Ring höchstens und mindestens: 32768 Chunks und das Feld selbst
+/// So weit reicht der äußerste Ring höchstens: 32768 Chunks
 const reach_most = 1 << 19;
-const reach_least = span / 2;
 /// So weit darf sich die Kamera von der Mitte der Ringe entfernen, bis sie nachrücken
 const loose = 1536;
 /// Weiter reicht das Feld nie, von der Mitte der Ringe aus: es rückt 2048 vor seinem Rand nach
@@ -219,7 +218,7 @@ fn seat(l: *const Level, x: i32, z: i32) usize {
 
 /// Gilt ab dem nächsten `plan`
 pub fn extend(q: *Rings, blocks: i64) void {
-    q.most = @intCast(std.math.clamp(blocks, reach_least, reach_most));
+    q.most = @intCast(std.math.clamp(blocks, 16, reach_most));
 }
 /// Die Stufen für ein Bild, in dem ein Block ab `pixel` nur noch ein Bildpunkt ist. Was es davon
 /// schon gibt, behält seinen Inhalt: mit `most` ändert sich nur, wo die äußerste endet
@@ -229,8 +228,8 @@ fn stage(q: *Rings, ctx: *p.Context, pixel: f64) !void {
     const had = q.count;
     q.count = 0;
     while (before < q.most and q.count < q.levels.len) : (cell *= 2) {
-        const whole: i32 = @intFromFloat(@min(reach_most, 2 * pixel * @as(f64, @floatFromInt(cell)) + loose));
-        const radius = @min(q.most, whole);
+        const whole: i32 = @intFromFloat(@min(reach_most + loose, 2 * pixel * @as(f64, @floatFromInt(cell)) + loose));
+        const radius = @min(q.most + loose, whole);
         const over = before < field_most;
         const tile: i32 = if (over) std.math.clamp(@divFloor(region, 16 * cell), 1, 16) else 16;
         const across = @divFloor(2 * (whole + stride), tile * 16 * cell) + 3; // Altes und Neues zugleich
