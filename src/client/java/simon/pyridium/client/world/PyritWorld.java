@@ -138,6 +138,7 @@ public final class PyritWorld {
 			MemoryUtil.memPutInt(VIEW + 100, 0);
 			MemoryUtil.memPutLong(VIEW + 128, 0);
 			WorldNative.resize(width, height);
+			Native.mark();
 			WorldNative.frame(VIEW);
 			WorldNative.order(Native.stream());
 			Native.worldImage(WorldNative.image(), target.ptr, width, height);
@@ -310,6 +311,7 @@ public final class PyritWorld {
 			MemoryUtil.memPutFloat(VIEW + 88, snows ? 1 : 0);
 			MemoryUtil.memPutFloat(VIEW + 92, mc.options.getCloudStatus() == net.minecraft.client.CloudStatus.OFF ? 0 : 1);
 			Weather.show(VIEW, p, mc.options.hideLightningFlash().get());
+			Native.mark();
 			WorldNative.frame(VIEW);
 			WorldNative.order(Native.stream());
 			Native.worldImage(WorldNative.image(), target.ptr, width, height);

@@ -36,7 +36,7 @@ cd -- "$project_dir"
 watch=$!
 trap 'kill $watch 2>/dev/null' EXIT
 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ALSOFT_DRIVERS=null \
-./gradlew :runClient --offline -Pprobe -PgpuLockHeld=1 -PpydRunDir="$dir" "-PpydSize=${SIZE:-640x360}" "-PpydJvm=$jvm" > "$dir/native.log" 2>&1 || true
+./gradlew ${GRADLE_EXTRA:-} :runClient --offline -Pprobe -PgpuLockHeld=1 -PpydRunDir="$dir" "-PpydSize=${SIZE:-640x360}" "-PpydJvm=$jvm" > "$dir/native.log" 2>&1 || true
 grep -E "Pyridgen|Probe|ERROR|Exception" "$dir/logs/latest.log" | cut -c1-260 | tail -n "${LINES_OUT:-60}"
 grep Prozess "$dir/speicher.log" | sort -k5 -n | tail -n 1
 grep ABBRUCH "$dir/speicher.log" || true

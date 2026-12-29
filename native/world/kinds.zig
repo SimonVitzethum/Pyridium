@@ -59,6 +59,7 @@ slopes: std.AutoHashMapUnmanaged(u64, u16) = .empty, // Nummern der `Slope`
 of: []u64, // je Nummer die Form oder `Slope`
 count: u16 = 0,
 lock: std.atomic.Mutex = .unlocked, // für die Nummern
+stocked: bool = false,
 desk: std.atomic.Mutex = .unlocked, // für die Bilder: der Bildfaden wartet nie darauf, dass jemand Nummern vergibt
 // je Nummer; 0 ist Luft
 parts: []u8,
@@ -422,18 +423,22 @@ fn bake(q: *const Kinds, tiles: []const u32, out: []u8, threads: usize) !void {
 }
 const Painted = union(enum) { work, ready: *p.Prepared, bad };
 const Moving = union(enum) { raw: []u8, work, done: *p.Prepared, bad };
-/// Ein gepresstes Bild soll auf die Karte; die Nummer des Auftrags
-pub fn offer(q: *Kinds, ctx: *p.Context, data: []const u8) !u32 {
+/// Ein gepresstes Bild soll auf die Karte; die Nummer des Auftrags. Danach fehlt noch `serve`
+pub fn offer(q: *Kinds, data: []const u8) !u32 {
     const own = try gpa.dupe(u8, data);
     errdefer gpa.free(own);
     q.ticket += 1;
-    {
-        files.seize(&q.desk);
-        defer q.desk.unlock();
-        try q.pictures.put(gpa, q.ticket, .{ .raw = own });
-    }
-    try q.serve(ctx);
+    files.seize(&q.desk);
+    defer q.desk.unlock();
+    try q.pictures.put(gpa, q.ticket, .{ .raw = own });
     return q.ticket;
+}
+/// Entsteht das Bild noch?
+pub fn pending(q: *Kinds, ticket: u32) bool {
+    files.seize(&q.desk);
+    defer q.desk.unlock();
+    const have = q.pictures.get(ticket) orelse return false;
+    return have == .raw or have == .work;
 }
 /// Die Nummer des Bilds, sobald es da ist; 0: noch nicht, null: ging nicht
 pub fn take(q: *Kinds, ctx: *p.Context, ticket: u32) !?u32 {
@@ -456,7 +461,7 @@ pub fn take(q: *Kinds, ctx: *p.Context, ticket: u32) !?u32 {
     }
 }
 /// Sorgt dafür, dass jemand die Aufträge abarbeitet
-fn serve(q: *Kinds, ctx: *p.Context) !void {
+pub fn serve(q: *Kinds, ctx: *p.Context) !void {
     if (q.baker) |t| {
         if (!q.baked.load(.acquire)) return;
         t.join();
@@ -488,6 +493,10 @@ fn moving(q: *Kinds, ctx: *p.Context) bool {
 fn bakery(q: *Kinds, ctx: *p.Context) void {
     defer q.baked.store(true, .release);
     const bytes = p.pyr_texture_bytes(q.size, 1);
+    if (!q.stocked) { // noch vor dem Betreten der Welt; ohne Vorrat geht es auch
+        q.stocked = true;
+        _ = p.pyr_stock_textures(ctx, q.size, 4096); // so viele Kacheln haben selbst große Packs kaum
+    }
     while (!q.quit.load(.monotonic)) {
         files.gentle(5);
         files.seize(&q.desk);
@@ -784,6 +793,7 @@ const V = @Vector(4, f32);
 /// Weckt, was in `wanted` noch schläft, höchstens `limit`; wahr, wenn nichts mehr fehlt
 /// So viele neue Zellen auf einmal: dann eilt es, und die Bilder entstehen gleich hier, sonst vorher nebenher
 pub const at_once_most = 64;
+const patience = 1; // ms, danach geht es im nächsten Bild weiter
 pub fn dress(q: *Kinds, ctx: *p.Context, wanted: *const Set, limit: usize) !bool {
     var list: std.ArrayList(u16) = .empty;
     defer list.deinit(gpa);
@@ -797,17 +807,26 @@ pub fn dress(q: *Kinds, ctx: *p.Context, wanted: *const Set, limit: usize) !bool
             try list.append(gpa, @intCast(k));
         }
     } else {
+        const start = files.now();
         const room = try gpa.create([most_facets]Facet);
         defer gpa.destroy(room);
         var seen: usize = 0;
         while (it.next()) |k| : (seen += 1) {
-            if (list.items.len == limit or seen == 8 * limit) break;
+            if (list.items.len == limit or seen == 8 * limit or files.now() - start > patience) break;
             if (try q.painted(@intCast(k), room)) try list.append(gpa, @intCast(k));
         }
         files.seize(&q.desk);
         const some = q.wishes.items.len != 0;
         q.desk.unlock();
         if (some) try q.serve(ctx);
+        // In kleinen Stücken: eine einzige Zelle kann aus vielen Bildern und Dreiecken bestehen
+        var done: usize = 0;
+        while (done < list.items.len and (done == 0 or files.now() - start < 2 * patience)) {
+            const until = @min(done + 2, list.items.len);
+            try q.wake(ctx, list.items[done..until]);
+            done = until;
+        }
+        return missing.count() == done;
     }
     if (list.items.len != 0) try q.wake(ctx, list.items);
     return missing.count() == list.items.len;

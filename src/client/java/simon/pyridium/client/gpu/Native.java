@@ -27,7 +27,7 @@ public final class Native {
 	private static final Linker LINKER = Linker.nativeLinker();
 
 	private static MethodHandle hInit, hError, hAlloc, hFree, hUpload, hUpload2d, hDownload2d, hCopy, hCopy2d, hSync, hFill,
-		hComposite, hPresentInit, hPresent, hPresentWindow, hMemInfo, hDeviceName, hWorldImage, hStream, hGuiTime, hEvRecord, hEvWait, hEvFree;
+		hComposite, hPresentInit, hPresent, hPresentWindow, hMemInfo, hDeviceName, hWorldImage, hStream, hMark, hGuiTime, hEvRecord, hEvWait, hEvFree;
 
 	private Native() {
 	}
@@ -54,6 +54,7 @@ public final class Native {
 		hPresent = fn("pyd_present", FunctionDescriptor.of(I, L, I, I, I, I, I));
 		hPresentWindow = fn("pyd_present_window", FunctionDescriptor.of(I, L, L, I, I, I, I, I));
 		hGuiTime = fn("pyd_gui_time", FunctionDescriptor.ofVoid(L));
+		hMark = fn("pyd_mark", FunctionDescriptor.ofVoid());
 		hStream = fn("pyd_stream", FunctionDescriptor.of(L));
 		hWorldImage = fn("pyd_world_image", FunctionDescriptor.of(I, L, L, I, I));
 		hEvRecord = fn("pyd_event_record", FunctionDescriptor.of(L));
@@ -159,6 +160,15 @@ public final class Native {
 			check((int)hUpload2d.invokeExact(dst, dpitch, src, spitch, wbytes, rows), "upload2d");
 		} catch (Throwable t) {
 			throw wrap(t);
+		}
+	}
+
+	/** Gleich kommt das Bild der Welt: spätere Rücklesungen warten nicht mehr auf Früheres */
+	public static void mark() {
+		try {
+			hMark.invokeExact();
+		} catch (Throwable t) {
+			throw new IllegalStateException(t);
 		}
 	}
 

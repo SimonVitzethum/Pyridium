@@ -13,6 +13,8 @@ const builtin = @import("builtin");
 const cuda = @import("cuda.zig");
 const t = @import("types.zig");
 const oslib = @import("oslib.zig");
+const Patch = @import("readback.zig").Rect;
+const Fresh = @import("readback.zig").Fresh;
 const wl = @import("wayland.zig");
 
 const ptx: [:0]const u8 = @embedFile("pyridium_ptx");
@@ -35,6 +37,7 @@ pub const Gpu = struct {
     ctx: cuda.CUcontext = null,
     stream: cuda.CUstream = null,
     copies: cuda.CUstream = null, // Übertragung zum Bildschirm
+    reads: cuda.CUstream = null, // Rücklesungen neben dem Bild
     module: cuda.CUmodule = null,
     k_composite: cuda.CUfunction = null,
     k_fill: cuda.CUfunction = null,
@@ -121,6 +124,7 @@ export fn pyd_init() i32 {
     _ = G.drv.cuCtxGetStreamPriorityRange(&lo, &hi);
     if (!ok(G.drv.cuStreamCreateWithPriority(&G.stream, cuda.CU_STREAM_NON_BLOCKING, hi), "Stream")) return -1;
     if (!ok(G.drv.cuStreamCreateWithPriority(&G.copies, cuda.CU_STREAM_NON_BLOCKING, hi), "Stream")) return -1;
+    if (!ok(G.drv.cuStreamCreateWithPriority(&G.reads, cuda.CU_STREAM_NON_BLOCKING, hi), "Stream")) return -1;
     // Speicherpool nicht ans System zurückgeben (sonst kostet jede Allokation)
     var pool: cuda.CUmemoryPool = null;
     if (G.drv.cuDeviceGetDefaultMemPool(&pool, G.dev) == cuda.CUDA_SUCCESS) {
@@ -160,6 +164,7 @@ export fn pyd_alloc(bytes: u64) u64 {
     var p: cuda.CUdeviceptr = 0;
     if (!ok(G.drv.cuMemAllocAsync(&p, @max(bytes, 16), G.stream), "Allokation")) return 0;
     _ = G.drv.cuMemsetD8Async(p, 0, @max(bytes, 16), G.stream);
+    Reads.wrote(.line(p, bytes));
     return p;
 }
 
@@ -171,6 +176,10 @@ export fn pyd_free(p: u64) void {
 
 /// Host -> Gerät. Quelle darf danach sofort wiederverwendet werden.
 export fn pyd_upload(dst: u64, src: ?*const anyopaque, n: u64) i32 {
+    Reads.wrote(.line(dst, n));
+    return upload(dst, src, n);
+}
+fn upload(dst: u64, src: ?*const anyopaque, n: u64) i32 {
     bind();
     if (n == 0) return 0;
     const from: ?*const anyopaque = Ring.put(@as([*]const u8, @ptrCast(src.?))[0..n]) orelse src;
@@ -230,26 +239,101 @@ fn copy2d(kind_src: c_int, src_host: ?*const anyopaque, src_dev: u64, spitch: u6
 export fn pyd_upload2d(dst: u64, dpitch: u64, src: ?*const anyopaque, spitch: u64, wbytes: u64, rows: u64) i32 {
     bind();
     if (wbytes == 0 or rows == 0) return 0;
-    return copy2d(cuda.CU_MEMORYTYPE_HOST, src, 0, spitch, cuda.CU_MEMORYTYPE_DEVICE, null, dst, dpitch, wbytes, rows);
+    Reads.wrote(.{ .at = dst, .pitch = dpitch, .bytes = wbytes, .rows = rows });
+    const from: ?*const anyopaque = if (spitch == wbytes) Ring.put(@as([*]const u8, @ptrCast(src.?))[0 .. wbytes * rows]) orelse src else src;
+    return copy2d(cuda.CU_MEMORYTYPE_HOST, from, 0, spitch, cuda.CU_MEMORYTYPE_DEVICE, null, dst, dpitch, wbytes, rows);
 }
 
-/// Gerät -> Host, wartet auf den Stream
+/// Gerät -> Host. Wartet nur auf das, was den Ausschnitt zuletzt beschrieben hat, siehe `Reads`
 export fn pyd_download2d(dst: ?*anyopaque, dpitch: u64, src: u64, spitch: u64, wbytes: u64, rows: u64) i32 {
     bind();
     if (wbytes == 0 or rows == 0) return 0;
+    if (Reads.beside(@ptrCast(dst.?), dpitch, .{ .at = src, .pitch = spitch, .bytes = wbytes, .rows = rows })) return 0;
     if (copy2d(cuda.CU_MEMORYTYPE_DEVICE, null, src, spitch, cuda.CU_MEMORYTYPE_HOST, dst, 0, dpitch, wbytes, rows) != 0) return -1;
     return if (ok(G.drv.cuStreamSynchronize(G.stream), "Sync")) 0 else -1;
 }
 
+/// Gleich kommt das Bild der Welt in den Strom: was bis hier geschrieben wurde, ist vor ihm fertig
+export fn pyd_mark() void {
+    bind();
+    Reads.seal();
+}
+
+/// Rücklesungen auf eigener Spur. In `G.stream` stünden sie hinter dem ganzen Bild der Welt, und eine Kopie in gewöhnlichen
+/// Speicher hält dabei auch noch eine Sperre des Treibers, an der dann der Bau der Netze im Feldfaden hängt.
+const Reads = struct {
+    const room = 1 << 20;
+    var memory: ?[*]u8 = null;
+    var mark: cuda.CUevent = null; // danach ist fertig, was in `sealed` steht
+    var last: cuda.CUevent = null; // danach alles bisher Eingereihte
+    var done: cuda.CUevent = null;
+    var fresh: Fresh = .{};
+    var sealed: Fresh = .{};
+    var failed = false;
+
+    fn wrote(r: Patch) void {
+        fresh.add(r);
+    }
+    fn start() bool {
+        if (failed) return false;
+        if (memory != null) return true;
+        var p: ?*anyopaque = null;
+        failed = G.drv.cuMemHostAlloc(&p, room, 0) != cuda.CUDA_SUCCESS;
+        inline for (.{ &mark, &last, &done }) |e| failed = failed or G.drv.cuEventCreate(e, 0x2) != cuda.CUDA_SUCCESS;
+        if (!failed) memory = @ptrCast(p.?);
+        return !failed;
+    }
+    fn seal() void {
+        if (!start()) return;
+        if (G.drv.cuEventQuery(mark) == cuda.CUDA_SUCCESS) sealed.clear();
+        if (G.drv.cuEventRecord(mark, G.stream) == cuda.CUDA_SUCCESS) sealed.take(&fresh);
+    }
+    fn beside(dst: [*]u8, dpitch: u64, r: Patch) bool {
+        const n = r.bytes * r.rows;
+        if (n > room or !start()) return false;
+        if (fresh.holds(r)) {
+            if (G.drv.cuEventRecord(last, G.stream) != cuda.CUDA_SUCCESS or !wait(last)) return false;
+        } else if (sealed.holds(r) and !wait(mark)) return false;
+        var c = std.mem.zeroes(cuda.CUDA_MEMCPY2D);
+        c.srcMemoryType = cuda.CU_MEMORYTYPE_DEVICE;
+        c.srcDevice = r.at;
+        c.srcPitch = r.pitch;
+        c.dstMemoryType = cuda.CU_MEMORYTYPE_HOST;
+        c.dstHost = memory.?;
+        c.dstPitch = r.bytes;
+        c.WidthInBytes = r.bytes;
+        c.Height = r.rows;
+        if (G.drv.cuMemcpy2DAsync_v2(&c, G.reads) != cuda.CUDA_SUCCESS) return false;
+        if (G.drv.cuEventRecord(done, G.reads) != cuda.CUDA_SUCCESS or !wait(done)) {
+            _ = G.drv.cuStreamSynchronize(G.reads);
+            return false;
+        }
+        for (0..r.rows) |y| @memcpy(dst[y * dpitch ..][0..r.bytes], memory.?[y * r.bytes ..][0..r.bytes]);
+        return true;
+    }
+    /// Nachsehen statt im Treiber warten: so bleibt er für andere Fäden frei
+    fn wait(e: cuda.CUevent) bool {
+        while (true) {
+            switch (G.drv.cuEventQuery(e)) {
+                cuda.CUDA_SUCCESS => return true,
+                cuda.CUDA_ERROR_NOT_READY => std.Thread.yield() catch {}, // noch nicht fertig
+                else => return false,
+            }
+        }
+    }
+};
+
 export fn pyd_copy(dst: u64, src: u64, n: u64) i32 {
     bind();
     if (n == 0) return 0;
+    Reads.wrote(.line(dst, n));
     return if (ok(G.drv.cuMemcpyDtoDAsync_v2(dst, src, n, G.stream), "Kopie")) 0 else -1;
 }
 
 export fn pyd_copy2d(dst: u64, dpitch: u64, src: u64, spitch: u64, wbytes: u64, rows: u64) i32 {
     bind();
     if (wbytes == 0 or rows == 0) return 0;
+    Reads.wrote(.{ .at = dst, .pitch = dpitch, .bytes = wbytes, .rows = rows });
     return copy2d(cuda.CU_MEMORYTYPE_DEVICE, null, src, spitch, cuda.CU_MEMORYTYPE_DEVICE, null, dst, dpitch, wbytes, rows);
 }
 
@@ -305,6 +389,7 @@ pub fn launch(f: cuda.CUfunction, gx: u32, gy: u32, bx: u32, by: u32, args: []?*
 export fn pyd_fill(dst: u64, w: u32, bpp: u32, x0: u32, y0: u32, rw: u32, rh: u32, value: *const [4]u32) i32 {
     bind();
     if (rw == 0 or rh == 0) return 0;
+    Reads.wrote(.{ .at = dst + (@as(u64, y0) * w + x0) * bpp, .pitch = @as(u64, w) * bpp, .bytes = @as(u64, rw) * bpp, .rows = rh });
     var a = .{ dst, w, bpp, x0, y0, rw, rh, value[0], value[1], value[2], value[3] };
     var args: [11]?*anyopaque = undefined;
     inline for (0..11) |i| args[i] = @ptrCast(&a[i]);
@@ -385,6 +470,7 @@ export fn pyd_composite(target: u64, tw: u32, th: u32, sprites: [*]const t.Sprit
     const rx1 = @min(region[2], @as(i32, @intCast(tw)));
     const ry1 = @min(region[3], @as(i32, @intCast(th)));
     if (rx1 <= rx0 or ry1 <= ry0) return 0;
+    Reads.wrote(.{ .at = target + (@as(u64, @intCast(ry0)) * tw + @as(u64, @intCast(rx0))) * 4, .pitch = @as(u64, tw) * 4, .bytes = @as(u64, @intCast(rx1 - rx0)) * 4, .rows = @intCast(ry1 - ry0) });
     const bins = Bins.sort(sprites[0..count], .{ rx0, ry0, rx1, ry1 }) catch {
         setError("kein Speicher für die Oberfläche", .{});
         return -1;
@@ -394,10 +480,10 @@ export fn pyd_composite(target: u64, tw: u32, th: u32, sprites: [*]const t.Sprit
     const list_off = std.mem.alignForward(usize, starts_off + bins.starts.len * 4, 256);
     const tex_off = std.mem.alignForward(usize, list_off + bins.list.len * 4, 256);
     if (!ensureScratch(tex_off + @as(usize, @max(ntex, 1)) * @sizeOf(t.Tex))) return -1;
-    if (pyd_upload(G.scratch, sprites, sb) != 0) return -1;
-    if (pyd_upload(G.scratch + starts_off, bins.starts.ptr, bins.starts.len * 4) != 0) return -1;
-    if (bins.list.len != 0 and pyd_upload(G.scratch + list_off, bins.list.ptr, bins.list.len * 4) != 0) return -1;
-    if (ntex > 0 and pyd_upload(G.scratch + tex_off, texs, @as(u64, ntex) * @sizeOf(t.Tex)) != 0) return -1;
+    if (upload(G.scratch, sprites, sb) != 0) return -1;
+    if (upload(G.scratch + starts_off, bins.starts.ptr, bins.starts.len * 4) != 0) return -1;
+    if (bins.list.len != 0 and upload(G.scratch + list_off, bins.list.ptr, bins.list.len * 4) != 0) return -1;
+    if (ntex > 0 and upload(G.scratch + tex_off, texs, @as(u64, ntex) * @sizeOf(t.Tex)) != 0) return -1;
     var a = .{ target, tw, th, G.scratch, G.scratch + starts_off, G.scratch + list_off, G.scratch + tex_off, rx0, ry0, rx1, ry1, bins.tile, depth, depth_step };
     var args: [14]?*anyopaque = undefined;
     inline for (0..14) |i| args[i] = @ptrCast(&a[i]);
@@ -440,6 +526,7 @@ export fn pyd_stream() ?*anyopaque {
 export fn pyd_world_image(src: u64, dst: u64, w: u32, h: u32) i32 {
     bind();
     clockStart();
+    Reads.wrote(.line(dst, @as(u64, w) * h * 4));
     var a = .{ src, dst, w, h };
     var args: [4]?*anyopaque = .{ @ptrCast(&a[0]), @ptrCast(&a[1]), @ptrCast(&a[2]), @ptrCast(&a[3]) };
     return launch(G.k_flip, (w + 15) / 16, (h + 15) / 16, 16, 16, &args, "Umkopieren");

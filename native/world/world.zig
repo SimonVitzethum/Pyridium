@@ -26,7 +26,22 @@ const V3 = @Vector(3, f32);
 /// Regionen je Kante des Felds
 const edge = 32;
 /// So viele Abschnitte ändern sich je Bild höchstens
+/// Wie viele Stücke in eine kurze Zeit passen, gelernt aus den letzten
+const Pace = struct {
+    each: f64 = 0.2, // ms
+    const slice = 1.5; // ms; länger hält das Bild nicht darauf an
+    fn step(q: *const Pace, most: usize) usize {
+        return @intFromFloat(std.math.clamp(slice / q.each, 1, @as(f64, @floatFromInt(most))));
+    }
+    fn note(q: *Pace, n: usize, ms: f64) void {
+        if (n == 0) return;
+        const e = std.math.clamp(ms / @as(f64, @floatFromInt(n)), 1e-3, slice);
+        q.each += (if (e > q.each) @as(f64, 0.5) else 0.1) * (e - q.each); // schnell vorsichtiger, langsam mutiger
+    }
+};
 const live_step = 15; // Abschnitte auf einmal, danach entscheidet die Zeit; so wenige rechnet ein Faden allein
+const bundle_ms = 50; // so lange sammelt sich, was im Bild noch nicht vermisst wird
+const work_ms = 5; // so lange arbeitet der Nebenfaden je Bild an dem, was sich aufschieben lässt: auch die Karte hat danach daran zu tun
 const frame_ms = 14; // so lange soll die Karte an einem Bild höchstens sitzen, samt allem, was nebenher entsteht
 const far_step = 384;
 /// Dunst je Block, wenn man so weit sieht, wie das Feld reicht
@@ -194,6 +209,7 @@ const World = struct {
     starved: u8 = 0, // so viele Bilder lang kam `receive` nicht an die Reihe
     veil_at: f64 = 0,
     shown: Shown = .{}, // was gerade gilt; gehört uns
+    lamp_layers: p.Map([2]i32, u32) = .empty, // in welchen Schichten einer Spalte `lamps` etwas hat (ohne y = -1)
     lamps: p.Map([3]i32, Lamps) = .empty, // je Abschnitt; y = -1: ganze Spalte aus der Ferne
     lit: ?[2]i32 = null,
     lamps_changed: bool = false,
@@ -201,7 +217,11 @@ const World = struct {
     bodies: u32 = 0,
     stats: Stats = .{},
     due: ?Due = null,
+    near_pace: Pace = .{},
+    far_pace: Pace = .{ .each = 0.03 },
     owing: bool = false, // `pyr_commit` steht noch aus
+    urgent: bool = false, // im geladenen Gebiet hat sich etwas geändert
+    committed: f64 = 0, // wann es zuletzt so weit war
     put_off: u32 = 0, // so oft hat es schon gewartet, weil das Spiel an der Reihe war
     told: Stats = .{}, // `stats`, wie sie zwischen zwei Bildern gelten
     // Himmel
@@ -311,6 +331,7 @@ const World = struct {
         var il = w.lamps.valueIterator();
         while (il.next()) |l| l.deinit(gpa);
         w.lamps.deinit(gpa);
+        w.lamp_layers.deinit(gpa);
         w.dirty.deinit(gpa);
         w.names.deinit();
         gpa.free(w.states);
@@ -433,6 +454,7 @@ const World = struct {
         var il = w.lamps.valueIterator();
         while (il.next()) |l| l.deinit(gpa);
         w.lamps.clearRetainingCapacity();
+        w.lamp_layers.clearRetainingCapacity();
         w.lamps_changed = true;
         w.lit = null;
         w.dirty.clearRetainingCapacity();
@@ -552,6 +574,7 @@ const World = struct {
         }
         const first = !c.got.isSet(y);
         c.got.set(y);
+        w.urgent = w.urgent or !first;
         const old = c.sections[y];
         if (if (old) |x| std.mem.eql(u16, x, &cells) else !any) {
             if (first or !w.shown.contains(at)) try w.dirty.put(gpa, at, {});
@@ -776,6 +799,9 @@ const World = struct {
         var k: usize = 0;
         for (at, out, same, lamps) |q, d, s, *l| {
             if (l.items.len != 0 or w.lamps.contains(q)) {
+                const layer = try w.lamp_layers.getOrPut(gpa, .{ q[0], q[2] });
+                if (!layer.found_existing) layer.value_ptr.* = 0;
+                layer.value_ptr.* |= @as(u32, 1) << @intCast(q[1]);
                 const e = try w.lamps.getOrPut(gpa, q);
                 if (e.found_existing) {
                     const old = e.value_ptr;
@@ -935,12 +961,7 @@ const World = struct {
             w.unveiled = true;
         }
         if (off < 4096 and start - w.rested < 300) return; // erst sind sie zu sehen, dann geht das Alte
-        while (w.shed < edge * edge) : (w.shed += 1) {
-            const r = w.regionAt(w.shed % edge, w.shed / edge);
-            if (!w.leaves(r)) continue;
-            if (now() - start > 1) return;
-            try w.drain(r);
-        }
+        if (!try w.drain(start + 1)) return;
         for (&w.corner, w.next.?) |*c, n| c.* = n;
         w.next = null;
         try check(p.pyr_slide_field(w.ctx, &.{ w.corner[0] - w.base[0], 0, w.corner[1] - w.base[1] }));
@@ -948,8 +969,8 @@ const World = struct {
         w.unveiled = true;
         w.narrow = true;
     }
-    /// Nimmt eine Region aus dem Feld
-    fn drain(w: *World, r: [2]i32) !void {
+    /// Nimmt aus dem Feld, was beim Weiterziehen herausfällt, Reihe für Reihe bis `until`. Wahr: alles ist draußen
+    fn drain(w: *World, until: f64) !bool {
         var places: std.ArrayList([3]u32) = .empty;
         defer places.deinit(gpa);
         var old: std.ArrayList(Data) = .empty;
@@ -957,34 +978,55 @@ const World = struct {
             for (old.items) |d| d.free(gpa);
             old.deinit(gpa);
         }
-        for (0..32) |j| for (0..32) |i| {
-            const x = r[0] * 32 + @as(i32, @intCast(i));
-            const z = r[1] * 32 + @as(i32, @intCast(j));
-            var y: i32 = -1;
-            while (y < layers) : (y += 1) {
-                const q = [3]i32{ x, y, z };
-                if (w.lamps.fetchRemove(q)) |e| {
-                    var l = e.value;
-                    l.deinit(gpa);
-                    w.lamps_changed = true;
-                }
-                if (y < 0) continue;
-                const e = w.shown.fetchRemove(q) orelse continue;
-                try old.append(gpa, e.value);
-                if (e.value.bytes.len != 0) if (w.place(q)) |s| try places.append(gpa, s);
+        var all = false;
+        while (true) {
+            const nth = w.shed / 32;
+            if (nth == edge * edge) {
+                all = true;
+                break;
             }
-        };
-        _ = w.came.remove(r);
-        _ = w.fresh.swapRemove(r);
-        _ = w.holed.remove(r);
-        _ = w.aged.remove(r);
-        _ = w.asked.remove(r);
-        w.unveiled = true;
-        if (places.items.len == 0) return;
+            const r = w.regionAt(nth % edge, nth / edge);
+            if (!w.leaves(r)) {
+                w.shed = (nth + 1) * 32;
+                continue;
+            }
+            if (now() > until) break;
+            const j: i32 = @intCast(w.shed % 32);
+            for (0..32) |i| {
+                const x = r[0] * 32 + @as(i32, @intCast(i));
+                const z = r[1] * 32 + j;
+                w.douse(.{ x, -1, z });
+                if (w.lamp_layers.fetchRemove(.{ x, z })) |lit| {
+                    var some = lit.value;
+                    while (some != 0) : (some &= some - 1) w.douse(.{ x, @ctz(some), z });
+                }
+                for (0..layers) |y| {
+                    const q = [3]i32{ x, @intCast(y), z };
+                    const e = w.shown.fetchRemove(q) orelse continue;
+                    try old.append(gpa, e.value);
+                    if (e.value.bytes.len != 0) if (w.place(q)) |s| try places.append(gpa, s);
+                }
+            }
+            w.shed += 1;
+            if (j != 31) continue;
+            _ = w.came.remove(r);
+            _ = w.fresh.swapRemove(r);
+            _ = w.holed.remove(r);
+            _ = w.aged.remove(r);
+            _ = w.asked.remove(r);
+            w.unveiled = true;
+        }
+        if (places.items.len == 0) return all;
         const packs = try gpa.alloc(?[*]const u8, places.items.len);
         defer gpa.free(packs);
         @memset(packs, null);
         try check(p.pyr_set_sections(w.ctx, places.items.ptr, packs.ptr, @intCast(packs.len), 1));
+        return all;
+    }
+    fn douse(w: *World, q: [3]i32) void {
+        var e = w.lamps.fetchRemove(q) orelse return;
+        e.value.deinit(gpa);
+        w.lamps_changed = true;
     }
     /// Weit weg vom Nullpunkt der Szene würden Koordinaten ungenau: dann rückt er nach, zwischen zwei Bildern
     fn recenter(w: *World) !void {
@@ -1721,7 +1763,10 @@ const World = struct {
             }
             w.lamps_changed = true;
         }
-        const until = @min(q.made.items.len, q.next + @as(usize, if (w.landing) far_step else 48)); // in kleinen Stücken: das Bild wartet vielleicht
+        const until = @min(q.made.items.len, q.next + @as(usize, if (w.landing) far_step else w.far_pace.step(far_step))); // in kleinen Stücken: das Bild wartet vielleicht
+        const from = now();
+        const first = q.next;
+        defer w.far_pace.note(until - first, now() - from);
         var at: [far_step][3]i32 = undefined;
         var data: [far_step]Data = undefined;
         var n: usize = 0;
@@ -1816,7 +1861,8 @@ const World = struct {
                         continue;
                     }
                 }
-                for (0..layers) |y| if (w.lamps.get(.{ x, @intCast(y), z })) |l| try list.appendSlice(gpa, l.items);
+                var some = w.lamp_layers.get(.{ x, z }) orelse continue;
+                while (some != 0) : (some &= some - 1) if (w.lamps.get(.{ x, @ctz(some), z })) |l| try list.appendSlice(gpa, l.items);
             }
         }
         try check(p.pyr_set_lights(w.ctx, list.items.ptr, @intCast(list.items.len)));
@@ -2004,13 +2050,7 @@ const World = struct {
     fn frame(w: *World, v: *const View) !void {
         // Das vorige Bild ist jetzt fertig oder fast; dieses wartet nicht auf sein Ende: während die
         // Karte zeichnet, bereitet das Spiel das nächste vor
-        var s: p.RenderStats = undefined;
-        try check(p.pyr_finish_render(w.ctx, &s));
-        if (w.early) |e| s = e; // `recenter` hat schon gewartet
-        w.early = null;
         w.at = v.eye;
-        w.stats.trace_ms = s.trace_ms;
-        w.stats.filter_ms = s.filter_ms;
         const start = now();
         var near_edge = false;
         if (w.opened) {
@@ -2057,12 +2097,40 @@ const World = struct {
         try w.weather(v, dt);
         const settings = p.Settings{ .exposure = 0.92, .adapt = 0.4, .time = v.time, .budget_ms = v.budget_ms, .reach = if (w.sight == 0) w.loaded(v.eye) else if (w.short()) @floatFromInt(w.sight) else 0, .flags = p.overlap | @as(u32, if (w.landed == 1) forget else 0) };
         const camera = p.Camera{ .eye = eye, .forward = v.forward, .up = v.up, .fov_y = v.fov_y };
+        // Bis hier ging alles neben dem vorigen Bild. Was dieses von der Welt braucht, steht schon an, wenn die
+        // Karte mit ihm fertig ist
+        const pause = now();
+        try check(p.pyr_ready_render(w.ctx, &camera));
+        const from = now();
+        var s: p.RenderStats = undefined;
+        try check(p.pyr_finish_render(w.ctx, &s));
+        aside.drawn(now() - from > 0.2);
+        if (w.early) |e| s = e; // `recenter` hat schon gewartet
+        w.early = null;
+        w.stats.trace_ms = s.trace_ms;
+        w.stats.filter_ms = s.filter_ms;
+        const waited = now() - pause;
         // Was das letzte Bild bis `frame_ms` übrig ließ, geht an das, was nebenher entsteht
         w.picture_ms += 0.3 * (s.trace_ms + s.filter_ms - w.picture_ms);
         try check(p.pyr_set_side_work(w.ctx, if (w.landing) 20 else std.math.clamp(frame_ms - w.picture_ms, 0.5, 4)));
         try check(p.pyr_begin_render(w.ctx, &camera, &settings));
-        w.stats.cpu_ms = @floatCast(now() - start);
+        aside.begun = now();
+        w.stats.cpu_ms = @floatCast(now() - start - waited);
         w.due = .{ .eye = v.eye, .dt = dt };
+    }
+    fn showBodies(w: *World, tick: u32, partial: f32) !void {
+        if (!w.opened) return;
+        const list = try crowd.show(tick, partial, .{ @floatFromInt(w.base[0]), -64, @floatFromInt(w.base[1]) });
+        w.stats.bodies = @intCast(list.len);
+        try check(p.pyr_set_movers(w.ctx, list.ptr, @intCast(list.len)));
+    }
+    fn showDust(w: *World, list: []p.Particle, origin: [3]f64) !void {
+        if (!w.opened) return;
+        const at = w.local(origin);
+        for (list) |*q| for (&q.position, at) |*a, b| {
+            a.* += b;
+        };
+        try check(p.pyr_set_particles(w.ctx, list.ptr, @intCast(list.len)));
     }
     /// Was nach dem Beginn eines Bilds zu tun bleibt: Die GPU arbeitet schon, die CPU macht das nächste fertig
     const Due = struct { eye: [3]f64, dt: f32 };
@@ -2076,13 +2144,15 @@ const World = struct {
         const start = now();
         const eye = w.local(v.eye);
         const near = w.dirty.count() != 0;
-        const until = now() + if (w.landing) 40 else if (aside.here) @as(f64, 14) else 5; // meist endet es früher: `aside.wanted`
+        const until = now() + if (w.landing) 40 else if (aside.here) std.math.clamp(aside.free() - aside.tail - start, 2, work_ms) else 5; // früher bei `aside.wanted`
         while (w.dirty.count() != 0) {
             // was sich im Blick des Spielers tut, zuerst: das zuletzt Gemeldete
             var list: [live_step][3]i32 = undefined;
-            const n = @min(list.len, w.dirty.count());
+            const n = @min(w.dirty.count(), if (w.landing) list.len else w.near_pace.step(list.len));
             for (list[0..n]) |*q| q.* = w.dirty.pop().?.key;
+            const from = now();
             if (!try w.show(list[0..n], if (w.landing) std.math.maxInt(usize) else 16)) break;
+            w.near_pace.note(n, now() - from);
             if (now() > until or aside.wanted.load(.monotonic)) break;
         }
         try w.further(v.eye);
@@ -2102,6 +2172,7 @@ const World = struct {
             try w.widen();
             far = true;
         }
+        const end_from = now();
         if (!w.landing and !w.full) while (try w.wide.receive(w.ctx, 0.5, v.eye, Known{ .w = w })) {
             far = true;
             if (now() > until or aside.wanted.load(.monotonic)) break;
@@ -2124,7 +2195,10 @@ const World = struct {
         var seen: u64 = 0;
         p.pyr_field_progress(w.ctx, &given, &seen);
         w.owing = w.owing or near or far or lit or given != seen;
-        if (w.owing and !w.putOff()) {
+        // Danach fügt die Karte den Baum der Szene neu, statt ihn nur anzupassen: was nicht eilt, kommt gemeinsam
+        if (w.owing and (w.urgent or now() - w.committed > bundle_ms) and !w.putOff()) {
+            w.committed = now();
+            w.urgent = w.urgent and w.dirty.count() != 0;
             try check(p.pyr_commit(w.ctx, null));
             w.owing = false;
             w.put_off = 0;
@@ -2139,9 +2213,10 @@ const World = struct {
                 w.unveiled = true; // dann im nächsten Bild
             }
         }
+        if (aside.here) aside.tail += (now() - end_from - aside.tail) * @as(f64, if (now() - end_from > aside.tail) 0.5 else 0.05);
         // Solange die Umgebung noch fehlt, darf sie mehr Zeit kosten als später beim Laufen
         var complete: c_int = 0;
-        try check(p.pyr_follow(w.ctx, &eye, if (w.settled and !aside.here) 1 else 4, &complete));
+        try check(p.pyr_follow(w.ctx, &eye, if (aside.here) @floatCast(std.math.clamp(aside.free() - now(), 0.5, 8)) else if (w.settled) 1 else 4, &complete));
         // `regions_left` stammt vom letzten Bild: erst nach dem Laden zählt es
         if (complete != 0 and w.dirty.count() == 0 and w.stats.regions_left == 0 and w.columns.count() != 0) w.settled = true;
         w.stats.cpu_ms += @floatCast(now() - start);
@@ -2166,6 +2241,30 @@ const aside = struct {
     var open = false;
     var rc: c_int = 0;
     var wanted: std.atomic.Value(bool) = .init(false); // das Spiel wartet schon
+    // Das Spiel ist meist vor der Karte fertig und wartet dann auf sie. Solange sie noch zeichnet, hält dieser
+    // Faden niemanden auf; er teilt sich seine Zeit so ein, dass er kurz vor ihr fertig ist.
+    var begun: f64 = 0; // das laufende Bild
+    var takes: f64 = 0; // so lange zeichnet die Karte ein Bild
+    var asked: f64 = 0; // wann das Spiel die Welt zum ersten Mal zurückwollte, 0: noch nicht
+    var before: f64 = 0; // so lange vor dem Beginn des nächsten Bilds braucht es sie
+    var tail: f64 = 3; // so lange braucht, was nach dem Unterbrechbaren noch kommt
+
+    /// So viel früher fängt die Vorbereitung des nächsten Bilds an: sie läuft auf der Karte neben dem laufenden
+    const lead_ms = 8;
+    /// Bis dahin hält er niemanden auf
+    fn free() f64 {
+        return begun + takes - before - 0.5;
+    }
+    fn beginFrame() void {
+        const t = now();
+        before += if (asked == 0) -0.1 * before else (t - asked - before) * @as(f64, if (t - asked > before) 1 else 0.1);
+    }
+    /// Die Karte ist fertig; mit `waited` musste das Spiel darauf warten, sonst war sie es schon früher
+    fn drawn(waited: bool) void {
+        const t = now() - begun;
+        // lieber zu kurz: dann bleibt etwas liegen, sonst wartet das Spiel
+        if (t < takes) takes = t else if (waited) takes += 0.2 * (@min(t, 50) - takes);
+    }
     var fresh = false;
     threadlocal var here = false;
     threadlocal var draws = false; // dieser Faden beginnt die Bilder
@@ -2182,6 +2281,7 @@ const aside = struct {
         wanted.store(false, .monotonic);
         p.pyr_hurry(w.ctx, 0);
         fresh = true;
+        asked = 0;
         turn.broadcast();
         return true;
     }
@@ -2205,13 +2305,25 @@ const aside = struct {
         const v = w.due orelse return;
         w.due = null;
         files.urgent();
+        const given = inbox.empty(w, @max(now() + 1, @min(now() + work_ms, free() - tail)));
         rc = done(w.tend(v));
         if (rc == 0) rc = done(w.recenter());
+        if (rc == 0) rc = given;
+        const last = inbox.last(w); // was schon da ist, geht hinüber, solange die Karte noch zeichnet
+        if (rc == 0) rc = last;
         w.told = w.stats;
     }
-    /// Holt die Welt zurück: Der Faden hört beim nächsten Schritt auf, den Rest macht er im nächsten Bild
-    fn end(w: *World) void {
+    /// Holt die Welt zurück: Der Faden hört beim nächsten Schritt auf, den Rest macht er im nächsten Bild.
+    /// Mit `patient` erst, wenn auch die Karte bald fertig ist: vorher könnte das Spiel nichts mit ihr anfangen.
+    fn end(w: *World, patient: bool) void {
         lock.lock();
+        if (patient) while (job != null) {
+            const left = free() - lead_ms - now();
+            if (left < 0.1 or p.pyr_render_done(w.ctx) != 0) break;
+            turn.waitFor(&lock, @min(left, 0.5));
+        };
+        // Wer auf ihn warten musste, hat verpasst, wann die Karte fertig war
+        if (patient and p.pyr_render_done(w.ctx) != 0) takes = @min(takes, now() - begun);
         if (job != null) {
             wanted.store(true, .monotonic);
             p.pyr_hurry(w.ctx, 1);
@@ -2219,19 +2331,100 @@ const aside = struct {
         while (job != null) turn.wait(&lock);
         wanted.store(false, .monotonic);
         p.pyr_hurry(w.ctx, 0);
+        if (draws and asked == 0) asked = now();
         const first = fresh and draws;
         if (draws) fresh = false;
         lock.unlock();
-        if (draws and w.due != null) return work(w);
+        if (draws and w.due != null) work(w);
+        const given = if (patient) 0 else inbox.empty(w, std.math.inf(f64));
+        const last = inbox.last(w);
+        if (rc == 0) rc = if (given != 0) given else last;
         if (!first) return;
     }
 };
 /// Die Welt für einen Aufruf aus dem Spiel; auch für das, was die Welt selbst beim Spiel nachfragt
 fn mine() ?*World {
     const w = world orelse return null;
-    if (!aside.here) aside.end(w);
+    if (!aside.here) aside.end(w, false);
     return w;
 }
+/// Was das Spiel abgibt, ohne auf die Welt zu warten: der Nebenfaden arbeitet meist noch darin
+const inbox = struct {
+    const Item = union(enum) {
+        section: struct { at: [3]i32, states: ?*[4096]u16, one: u16 },
+        leave: [2]i32,
+        picture: struct { tile: u32, id: u32 },
+        serve,
+    };
+    var items: std.ArrayList(Item) = .empty;
+    var taken: std.ArrayList(Item) = .empty; // was `empty` gerade abarbeitet
+    var next: usize = 0; // so weit ist es damit
+    var bodies: ?struct { tick: u32, partial: f32 } = null;
+    var dust: ?struct { list: [*]p.Particle, count: u32, origin: [3]f64 } = null;
+
+    /// Falsch: gleich selbst machen
+    fn open() bool {
+        const w = world orelse return false;
+        return aside.open and aside.draws and !aside.here and !w.landing;
+    }
+    fn put(x: Item) c_int {
+        aside.lock.lock();
+        defer aside.lock.unlock();
+        items.append(gpa, x) catch |e| {
+            drop(x);
+            return done(e);
+        };
+        return 0;
+    }
+    fn drop(x: Item) void {
+        if (x == .section) if (x.section.states) |q| gpa.destroy(q);
+    }
+    /// Das Spiel erledigt alles, wenn es die Welt ohnehin hat; der Nebenfaden zu Beginn seiner Arbeit nur,
+    /// was bis `until` geht: Chunks kommen in Schüben. Die Reihenfolge bleibt.
+    fn empty(w: *World, until: f64) c_int {
+        var bad: c_int = 0;
+        while (true) {
+            if (next == taken.items.len) {
+                taken.clearRetainingCapacity();
+                next = 0;
+                aside.lock.lock();
+                std.mem.swap(std.ArrayList(Item), &items, &taken);
+                aside.lock.unlock();
+                if (taken.items.len == 0) return bad;
+            }
+            const x = taken.items[next];
+            next += 1;
+            defer drop(x);
+            const rc = done(switch (x) {
+                .section => |q| w.section(q.at, q.states, q.one),
+                .leave => |q| w.leave(q[0], q[1]),
+                .picture => |q| w.kinds.show(w.ctx, q.tile, q.id),
+                .serve => w.kinds.serve(w.ctx),
+            });
+            if (rc != 0) bad = rc;
+            if (now() > until or until != std.math.inf(f64) and aside.wanted.load(.monotonic)) return bad;
+        }
+    }
+    /// Was schon ins nächste Bild gehört
+    fn last(w: *World) c_int {
+        aside.lock.lock();
+        const crew = bodies;
+        const motes = dust;
+        bodies = null;
+        dust = null;
+        aside.lock.unlock();
+        var bad: c_int = 0;
+        if (crew) |q| {
+            const rc = done(w.showBodies(q.tick, q.partial));
+            if (rc != 0) bad = rc;
+        }
+        if (motes) |q| {
+            const rc = done(w.showDust(q.list[0..q.count], q.origin));
+            if (rc != 0) bad = rc;
+        }
+        return bad;
+    }
+};
 export fn pmc_error() [*:0]const u8 {
     return @ptrCast(&message);
 }
@@ -2293,10 +2486,18 @@ export fn pmc_haze(r: f32, g: f32, b: f32) c_int {
 }
 /// y in Abschnitten ab dem Boden (-64)
 export fn pmc_section(x: i32, y: i32, z: i32, states: ?*const [4096]u16, one: u32) c_int {
+    const at = [3]i32{ x, y, z };
+    const all: u16 = @intCast(@min(one, 65535));
+    if (inbox.open()) {
+        const own = if (states != null) gpa.create([4096]u16) catch |e| return done(e) else null;
+        if (own) |q| q.* = states.?.*;
+        return inbox.put(.{ .section = .{ .at = at, .states = own, .one = all } });
+    }
     const w = mine() orelse return 1;
-    return done(w.section(.{ x, y, z }, states, @intCast(@min(one, 65535))));
+    return done(w.section(at, states, all));
 }
 export fn pmc_leave(x: i32, z: i32) c_int {
+    if (inbox.open()) return inbox.put(.{ .leave = .{ x, z } });
     const w = mine() orelse return 1;
     return done(w.leave(x, z));
 }
@@ -2328,9 +2529,11 @@ export fn pmc_prepare(eye: *const [3]f64, view: ?*const View) c_int {
     return if (more) -1 else 0;
 }
 export fn pmc_frame(view: *const View) c_int {
-    const w = mine() orelse return 1;
+    const w = world orelse return 1;
+    if (!aside.here) aside.end(w, aside.draws and !w.landing);
     if (aside.rc != 0) return aside.rc;
     aside.draws = true;
+    aside.beginFrame();
     files.urgent();
     const x = done(w.frame(view));
     w.told = w.stats;
@@ -2384,20 +2587,24 @@ export fn pmc_crowd_pose(slot: u32, tick: u32, span: u32, rows: [*]const Crowd.R
 }
 /// Alles Bewegte für das nächste Bild
 export fn pmc_crowd_show(tick: u32, partial: f32) c_int {
+    if (inbox.open()) {
+        aside.lock.lock();
+        defer aside.lock.unlock();
+        inbox.bodies = .{ .tick = tick, .partial = partial };
+        return 0;
+    }
     const w = mine() orelse return 1;
-    if (!w.opened) return 0;
-    const list = crowd.show(tick, partial, .{ @floatFromInt(w.base[0]), -64, @floatFromInt(w.base[1]) }) catch |e| return done(e);
-    w.stats.bodies = @intCast(list.len);
-    return done(check(p.pyr_set_movers(w.ctx, list.ptr, @intCast(list.len))));
+    return done(w.showBodies(tick, partial));
 }
 export fn pmc_particles(list: [*]p.Particle, count: u32, origin: *const [3]f64) c_int {
+    if (inbox.open()) {
+        aside.lock.lock();
+        defer aside.lock.unlock();
+        inbox.dust = .{ .list = list, .count = count, .origin = origin.* };
+        return 0;
+    }
     const w = mine() orelse return 1;
-    if (!w.opened) return 0;
-    const at = w.local(origin.*);
-    for (list[0..count]) |*q| for (&q.position, at) |*a, b| {
-        a.* += b;
-    };
-    return done(check(p.pyr_set_particles(w.ctx, list, count)));
+    return done(w.showDust(list[0..count], origin.*));
 }
 /// Aus jedem Faden, ohne Welt
 export fn pmc_picture_bytes(size: u32) usize {
@@ -2408,14 +2615,17 @@ export fn pmc_press(size: u32, color: [*]const u8, surface: [*]const u8, out: [*
 }
 /// Bild einer Bewegung: Es kommt nebenher auf die Karte. Nummer des Auftrags; 0: ging nicht
 export fn pmc_offer_picture(data: [*]const u8, bytes: usize) u32 {
-    const w = mine() orelse return 0;
-    return w.kinds.offer(w.ctx, data[0..bytes]) catch |e| {
+    const w = world orelse return 0;
+    const x = w.kinds.offer(data[0..bytes]) catch |e| {
         _ = done(e);
         return 0;
     };
+    const rc = if (inbox.open()) inbox.put(.serve) else if (mine()) |q| done(q.kinds.serve(q.ctx)) else 1;
+    return if (rc == 0) x else 0;
 }
 /// Nummer des Bilds; 0: noch nicht, -1: ging nicht
 export fn pmc_take_picture(ticket: u32) c_int {
+    if (inbox.open() and world.?.kinds.pending(ticket)) return if (inbox.put(.serve) == 0) 0 else -1; // der Nebenfaden könnte aufgehört haben
     const w = mine() orelse return -1;
     const id = w.kinds.take(w.ctx, ticket) catch |e| {
         _ = done(e);
@@ -2424,6 +2634,7 @@ export fn pmc_take_picture(ticket: u32) c_int {
     return if (id) |x| @intCast(x) else -1;
 }
 export fn pmc_show_picture(tile: u32, id: u32) c_int {
+    if (inbox.open()) return inbox.put(.{ .picture = .{ .tile = tile, .id = id } });
     const w = mine() orelse return 1;
     return done(w.kinds.show(w.ctx, tile, id));
 }
@@ -2431,3 +2642,5 @@ export fn pmc_sprite(index: u32, size: u32, rgba: [*]const u8) c_int {
     const w = mine() orelse return 1;
     return done(check(p.pyr_set_sprite(w.ctx, index, size, @ptrCast(rgba))));
 }
+
+

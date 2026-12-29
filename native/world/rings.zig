@@ -414,7 +414,7 @@ fn clean(q: *Rings, ctx: *p.Context, ms: f64, now: bool) !void {
         if (files.now() - from > ms) return;
         const l = &q.levels[top.level];
         var n: usize = 0;
-        while (n < 8 or ms == std.math.inf(f64)) : (n += 1) {
+        while (n < 1 or ms == std.math.inf(f64)) : (n += 1) {
             const x = q.later.getLastOrNull() orelse break;
             if (x.level != top.level) break;
             _ = q.later.pop();
@@ -858,12 +858,10 @@ pub fn veil(q: *Rings, ctx: *p.Context, eye: [3]f64, came: anytype, ms: f64) !bo
             any = true;
         }
         for (gone.items, 0..) |t, i| {
-            if (i & 3 == 0) {
-                try q.flush(ctx, l);
-                if (files.now() - from > ms) {
-                    q.unswept = true;
-                    break;
-                }
+            try q.flush(ctx, l); // eine Kachel nach der anderen: jede kostet Millisekunden
+            if (i != 0 and files.now() - from > ms) {
+                q.unswept = true;
+                break;
             }
             try q.remove(l, t);
             any = true;

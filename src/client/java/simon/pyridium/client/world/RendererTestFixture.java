@@ -25,6 +25,7 @@ public final class RendererTestFixture {
 	private RendererTestFixture() {
 	}
 
+	private static double[] flight;
 	private static long titleSince, worldSince;
 	private static int opened;
 
@@ -70,6 +71,12 @@ public final class RendererTestFixture {
 			}
 		}
 		double now = (System.currentTimeMillis() - start) * 1e-3;
+		if (flight != null) {
+			var me = mc.player;
+			me.setPos(me.getX() + flight[0] / 20, me.getY() + Math.clamp(flight[1] - me.getY(), -2, 2), me.getZ());
+			me.setYRot(me.getYRot() + (float) flight[2] / 20);
+			me.setXRot((float) flight[3]);
+		}
 		var server = mc.getSingleplayerServer();
 		while (!steps.isEmpty() && steps.getFirst().at <= now) {
 			String command = steps.removeFirst().command;
@@ -81,6 +88,10 @@ public final class RendererTestFixture {
 			if (command.startsWith("lan ")) { // für einen zweiten Client auf diesem Rechner, ohne Anmeldung
 				server.setUsesAuthentication(false);
 				LOGGER.info("Pyridium: Test: offen {}", server.publishServer(net.minecraft.server.MinecraftServer.MultiplayerScope.LAN, true, Integer.parseInt(command.substring(4))));
+				continue;
+			}
+			if (command.startsWith("flug ")) { // gleichmäßig nach Osten: Blöcke/s, Höhe, Drehung in Grad/s, Neigung
+				flight = java.util.Arrays.stream(command.substring(5).split(" ")).mapToDouble(Double::parseDouble).toArray();
 				continue;
 			}
 			if (command.startsWith("fern ")) { // Fernsicht in Chunks
