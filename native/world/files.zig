@@ -20,6 +20,10 @@ const w = struct {
     extern "kernel32" fn GetFileSizeEx(Handle, *i64) callconv(.winapi) c_int;
     extern "kernel32" fn GetFileAttributesExW([*:0]const u16, u32, *Attributes) callconv(.winapi) c_int;
     extern "kernel32" fn MoveFileExW([*:0]const u16, [*:0]const u16, u32) callconv(.winapi) c_int;
+    const Found = extern struct { attributes: u32, times: [6]u32, size: [2]u32, spare: [2]u32, name: [260]u16, short: [14]u16 };
+    extern "kernel32" fn FindFirstFileW([*:0]const u16, *Found) callconv(.winapi) usize;
+    extern "kernel32" fn FindNextFileW(usize, *Found) callconv(.winapi) c_int;
+    extern "kernel32" fn FindClose(usize) callconv(.winapi) c_int;
     extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.winapi) c_int;
     extern "kernel32" fn CreateFileMappingW(Handle, ?*anyopaque, u32, u32, u32, ?[*:0]const u16) callconv(.winapi) ?Handle;
     extern "kernel32" fn MapViewOfFile(Handle, u32, u32, u32, usize) callconv(.winapi) ?*anyopaque;
@@ -145,6 +149,41 @@ pub fn remove(name: [:0]const u8) void {
     }
     var a: [4200:0]u16 = undefined;
     _ = w.DeleteFileW(w.wide(&a, name) orelse return);
+}
+
+/// Alle Regionen `r.<x>.<z>.mca` eines Ordners
+pub fn list(gpa: std.mem.Allocator, folder: []const u8, out: *std.ArrayList([2]i32)) !void {
+    var path: [4200]u8 = undefined;
+    if (windows) {
+        var a: [4200:0]u16 = undefined;
+        var x: w.Found = undefined;
+        const h = w.FindFirstFileW(w.wide(&a, try std.fmt.bufPrintSentinel(&path, "{s}/r.*.mca", .{folder}, 0)) orelse return, &x);
+        if (h == w.invalid) return;
+        defer _ = w.FindClose(h);
+        while (true) {
+            var text: [260]u8 = undefined;
+            const n = std.mem.indexOfScalar(u16, &x.name, 0) orelse x.name.len;
+            for (text[0..n], x.name[0..n]) |*t, q| t.* = if (q < 128) @intCast(q) else 0;
+            if (regionOf(text[0..n])) |r| try out.append(gpa, r);
+            if (w.FindNextFileW(h, &x) == 0) return;
+        }
+    }
+    const d = c.opendir(try std.fmt.bufPrintSentinel(&path, "{s}", .{folder}, 0)) orelse return;
+    defer _ = c.closedir(d);
+    while (c.readdir(d)) |e| if (regionOf(std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&e.name)), 0))) |r| try out.append(gpa, r);
+}
+fn regionOf(text: []const u8) ?[2]i32 {
+    var it = std.mem.splitScalar(u8, text, '.');
+    if (!std.mem.eql(u8, it.first(), "r")) return null;
+    const x = std.fmt.parseInt(i32, it.next() orelse return null, 10) catch return null;
+    const z = std.fmt.parseInt(i32, it.next() orelse return null, 10) catch return null;
+    if (!std.mem.eql(u8, it.next() orelse return null, "mca") or it.next() != null) return null;
+    // die Welt endet bei 30 Millionen Blöcken; alles andere ist keine Region
+    return if (@max(@abs(x), @abs(z)) > 1 << 16) null else .{ x, z };
+}
+test "Namen von Regionen" {
+    try std.testing.expectEqual([2]i32{ -3, 12 }, regionOf("r.-3.12.mca").?);
+    for ([_][]const u8{ "r.1.mca", "r.1.2.mcc", "q.1.2.mca", "r.1.2.mca.alt", "r.99999999.2.mca" }) |t| try std.testing.expect(regionOf(t) == null);
 }
 
 /// Zeit der letzten Änderung und Größe; null, wenn es sie nicht gibt
@@ -273,7 +312,7 @@ fn hasten(thread: usize) usize {
 }
 /// Name dieses Fadens, wie ihn Werkzeuge zeigen
 pub fn title(text: [*:0]const u8) void {
-    if (builtin.os.tag == .linux) _ = linux.prctl(@intFromEnum(linux.PR.SET_NAME), @intFromPtr(text), 0, 0, 0);
+    if (builtin.os.tag == .linux) _ = linux.prctl(@backingInt(linux.PR.SET_NAME), @intFromPtr(text), 0, 0, 0);
 }
 fn yield(thread: usize, level: i32) void {
     _ = linux.syscall3(.setpriority, 0, thread, @as(usize, @intCast(level)));

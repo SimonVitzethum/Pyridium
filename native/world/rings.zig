@@ -11,6 +11,7 @@ const p = @import("pyrit");
 const files = @import("files.zig");
 const Kinds = @import("kinds.zig");
 const Data = @import("cache.zig").Data;
+const Atlas = @import("atlas.zig");
 const Rings = @This();
 const gpa = p.vault;
 
@@ -19,7 +20,8 @@ pub const Spot = extern struct { high: u16, grown: u16, block: u16, leaf: u16, s
 pub const Land = *const fn (h: i64, step: i32, x: i32, z: i32, out: *[256]Spot) callconv(.c) c_int;
 /// Was die Ringe zum Rechnen brauchen
 pub const From = struct {
-    land: Land,
+    land: ?Land, // was niemand gespeichert hat; null: das bleibt leer
+    atlas: ?*Atlas, // was gespeichert ist
     handle: i64,
     floor: u32, // unterste Schicht der Dimension im Feld
     kinds: *Kinds,
@@ -60,12 +62,13 @@ const Level = struct {
     radius: i32,
     over: bool, // liegt vielleicht über dem Feld: eine Kachel ist höchstens eine Region
     left: u32 = 0, // Aufträge, die noch fehlen
+    front: u32 = 0, // davon im Blickfeld
     fn size(l: *const Level) i32 {
         return l.tile * 16 * l.cell;
     }
 };
 const Late = struct { level: u8, at: [2]i32, keep: Mask };
-const Job = struct { level: u8, at: [2]i32, need: Mask };
+const Job = struct { level: u8, at: [2]i32, need: Mask, front: bool = true };
 const Result = struct { job: Job, places: std.ArrayList([3]i32) = .empty, data: std.ArrayList(Data) = .empty, used: Kinds.Set = .empty, fits: bool = true, next: ?*Result = null };
 
 levels: [12]Level = undefined,
@@ -75,6 +78,7 @@ pixel: f64 = 0, // so weit weg ist ein Block einen Bildpunkt groß; 0: keine Rin
 most: i32 = 1 << 18, // so weit soll der äußerste Ring reichen: 16384 Chunks
 staged: i32 = 0, // dafür sind die Stufen gemacht
 mid: [2]i32 = @splat(0),
+facing: [2]f32 = @splat(0), // dorthin sah die Kamera beim letzten `plan`
 keep: bool = false, // auch unter dem genauen Gelände liegt alles bereit, nur verborgen: das Feld zieht gleich um
 threads: [64]?std.Thread = @splat(null),
 stop: std.atomic.Value(bool) = .init(false),
@@ -128,6 +132,15 @@ pub fn pixelFor(height: u32) f64 {
 pub fn strayed(q: *const Rings, eye: [3]f64) bool {
     if (!q.open()) return false;
     for (q.mid, [2]f64{ eye[0], eye[2] }) |m, e| if (@abs(e - @as(f64, @floatFromInt(m))) > loose) return true;
+    return false;
+}
+
+/// Es fehlt noch etwas, und die Kamera sieht inzwischen woanders hin
+pub fn turned(q: *const Rings, facing: [2]f32) bool {
+    const a = @sqrt(facing[0] * facing[0] + facing[1] * facing[1]);
+    const b = @sqrt(q.facing[0] * q.facing[0] + q.facing[1] * q.facing[1]);
+    if (q.full or a < 0.3 or b < 0.3 or facing[0] * q.facing[0] + facing[1] * q.facing[1] > 0.96 * a * b) return false;
+    for (q.levels[0..q.count]) |*l| if (l.left != 0) return true;
     return false;
 }
 
@@ -285,7 +298,7 @@ fn stage(q: *Rings, ctx: *p.Context, pixel: f64) !void {
 }
 /// Richtet alles auf die Kamera aus und rechnet, was dafür fehlt. `base`: wo das Feld beginnt;
 /// `came`: ob das genaue Gelände einer Region schon da ist
-pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, eye: [3]f64, came: anytype) !void {
+pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, eye: [3]f64, facing: [2]f32, came: anytype) !void {
     q.pause();
     try q.collect();
     try q.settle(ctx, std.math.inf(f64));
@@ -293,6 +306,7 @@ pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, e
     if (q.pixel != pixel) try q.clear(ctx);
     if (q.pixel != pixel or q.staged != q.most) try q.stage(ctx, pixel);
     q.from = from;
+    q.facing = facing;
     if (q.seams == null) if (gpa.create(Seams) catch null) |m| {
         for (&m.slots) |*x| x.* = .{};
         q.seams = m;
@@ -303,6 +317,44 @@ pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, e
         const to: i32 = @intFromFloat(@round(e / 1024) * 1024);
         gentle = gentle and @abs(to - m.*) <= stride;
         m.* = to;
+    }
+    // Was neu gespeichert ist, wird noch einmal gerechnet; bis dahin bleibt zu sehen, was dort steht
+    var fresh = if (from.atlas) |a| a.take() else std.ArrayList([2]i32).empty;
+    defer fresh.deinit(gpa);
+    for (q.levels[0..q.count], 0..) |*l, number| {
+        const s = l.size();
+        var some: p.Map([2]i32, Mask) = .empty;
+        defer some.deinit(gpa);
+        for (fresh.items) |r| {
+            // eine Zelle weiter: dort hängen die Seiten davon ab
+            const w = 16 * l.cell;
+            const from_ = [2]i32{ @divFloor(r[0] * region - l.cell, w), @divFloor(r[1] * region - l.cell, w) };
+            const to = [2]i32{ @divFloor((r[0] + 1) * region - 1 + l.cell, w), @divFloor((r[1] + 1) * region - 1 + l.cell, w) };
+            var z = from_[1];
+            while (z <= to[1]) : (z += 1) {
+                var x = from_[0];
+                while (x <= to[0]) : (x += 1) {
+                    const e = try some.getOrPut(gpa, .{ @divFloor(x * w, s), @divFloor(z * w, s) });
+                    if (!e.found_existing) e.value_ptr.* = .empty;
+                    e.value_ptr.set(seat(l, x, z));
+                }
+            }
+        }
+        var it = some.iterator();
+        while (it.next()) |e| if (l.held.get(e.key_ptr.*)) |h| {
+            h.done = h.done.differenceWith(e.value_ptr.*);
+        };
+        var kept: usize = 0;
+        for (q.ready.items) |a| {
+            if (a.job.level == number and some.contains(a.job.at)) {
+                _ = q.waiting.fetchSub(@intCast(a.data.items.len), .monotonic);
+                drop(a);
+                continue;
+            }
+            q.ready.items[kept] = a;
+            kept += 1;
+        }
+        q.ready.shrinkRetainingCapacity(kept);
     }
     q.steady = if (gentle) @min(q.reach, @as(f64, @floatFromInt(q.most))) else 0;
     try check(p.pyr_place_rings(ctx, &.{ -@as(i64, base[0]), 0, -@as(i64, base[1]) }));
@@ -327,6 +379,8 @@ pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, e
         while (it.next()) |t| if (t[0] < l.lo[0] or t[1] < l.lo[1] or t[0] >= l.hi[0] or t[1] >= l.hi[1]) try gone.append(gpa, t.*);
         for (gone.items) |t| if (gentle) try q.later.append(gpa, .{ .level = number, .at = t, .keep = .empty }) else try q.remove(l, t);
         l.left = 0;
+        l.front = 0;
+        const order = Near{ .s = @floatFromInt(s), .eye = eye, .facing = facing };
         const first = q.jobs.items.len;
         const w = 16 * l.cell;
         var whole = Mask.empty;
@@ -361,15 +415,19 @@ pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, e
                     if (a.fits) {
                         need = need.differenceWith(a.job.need);
                         l.left += 1;
+                        a.job.front = order.front(a.job.at);
+                        l.front += @intFromBool(a.job.front);
                     }
                 };
                 if (need.count() == 0) continue;
-                try q.jobs.append(gpa, .{ .level = number, .at = .{ x, z }, .need = need });
+                const front = order.front(.{ x, z });
+                try q.jobs.append(gpa, .{ .level = number, .at = .{ x, z }, .need = need, .front = front });
                 l.left += 1;
+                l.front += @intFromBool(front);
             }
         }
         try q.flush(ctx, l);
-        std.mem.sort(Job, q.jobs.items[first..], Near{ .s = @floatFromInt(s), .eye = eye }, Near.less);
+        std.mem.sort(Job, q.jobs.items[first..], order, Near.less);
         hole = .{ .{ l.lo[0] * s, l.hi[0] * s }, .{ l.lo[1] * s, l.hi[1] * s } };
     }
     var n_: usize = 0;
@@ -381,6 +439,12 @@ pub fn plan(q: *Rings, ctx: *p.Context, from: From, base: [2]i32, height: u32, e
         drop(a);
     };
     q.ready.shrinkRetainingCapacity(n_);
+    // zuerst alles bis zum Horizont, wohin die Kamera sieht, dann der Rest ringsum
+    std.mem.sort(Job, q.jobs.items, {}, struct {
+        fn less(_: void, a: Job, b: Job) bool {
+            return a.front and !b.front;
+        }
+    }.less);
     std.mem.reverse(Late, q.later.items); // die feinsten zuerst
     q.measure();
     if (q.jobs.items.len == 0 or q.bare.load(.monotonic)) return;
@@ -432,6 +496,15 @@ fn remove(q: *Rings, l: *Level, t: [2]i32) !void {
 const Near = struct {
     s: f64,
     eye: [3]f64,
+    facing: [2]f32, // waagrecht; kurz, wenn es steil nach unten geht
+    /// Liegt die Kachel im Blickfeld, mit etwas Rand für ein Umsehen?
+    fn front(n: Near, a: [2]i32) bool {
+        const long = @sqrt(@as(f64, n.facing[0] * n.facing[0] + n.facing[1] * n.facing[1]));
+        if (long < 0.3) return true;
+        const x = (@as(f64, @floatFromInt(a[0])) + 0.5) * n.s - n.eye[0];
+        const z = (@as(f64, @floatFromInt(a[1])) + 0.5) * n.s - n.eye[2];
+        return (x * n.facing[0] + z * n.facing[1]) / long + n.s >= 0.5 * @sqrt(x * x + z * z);
+    }
     fn d(n: Near, a: [2]i32) f64 {
         const x = (@as(f64, @floatFromInt(a[0])) + 0.5) * n.s - n.eye[0];
         const z = (@as(f64, @floatFromInt(a[1])) + 0.5) * n.s - n.eye[2];
@@ -444,7 +517,7 @@ const Near = struct {
 fn measure(q: *Rings) void {
     q.reach = @max(q.steady, span / 2);
     for (q.levels[0..q.count]) |*l| {
-        if (l.left != 0) return;
+        if (l.front != 0) return; // die Luft wird klar, sobald im Blickfeld alles steht
         q.reach = @max(q.reach, @as(f64, @floatFromInt(l.radius)));
     }
 }
@@ -529,7 +602,27 @@ fn make(q: *Rings, job: Job) !?*Result {
     return r;
 }
 fn ask(q: *Rings, step: i32, x: i32, z: i32, out: *[256]Spot) bool {
-    if (q.from.land(q.from.handle, step, x, z, out) != 0) return true;
+    const known = if (q.from.atlas) |a| a.ask(step, x, z, out) else 0;
+    if (known != 0) for (out) |*o| if (o.block != Atlas.missing) {
+        o.high -|= @intCast(q.from.floor);
+        o.sea -|= @intCast(q.from.floor);
+    };
+    if (known == out.len) return true;
+    if (q.from.land) |land| {
+        var made: [256]Spot = undefined;
+        if (land(q.from.handle, step, x, z, if (known == 0) out else &made) != 0) {
+            if (known != 0) for (out, made) |*o, m| {
+                if (o.block == Atlas.missing) o.* = m;
+            };
+            return true;
+        }
+    }
+    if (q.from.atlas) |a| if (a.some.load(.monotonic)) { // ringsum ist einfach nichts
+        for (out) |*o| if (known == 0 or o.block == Atlas.missing) {
+            o.* = std.mem.zeroes(Spot);
+        };
+        return true;
+    };
     if (!q.stop.load(.monotonic)) q.bare.store(true, .monotonic);
     return false;
 }
@@ -692,8 +785,7 @@ fn build(q: *Rings, l: *const Level, r: *Result, a_: i32, b_: i32, sheet: *const
         const beside = [4]i32{ tops[mid_ - 1], tops[mid_ + 1], tops[mid_ - 18], tops[mid_ + 18] };
         for (beside, 0..) |n, d| {
             low = @min(low, if (n == 0) t - @max(1, @divFloor(12, c)) // eine Insel hat einen Boden
-            else if (n > 0) n
-            else t - @max(1, @divFloor(32, c)) - 2 * @max(0, beside[d ^ 1] - t)); // unbekannt: reichlich
+            else if (n > 0) n else t - @max(1, @divFloor(32, c)) - 2 * @max(0, beside[d ^ 1] - t)); // unbekannt: reichlich
         }
         low = std.math.clamp(low, 0, t - 1);
         const ground = try F.cell(F.ctx, s.block);
@@ -784,9 +876,15 @@ pub fn receive(q: *Rings, ctx: *p.Context, ms: f64, eye: [3]f64, came: anytype) 
         const before = files.now();
         defer for (batch.items[0..n]) |r| drop(r);
         const l = &q.levels[batch.items[0].job.level];
+        var worn: std.ArrayList(Data) = .empty; // abgelöst, frei erst nach dem Tausch auf der Karte
+        defer {
+            for (worn.items) |d| d.free(gpa);
+            worn.deinit(gpa);
+        }
         for (batch.items[0..n]) |r| {
             _ = q.waiting.fetchSub(@intCast(r.data.items.len), .monotonic);
             l.left -= 1;
+            l.front -= @intFromBool(r.job.front);
             const real = l.over and came.has(regionOf(l, r.job.at)); // inzwischen steht das Genaue
             if (real and !q.keep and !came.leaves(regionOf(l, r.job.at))) continue;
             const e = try l.held.getOrPut(gpa, r.job.at);
@@ -797,6 +895,24 @@ pub fn receive(q: *Rings, ctx: *p.Context, ms: f64, eye: [3]f64, came: anytype) 
                 if (l.over) try check(p.pyr_show_ring_tile(ctx, l.id, &r.job.at, @intFromBool(e.value_ptr.*.shown)));
             }
             const h = e.value_ptr.*;
+            // was dort bisher stand, löst das Neue im selben Zug ab
+            var k: usize = 0;
+            while (k < h.places.items.len) {
+                const spot = h.places.items[k];
+                if (!r.job.need.isSet(seat(l, spot[0], spot[2]))) {
+                    k += 1;
+                    continue;
+                }
+                const again = for (r.places.items) |x| {
+                    if (std.meta.eql(x, spot)) break true;
+                } else false;
+                try worn.append(gpa, h.data.items[k]);
+                _ = h.places.swapRemove(k);
+                _ = h.data.swapRemove(k);
+                if (again) continue;
+                try at.append(gpa, spot);
+                try packs.append(gpa, null);
+            }
             h.done.setUnion(r.job.need);
             if (r.data.items.len == 0) continue;
             try h.places.ensureUnusedCapacity(gpa, r.data.items.len);
@@ -807,7 +923,7 @@ pub fn receive(q: *Rings, ctx: *p.Context, ms: f64, eye: [3]f64, came: anytype) 
             h.data.appendSliceAssumeCapacity(r.data.items);
             r.data.clearRetainingCapacity();
         }
-        if (l.left == 0) q.measure();
+        if (l.front == 0) q.measure();
         if (at.items.len == 0) continue;
         try check(p.pyr_set_ring_sections(ctx, l.id, at.items.ptr, packs.items.ptr, @intCast(at.items.len)));
         any = true;

@@ -282,7 +282,9 @@ public final class Arrival {
 	static boolean complete() {
 		long now = System.nanoTime() / 1_000_000;
 		if (first == 0) first = now;
-		return WorldNative.land(AROUND, CLOSE, now - first > PATIENCE);
+		// Ist der Ladebildschirm schon weg, sieht man die Lücken: dann soll die Ferne nicht noch länger warten
+		boolean open = !(Minecraft.getInstance().gui.screen() instanceof LevelLoadingScreen);
+		return WorldNative.land(AROUND, CLOSE, now - first > (open ? 300 : PATIENCE));
 	}
 
 	static void report(Minecraft mc) {

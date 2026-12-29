@@ -10,6 +10,8 @@ const p = @import("pyrit");
 const files = @import("files.zig");
 comptime {
     _ = @import("paint.zig");
+    _ = @import("atlas.zig");
+    _ = @import("files.zig");
 }
 const regions = @import("regions.zig");
 const sky = @import("sky.zig");
@@ -17,6 +19,7 @@ const Cache = @import("cache.zig");
 const Kinds = @import("kinds.zig");
 const Crowd = @import("crowd.zig");
 const Rings = @import("rings.zig");
+const Atlas = @import("atlas.zig");
 const Data = Cache.Data;
 const Allocator = std.mem.Allocator;
 const tall = regions.tall;
@@ -68,8 +71,25 @@ pub const Look = extern struct {
     table_bytes: u32,
     stone: u32, // eine volle Form: steht für Verborgenes
 };
-pub const View = extern struct { eye: [3]f64, forward: [3]f32, up: [3]f32, fov_y: f32, time: f32, sun: [3]f32, day: f32, budget_ms: f32, rain: f32, drops: f32, snowing: f32, // rain: wie bedeckt der Himmel ist, drops: ob es hier regnet, snowing: ob es schneit
-    cold: f32, clouds: f32, flash: f32, ripple_count: u32, flash_at: [3]f64, ripples: ?[*]const p.Ripple }; // cold: ob Schnee liegen bliebe, flash: Blitz gerade, ripples: Ringe im Wasser, vom Auge aus
+pub const View = extern struct {
+    eye: [3]f64,
+    forward: [3]f32,
+    up: [3]f32,
+    fov_y: f32,
+    time: f32,
+    sun: [3]f32,
+    day: f32,
+    budget_ms: f32,
+    rain: f32,
+    drops: f32,
+    snowing: f32, // rain: wie bedeckt der Himmel ist, drops: ob es hier regnet, snowing: ob es schneit
+    cold: f32,
+    clouds: f32,
+    flash: f32,
+    ripple_count: u32,
+    flash_at: [3]f64,
+    ripples: ?[*]const p.Ripple,
+}; // cold: ob Schnee liegen bliebe, flash: Blitz gerade, ripples: Ringe im Wasser, vom Auge aus
 pub const Stats = extern struct { trace_ms: f32 = 0, filter_ms: f32 = 0, cpu_ms: f32 = 0, sections: u32 = 0, waiting: u32 = 0, regions_left: u32 = 0, free_mb: u32 = 0, bodies: u32 = 0, from_disk: u32 = 0, share: f32 = 1 };
 
 const gpa = p.vault;
@@ -263,6 +283,9 @@ const World = struct {
     at: [3]f64 = @splat(0), // das Auge im letzten Bild
     landed: u32 = 0, // Bilder, seit alles da ist
     wide: Rings = .{}, // weiter als das Feld
+    atlas: Atlas = .{}, // was außerhalb davon gespeichert ist
+    sorts: []Atlas.Sort = &.{},
+    told_at: f64 = 0, // da erfuhren die Ringe zuletzt davon
     sight: i64 = 1 << 18, // so weit soll man sehen, in Blöcken; 0: nur, was das Spiel selbst geladen hat
     holed: p.Map([2]i32, void) = .empty, // davon zeigt das Feld erst einen Teil
     asked: p.Map([2]i32, void) = .empty, // Regionen, die seit `halt` gesucht werden
@@ -272,6 +295,8 @@ const World = struct {
     rested: f64 = 0, // seit wann die Ringe dafür bereitstehen
     shed: usize = 0, // bis hierher ist geräumt, was dabei wegfällt
     early: ?p.RenderStats = null,
+    facing: [2]f32 = .{ 0, 0 }, // dorthin sieht die Kamera, waagrecht
+    mapped: bool = false, // die Übersicht dieser Dimension ist angefangen
     trim: bool = false, // das Feld hält mehr, als man noch sehen soll
     stand: bool = false, // ohne Ferne: die Ringe bleiben, bis die Chunks des Spiels wieder im Feld sind
     mist: f32 = clear_air, // Dunst, der gerade gilt
@@ -289,13 +314,26 @@ const World = struct {
         errdefer p.pyr_destroy(ctx);
         try Kinds.reserve(ctx);
         var hash = std.hash.Wyhash.init(4);
-        const states = look.states[0..look.state_count];
+        const states = try gpa.dupe(State, look.states[0..look.state_count]);
+        errdefer gpa.free(states);
+        const sorts = try gpa.alloc(Atlas.Sort, states.len);
+        errdefer gpa.free(sorts);
+        for (states, sorts) |*s, *o| {
+            o.* = switch (s.liquid >> 1) {
+                1 => .cover,
+                2 => .leaf,
+                3 => .snow,
+                4 => .water,
+                else => .nothing,
+            };
+            s.liquid &= 1;
+        }
         for ([_][]const u8{ look.names[0..look.name_bytes], std.mem.sliceAsBytes(states), std.mem.asBytes(&look.hash) }) |x| hash.update(x);
         const seen = hash.final();
         var path: [4200]u8 = undefined;
         const table = if (look.table_bytes != 0) try std.fmt.bufPrint(&path, "{s}/formen-{x:0>16}", .{ look.table[0..look.table_bytes], seen }) else "";
         @import("files.zig").calm();
-        w.* = .{ .ctx = ctx, .width = width, .height = height, .states = try gpa.dupe(State, states), .names = try .open(gpa, look.names[0..look.name_bytes]), .kinds = try .open(look.size, look.painter, look.form_count, table), .stone = look.stone };
+        w.* = .{ .ctx = ctx, .width = width, .height = height, .sorts = sorts, .states = states, .names = try .open(gpa, look.names[0..look.name_bytes]), .kinds = try .open(look.size, look.painter, look.form_count, table), .stone = look.stone };
         try check(p.pyr_set_fog(ctx, 0.00042, 127, 90)); // Meeresspiegel: 63 + 64
         w.cache.look = seen ^ w.kinds.seed;
         return w;
@@ -303,6 +341,8 @@ const World = struct {
     fn destroy(w: *World) void {
         w.halt();
         w.wide.deinit();
+        w.atlas.close();
+        gpa.free(w.sorts);
         if (w.painter) |t| t.join();
         if (w.canvas) |x| gpa.free(x);
         w.kinds.halt(w.ctx);
@@ -385,7 +425,8 @@ const World = struct {
     fn widen(w: *World) !void {
         w.unveiled = true;
         w.narrow = false;
-        const land = w.source.land orelse return w.wide.halt();
+        if (w.source.land == null and !w.atlas.some.load(.monotonic)) return w.wide.halt();
+        w.told_at = now();
         if (w.roof or !w.opened or w.sight == 0 and !w.stand) return w.wide.clear(w.ctx);
         const L = struct {
             fn cell(c: *anyopaque, state: u16) anyerror!u16 {
@@ -393,7 +434,19 @@ const World = struct {
                 return q.kinds.number(q.states[@min(q.states.len - 1, state)].full);
             }
         };
-        try w.wide.plan(w.ctx, .{ .land = land, .handle = w.source.handle, .floor = @intCast(w.source.floor), .kinds = &w.kinds, .ctx = w, .cell = L.cell }, w.base, w.height, w.at, Known{ .w = w });
+        try w.wide.plan(w.ctx, .{ .land = w.source.land, .atlas = &w.atlas, .handle = w.source.handle, .floor = @intCast(w.source.floor), .kinds = &w.kinds, .ctx = w, .cell = L.cell }, w.base, w.height, w.at, w.facing, Known{ .w = w });
+    }
+    /// Fängt an, die ganze gespeicherte Welt zu überblicken
+    fn chart(w: *World, eye: [3]f64) !void {
+        w.mapped = true;
+        if (w.roof or !w.cache.on()) return; // unter einer Decke sieht man nicht weit
+        const a = &w.atlas;
+        a.close();
+        a.look = w.cache.look ^ std.hash.Wyhash.hash(1, std.mem.sliceAsBytes(w.sorts));
+        a.names = &w.names;
+        a.sorts = w.sorts;
+        a.snow = w.names.look("minecraft:snow_block", &.{});
+        try a.open(w.folder, w.cache.folder, eye);
     }
     const Known = struct {
         w: *const World,
@@ -497,7 +550,7 @@ const World = struct {
                 while (it.next()) |r| try w.aged.put(gpa, r.*, {});
             }
             w.came.clearRetainingCapacity();
-        w.fresh.clearRetainingCapacity();
+            w.fresh.clearRetainingCapacity();
         }
         try w.seek(w.eye);
         w.narrow = true;
@@ -505,6 +558,8 @@ const World = struct {
     fn enter(w: *World, folder: []const u8, cache: []const u8, roof: bool, haze: ?*const [3]f32) !void {
         try w.empty(false);
         try w.wide.clear(w.ctx);
+        w.atlas.close();
+        w.mapped = false;
         try check(p.pyr_commit(w.ctx, null));
         w.mist = if (haze == null) clear_air else 0.0004;
         gpa.free(w.folder);
@@ -2051,6 +2106,7 @@ const World = struct {
         // Das vorige Bild ist jetzt fertig oder fast; dieses wartet nicht auf sein Ende: während die
         // Karte zeichnet, bereitet das Spiel das nächste vor
         w.at = v.eye;
+        w.facing = .{ v.forward[0], v.forward[2] };
         const start = now();
         var near_edge = false;
         if (w.opened) {
@@ -2167,6 +2223,9 @@ const World = struct {
                 if (now() > until or aside.wanted.load(.monotonic)) break;
             }
         } else w.starved += 1;
+        if (!w.mapped and !w.landing) try w.chart(v.eye);
+        if (w.atlas.news.load(.monotonic) != 0 and now() - w.told_at > if (w.atlas.busy.load(.monotonic)) @as(f64, 5000) else 300) w.narrow = true;
+        if (now() - w.told_at > 1000 and w.wide.turned(w.facing)) w.narrow = true;
         if (w.wide.strayed(v.eye)) w.narrow = true; // bleibt so: ab jetzt rechnet niemand mehr
         if (w.narrow and !w.landing and try w.wide.lull(w.ctx, 1) and !w.putOff()) {
             try w.widen();
@@ -2642,5 +2701,3 @@ export fn pmc_sprite(index: u32, size: u32, rgba: [*]const u8) c_int {
     const w = mine() orelse return 1;
     return done(check(p.pyr_set_sprite(w.ctx, index, size, @ptrCast(rgba))));
 }
-
-

@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const File = @import("files.zig").File;
+const inflate = @import("inflate.zig");
 
 pub const tall = 384;
 pub const Chunk = [tall * 256]u16; // x + 16 (z + 16 y)
@@ -142,12 +143,13 @@ const Cursor = struct {
 
 /// Arbeitsspeicher eines Fadens
 pub const Scratch = struct {
-    raw: [1 << 20]u8 align(8),
-    nbt: [1 << 23]u8,
-    window: [std.compress.flate.max_window_len]u8,
+    raw: [(1 << 20) + inflate.slack_in]u8 align(8),
+    nbt: [(1 << 23) + inflate.slack_out]u8,
+    tables: inflate.Tables,
     head: [1024]u32, // Verzeichnis der zuletzt benutzten Region
     region: ?[2]i32,
     file: ?File,
+    size: usize = 0, // so groß war der letzte Chunk gepackt
 
     pub fn create(gpa: Allocator) !*Scratch {
         const s = try gpa.create(Scratch);
@@ -160,8 +162,19 @@ pub const Scratch = struct {
         gpa.destroy(s);
     }
 
+    /// Vergisst die offene Region
+    pub fn leave(s: *Scratch) void {
+        if (s.file) |f| f.close();
+        s.file = null;
+        s.region = null;
+    }
     /// Liest einen Chunk als Nummern aus `names`; false: nicht da oder nicht fertig
     pub fn read(s: *Scratch, folder: []const u8, cx: i32, cz: i32, names: *const Names, out: *Chunk) !bool {
+        const len = try s.unpack(folder, cx, cz) orelse return false;
+        return decode(s.nbt[0..len], names, out);
+    }
+    /// Entpackt einen Chunk nach `nbt`; so viele Bytes
+    pub fn unpack(s: *Scratch, folder: []const u8, cx: i32, cz: i32) !?usize {
         const r = [2]i32{ cx >> 5, cz >> 5 };
         if (s.region == null or !std.meta.eql(s.region.?, r)) {
             if (s.file) |f| f.close();
@@ -173,21 +186,19 @@ pub const Scratch = struct {
             if (got != 4096) @memset(&s.head, 0);
         }
         const o = std.mem.bigToNative(u32, s.head[@intCast((cx & 31) + 32 * (cz & 31))]);
-        if (o == 0) return false;
-        const length = @min(s.raw.len, @as(usize, o & 255) * 4096);
+        if (o == 0) return null;
+        const length = @min(s.raw.len - inflate.slack_in, @as(usize, o & 255) * 4096);
         const got = s.file.?.read(s.raw[0..length], @as(u64, o >> 8) * 4096);
-        if (got < 5) return false;
+        if (got < 5) return null;
         const n = std.mem.readInt(u32, s.raw[0..4], .big);
         if (s.raw[4] != 2 or n < 2 or n + 4 > got) return error.BadChunk;
-        var in = std.Io.Reader.fixed(s.raw[5..][0 .. n - 1]);
-        var z = std.compress.flate.Decompress.init(&in, .zlib, &s.window);
-        const len = z.reader.readSliceShort(&s.nbt) catch return error.BadChunk;
-        if (len == s.nbt.len) return error.BadChunk;
-        return decode(s.nbt[0..len], names, out);
+        const len = try inflate.zlib(&s.tables, s.raw[5..], n - 1, &s.nbt);
+        s.size = n;
+        return len;
     }
 };
 
-fn decode(data: []const u8, names: *const Names, out: *Chunk) !bool {
+pub fn decode(data: []const u8, names: *const Names, out: *Chunk) !bool {
     var s = Cursor{ .b = data };
     if (try s.int(u8) != 10) return error.BadChunk;
     _ = try s.text();

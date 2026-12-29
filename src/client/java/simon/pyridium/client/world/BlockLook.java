@@ -203,6 +203,15 @@ final class BlockLook {
 		give(look, lava != 0 ? look.lava : look.water, heights.reinterpret(256).toArray(ValueLayout.JAVA_BYTE), false, to);
 	}
 
+	/** Für die Übersicht aus der Höhe: 2 deckt den Boden, 4 Laub, 6 Schnee, 8 Wasser. Ohne Tags: im Menü gibt es sie noch nicht */
+	@SuppressWarnings("deprecation")
+	private static int seen(BlockState s) {
+		if (s.getBlock() instanceof net.minecraft.world.level.block.LeavesBlock) return 4;
+		if (s.is(Blocks.SNOW)) return 6;
+		if (s.isSolid() || s.is(Blocks.LAVA)) return 2;
+		return s.getFluidState().isEmpty() ? 0 : 8;
+	}
+
 	private static void give(BlockLook look, Source src, byte[] high, boolean full, MemorySegment to) {
 		MemorySegment out = to.reinterpret(8232);
 		out.fill((byte)0);
@@ -588,7 +597,7 @@ final class BlockLook {
 					}
 					states[3 * id] = 2 * have + 1;
 					states[3 * id + 1] = src.fluid != null ? 2 * have + 2 : 2 * have + 1;
-					states[3 * id + 2] = src.fluid != null ? 1 : 0;
+					states[3 * id + 2] = (src.fluid != null ? 1 : 0) | seen(s);
 					if (s == Blocks.WATER.defaultBlockState()) this.water = src;
 					if (s == Blocks.LAVA.defaultBlockState()) this.lava = src;
 					if (s == Blocks.STONE.defaultBlockState()) stone = 2 * have + 1;
