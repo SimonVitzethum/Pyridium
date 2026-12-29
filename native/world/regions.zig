@@ -101,6 +101,21 @@ pub const Names = struct {
     }
 };
 
+/// Zuletzt aufgeschlagene Einträge von Paletten: es sind fast immer dieselben
+const Memory = struct {
+    list: [4096]struct { key: u64 = 0, id: u16 = 0 } = @splat(.{}),
+    fn find(m: *Memory, names: *const Names, c: *Cursor, kind: u8) !u16 {
+        const from = c.p;
+        try c.skip(kind);
+        const key = std.hash.Wyhash.hash(kind, c.b[from..c.p]) | 1;
+        const e = &m.list[@intCast(key >> 52)];
+        if (e.key != key) {
+            var d = Cursor{ .b = c.b, .p = from };
+            e.* = .{ .key = key, .id = try names.find(&d, kind) };
+        }
+        return e.id;
+    }
+};
 const Cursor = struct {
     b: []const u8,
     p: usize = 0,
@@ -149,12 +164,13 @@ pub const Scratch = struct {
     head: [1024]u32, // Verzeichnis der zuletzt benutzten Region
     region: ?[2]i32,
     file: ?File,
-    size: usize = 0, // so groß war der letzte Chunk gepackt
+    memory: Memory,
 
     pub fn create(gpa: Allocator) !*Scratch {
         const s = try gpa.create(Scratch);
         s.region = null;
         s.file = null;
+        s.memory = .{};
         return s;
     }
     pub fn destroy(s: *Scratch, gpa: Allocator) void {
@@ -171,7 +187,7 @@ pub const Scratch = struct {
     /// Liest einen Chunk als Nummern aus `names`; false: nicht da oder nicht fertig
     pub fn read(s: *Scratch, folder: []const u8, cx: i32, cz: i32, names: *const Names, out: *Chunk) !bool {
         const len = try s.unpack(folder, cx, cz) orelse return false;
-        return decode(s.nbt[0..len], names, out);
+        return decode(s.nbt[0..len], names, &s.memory, out);
     }
     /// Entpackt einen Chunk nach `nbt`; so viele Bytes
     pub fn unpack(s: *Scratch, folder: []const u8, cx: i32, cz: i32) !?usize {
@@ -193,12 +209,23 @@ pub const Scratch = struct {
         const n = std.mem.readInt(u32, s.raw[0..4], .big);
         if (s.raw[4] != 2 or n < 2 or n + 4 > got) return error.BadChunk;
         const len = try inflate.zlib(&s.tables, s.raw[5..], n - 1, &s.nbt);
-        s.size = n;
         return len;
     }
 };
 
-pub fn decode(data: []const u8, names: *const Names, out: *Chunk) !bool {
+/// Alte Chunks stuft Minecraft beim Laden zurück, um einzelne Schritte nachzuholen; die Blöcke sind trotzdem alle da
+fn rerun(s: *Cursor) !bool {
+    var full = false;
+    while (true) {
+        const t = try s.int(u8);
+        if (t == 0) return full;
+        const name = try s.text();
+        if (t == 8 and std.mem.eql(u8, name, "target_status")) {
+            full = std.mem.endsWith(u8, try s.text(), "full");
+        } else try s.skip(t);
+    }
+}
+fn decode(data: []const u8, names: *const Names, memory: *Memory, out: *Chunk) !bool {
     var s = Cursor{ .b = data };
     if (try s.int(u8) != 10) return error.BadChunk;
     _ = try s.text();
@@ -209,8 +236,10 @@ pub fn decode(data: []const u8, names: *const Names, out: *Chunk) !bool {
         if (t == 0) break;
         const name = try s.text();
         if (t == 9 and std.mem.eql(u8, name, "sections")) sections = s;
-        if (t == 8 and std.mem.eql(u8, name, "Status")) {
-            full = std.mem.endsWith(u8, try s.text(), "full");
+        if (t == 8 and std.ascii.eqlIgnoreCase(name, "status")) {
+            full = std.mem.endsWith(u8, try s.text(), "full") or full;
+        } else if (t == 10 and std.mem.eql(u8, name, "retrogen")) {
+            full = try rerun(&s) or full;
         } else try s.skip(t);
     }
     if (!full) return false;
@@ -231,12 +260,12 @@ pub fn decode(data: []const u8, names: *const Names, out: *Chunk) !bool {
             if (t == 10 and std.mem.eql(u8, name, "block_states")) states = s;
             try s.skip(t);
         }
-        if (states) |*q| if (y >= -4 and y < tall / 16 - 4) try section(q, names, out[@as(usize, @intCast(y + 4)) * 4096 ..][0..4096]);
+        if (states) |*q| if (y >= -4 and y < tall / 16 - 4) try section(q, names, memory, out[@as(usize, @intCast(y + 4)) * 4096 ..][0..4096]);
     }
     return true;
 }
 
-fn section(s: *Cursor, names: *const Names, out: *[4096]u16) !void {
+fn section(s: *Cursor, names: *const Names, memory: *Memory, out: *[4096]u16) !void {
     var palette: [4096]u16 = undefined;
     var count: usize = 0;
     var words: []const u8 = "";
@@ -251,7 +280,7 @@ fn section(s: *Cursor, names: *const Names, out: *[4096]u16) !void {
             if (kind != 10 and kind != 8) return error.BadChunk;
             count = try s.int(u32);
             if (count > 4096) return error.BadChunk;
-            for (palette[0..count]) |*id| id.* = try names.find(s, kind);
+            for (palette[0..count]) |*id| id.* = try memory.find(names, s, kind);
         } else try s.skip(t);
     }
     if (count == 0) return;
@@ -265,6 +294,136 @@ fn section(s: *Cursor, names: *const Names, out: *[4096]u16) !void {
         o.* = palette[@min(count - 1, @as(usize, @intCast(word >> @intCast(i % each * bits) & mask)))];
     }
 }
+
+/// Eine ganze Region am Stück und daraus einzelne Blöcke, ohne je einen Chunk auszubreiten: für die
+/// Oberfläche genügen die paar Abschnitte, die man von oben sieht
+pub const Survey = struct {
+    pub const Part = struct { palette: Cursor = .{ .b = "" }, kind: u8 = 0, count: u32 = 0, words: []const u8 = "", ids: ?[]u16 = null, each: u32 = 1, bits: u32 = 0 };
+    data: []u8 = &.{},
+    size: usize = 0,
+    nbt: [(1 << 23) + inflate.slack_out]u8,
+    tables: inflate.Tables,
+    parts: [tall / 16]Part,
+    ids: [1 << 16]u16, // Paletten der angesehenen Abschnitte
+    used: usize,
+    memory: Memory,
+
+    pub fn create(gpa: Allocator) !*Survey {
+        const s = try gpa.create(Survey);
+        s.data = &.{};
+        s.size = 0;
+        s.memory = .{};
+        return s;
+    }
+    pub fn destroy(s: *Survey, gpa: Allocator) void {
+        gpa.free(s.data);
+        gpa.destroy(s);
+    }
+    pub fn load(s: *Survey, gpa: Allocator, path: [:0]const u8) !void {
+        s.size = 0;
+        const f = File.open(path) orelse return error.CannotRead;
+        defer f.close();
+        const n = f.length() orelse return error.CannotRead;
+        if (s.data.len < n + inflate.slack_in) {
+            gpa.free(s.data);
+            s.data = &.{};
+            s.data = try gpa.alloc(u8, n + n / 4 + inflate.slack_in);
+        }
+        s.size = f.read(s.data[0..n], 0);
+        if (s.size < 8192) return error.CannotRead;
+    }
+    /// Stellt Chunk x, z der Region bereit; false: nicht da oder nicht fertig
+    pub fn open(s: *Survey, x: usize, z: usize) !bool {
+        const o = std.mem.readInt(u32, s.data[4 * (x + 32 * z) ..][0..4], .big);
+        if (o == 0) return false;
+        const at = @as(usize, o >> 8) * 4096;
+        const most = @as(usize, o & 255) * 4096;
+        if (at + 5 > s.size) return false;
+        const n = std.mem.readInt(u32, s.data[at..][0..4], .big);
+        if (s.data[at + 4] != 2 or n < 2 or n + 4 > @min(most, s.size - at)) return error.BadChunk;
+        const len = try inflate.zlib(&s.tables, s.data[at + 5 ..], n - 1, &s.nbt);
+        s.parts = @splat(.{});
+        s.used = 0;
+        var c = Cursor{ .b = s.nbt[0..len] };
+        if (try c.int(u8) != 10) return error.BadChunk;
+        _ = try c.text();
+        var full = false;
+        var found = false;
+        while (!full or !found) { // dahinter kommt nichts, was man hier braucht
+            const t = try c.int(u8);
+            if (t == 0) break;
+            const name = try c.text();
+            if (t == 9 and std.mem.eql(u8, name, "sections")) {
+                found = true;
+                const kind = try c.int(u8);
+                const count = try c.int(u32);
+                if (kind == 10) for (0..count) |_| try s.part(&c);
+            } else if (t == 8 and std.ascii.eqlIgnoreCase(name, "status")) {
+                full = std.mem.endsWith(u8, try c.text(), "full") or full;
+            } else if (t == 10 and std.mem.eql(u8, name, "retrogen")) {
+                full = try rerun(&c) or full;
+            } else try c.skip(t);
+        }
+        return found and full;
+    }
+    fn part(s: *Survey, c: *Cursor) !void {
+        var y: i32 = -99;
+        var q = Part{};
+        while (true) {
+            const t = try c.int(u8);
+            if (t == 0) break;
+            const name = try c.text();
+            if (t == 1 and std.mem.eql(u8, name, "Y")) {
+                y = try c.int(i8);
+            } else if (t == 10 and std.mem.eql(u8, name, "block_states")) {
+                while (true) {
+                    const u = try c.int(u8);
+                    if (u == 0) break;
+                    const inner = try c.text();
+                    if (u == 12 and std.mem.eql(u8, inner, "data")) {
+                        q.words = try c.bytes(@as(usize, try c.int(u32)) * 8);
+                    } else if (u == 9 and std.mem.eql(u8, inner, "palette")) {
+                        q.kind = try c.int(u8);
+                        if (q.kind != 10 and q.kind != 8) return error.BadChunk;
+                        q.count = try c.int(u32);
+                        if (q.count > 4096) return error.BadChunk;
+                        q.palette = c.*;
+                        for (0..q.count) |_| try c.skip(q.kind);
+                    } else try c.skip(u);
+                }
+            } else try c.skip(t);
+        }
+        if (y >= -4 and y < tall / 16 - 4) s.parts[@intCast(y + 4)] = q;
+    }
+    /// Die Zustände, die in einem Abschnitt vorkommen
+    pub fn palette(s: *Survey, n: usize, names: *const Names) ![]const u16 {
+        const q = &s.parts[n];
+        if (q.ids) |x| return x;
+        if (s.used + q.count > s.ids.len) return error.BadChunk;
+        const ids = s.ids[s.used..][0..q.count];
+        s.used += q.count;
+        var c = q.palette;
+        for (ids) |*id| {
+            id.* = try s.memory.find(names, &c, q.kind);
+        }
+        if (q.words.len != 0 and q.count != 0) {
+            q.bits = @max(4, std.math.log2_int_ceil(u32, q.count));
+            q.each = 64 / q.bits;
+            if (q.words.len * q.each < 4096 * 8) return error.BadChunk;
+        }
+        q.ids = ids;
+        return ids;
+    }
+    /// Block x, y, z eines Abschnitts, dessen Palette schon aufgeschlagen ist
+    pub inline fn state(s: *const Survey, n: usize, x: usize, y: usize, z: usize) u16 {
+        const q = &s.parts[n];
+        const ids = q.ids.?;
+        if (q.words.len == 0) return ids[0];
+        const i: u32 = @intCast(x + 16 * (z + 16 * y));
+        const word = std.mem.readInt(u64, q.words[i / q.each * 8 ..][0..8], .big);
+        return ids[@min(ids.len - 1, @as(usize, @intCast(word >> @intCast(i % q.each * q.bits) & (@as(u64, 1) << @intCast(q.bits)) - 1)))];
+    }
+};
 
 test "Zustände nach Namen" {
     var n = try Names.open(std.testing.allocator, "*air\n*m:a|x=1|y=2\nm:a|x=2|y=2\n*m:b\n");
@@ -284,4 +443,21 @@ test "Paletten: Compound, nur Name, gemischt" {
     try std.testing.expectEqual(1, try n.find(&b, 10));
     var d = Cursor{ .b = "\x0a\x00\x0aProperties\x08\x00\x01x\x00\x012\x00\x08\x00\x04Name\x00\x03m:a\x00" };
     try std.testing.expectEqual(2, try n.find(&d, 10));
+}
+test "Fertige Chunks: Status, seit 26.4 status" {
+    var n = try Names.open(std.testing.allocator, "*air\n");
+    defer n.deinit();
+    const out = try std.testing.allocator.create(Chunk);
+    defer std.testing.allocator.destroy(out);
+    const memory = try std.testing.allocator.create(Memory);
+    defer std.testing.allocator.destroy(memory);
+    memory.* = .{};
+    const list = "\x09\x00\x08sections\x0a\x00\x00\x00\x00";
+    try std.testing.expect(try decode("\x0a\x00\x00" ++ list ++ "\x08\x00\x06Status\x00\x04full\x00", &n, memory, out));
+    try std.testing.expect(try decode("\x0a\x00\x00" ++ list ++ "\x08\x00\x06status\x00\x0eminecraft:full\x00", &n, memory, out));
+    try std.testing.expect(!try decode("\x0a\x00\x00" ++ list ++ "\x08\x00\x06status\x00\x0fminecraft:noise\x00", &n, memory, out));
+    const again = "\x0a\x00\x08retrogen\x08\x00\x0dtarget_status\x00\x0eminecraft:full\x00";
+    const low = "\x08\x00\x06status\x00\x16minecraft:noise_biomes";
+    try std.testing.expect(try decode("\x0a\x00\x00" ++ again ++ list ++ low ++ "\x00", &n, memory, out));
+    try std.testing.expect(try decode("\x0a\x00\x00" ++ low ++ list ++ again ++ "\x00", &n, memory, out));
 }

@@ -49,67 +49,73 @@ fn table(comptime n: usize, comptime f: fn (usize) Entry) [n]Entry {
 }
 
 /// Tafel aus den Längen der Zeichen: zuerst `bits` auf einmal, längere über eine zweite dahinter
-fn build(out: []Entry, bits: u4, lengths: []const u8, kinds: []const Entry) !void {
+fn build(out: []Entry, bits: u4, lengths: []const u8, meaning: []const Entry) !void {
     var count: [16]u16 = @splat(0);
     for (lengths) |l| count[l] += 1;
     const used = lengths.len - count[0];
     count[0] = 0;
     @memset(out[0 .. @as(usize, 1) << bits], .{});
     if (used == 0) return;
-    var next: [17]u32 = undefined;
-    var code: u32 = 0;
     var left: i32 = 1;
     for (1..16) |l| {
         left = left * 2 - count[l];
         if (left < 0) return error.BadChunk;
-        code = (code + count[l - 1]) << 1;
-        next[l] = code;
     }
     // unvollständig darf nur eine Tafel mit einem einzigen Zeichen sein
     if (left > 0 and used > 1) return error.BadChunk;
-    var end: usize = @as(usize, 1) << bits;
-    // längere Zeichen: je Anfang so breit, wie das längste davon verlangt
-    var widest: [1 << first_l]u4 = undefined;
-    const longer = for (count[@as(usize, bits) + 1 ..]) |c| {
-        if (c != 0) break true;
-    } else false;
-    if (longer) {
-        @memset(widest[0 .. @as(usize, 1) << bits], 0);
-        var probe = next;
-        for (lengths) |l| if (l != 0) {
-            const c = probe[l];
-            probe[l] += 1;
-            if (l <= bits) continue;
-            const r = @bitReverse(@as(u16, @intCast(c))) >> @intCast(16 - @as(u5, @intCast(l)));
-            const w = &widest[r & ((@as(u16, 1) << bits) - 1)];
-            w.* = @max(w.*, @as(u4, @intCast(l - bits)));
-        };
-        for (widest[0 .. @as(usize, 1) << bits], 0..) |w, i| if (w != 0) {
-            const size = @as(usize, 1) << w;
-            if (end + size > out.len) return error.BadChunk;
-            out[i] = .{ .kind = .sub, .value = @intCast(end), .all = bits, .own = w };
-            @memset(out[end..][0..size], .{});
-            end += size;
-        };
-    }
-    for (lengths, kinds[0..lengths.len]) |l, kind| if (l != 0) {
-        const c = next[l];
-        next[l] += 1;
-        const r: usize = @bitReverse(@as(u16, @intCast(c))) >> @intCast(16 - @as(u5, @intCast(l)));
-        var e = kind;
-        if (l <= bits) {
-            e.own = @intCast(l);
-            e.all += l;
-            var i = r;
-            while (i < @as(usize, 1) << bits) : (i += @as(usize, 1) << @intCast(l)) out[i] = e;
-        } else {
-            const s = out[r & ((@as(usize, 1) << bits) - 1)];
-            e.own = @intCast(l - bits);
-            e.all += l - bits;
-            var i = r >> bits;
-            while (i < @as(usize, 1) << @intCast(s.own)) : (i += @as(usize, 1) << @intCast(l - bits)) out[s.value + i] = e;
-        }
+    if (left > 0) @memset(out[0 .. @as(usize, 1) << bits], .{});
+    // nach Länge geordnet, darin nach Nummer
+    var at: [17]u16 = undefined;
+    at[1] = 0;
+    for (1..16) |l| at[l + 1] = at[l] + count[l];
+    var order_: [288]u16 = undefined;
+    for (lengths, 0..) |l, i| if (l != 0) {
+        order_[at[l]] = @intCast(i);
+        at[l] += 1;
     };
+    // `code` steht schon gespiegelt da. Jede Stufe verdoppelt, was es bisher gibt
+    var code: u32 = 0;
+    var k: usize = 0;
+    var end: usize = @as(usize, 1) << bits;
+    out[0] = .{};
+    var prefix: u32 = std.math.maxInt(u32);
+    var wide: u5 = 0; // so viele Bits hat die Tafel dahinter
+    for (1..16) |l_| {
+        const l: u5 = @intCast(l_);
+        const all = (@as(u32, 1) << l) - 1;
+        if (l <= bits) @memcpy(out[@as(usize, 1) << (l - 1) ..][0 .. @as(usize, 1) << (l - 1)], out[0 .. @as(usize, 1) << (l - 1)]);
+        for (0..count[l]) |nth| {
+            var e = meaning[order_[k]];
+            k += 1;
+            if (l <= bits) {
+                e.own = @intCast(l);
+                e.all += l;
+                out[code] = e;
+            } else {
+                const first = code & ((@as(u32, 1) << bits) - 1);
+                if (first != prefix) {
+                    prefix = first;
+                    wide = l - bits;
+                    var room: usize = count[l] - nth;
+                    while (room < @as(usize, 1) << wide and wide + bits < 15) {
+                        wide += 1;
+                        room = 2 * room + count[wide + bits];
+                    }
+                    const size = @as(usize, 1) << wide;
+                    if (end + size > out.len) return error.BadChunk;
+                    out[first] = .{ .kind = .sub, .value = @intCast(end), .all = bits, .own = @intCast(wide) };
+                    end += size;
+                }
+                e.own = @intCast(l - bits);
+                e.all += l - bits;
+                var i: usize = code >> bits;
+                while (i < @as(usize, 1) << wide) : (i += @as(usize, 1) << (l - bits)) out[end - (@as(usize, 1) << wide) + i] = e;
+            }
+            if (code == all) break;
+            const bit = @as(u32, 1) << @intCast(31 - @clz(code ^ all));
+            code = code & (bit - 1) | bit;
+        }
+    }
 }
 
 const Bits = struct {
@@ -218,67 +224,143 @@ pub fn zlib(t: *Tables, raw: []const u8, n: usize, out: []u8) !usize {
         if (last) return w;
     }
 }
-inline fn step(s: *Bits, list: []const Entry, comptime bits: u6) Entry {
-    var e = list[@intCast(s.b & ((1 << bits) - 1))];
-    if (e.kind == .sub) {
-        @branchHint(.unlikely);
-        s.drop(bits);
-        e = list[e.value + @as(usize, @intCast(s.b & ((@as(u64, 1) << e.own) - 1)))];
-    }
-    return e;
+const Vec = @Vector(16, u8);
+/// Kleinstes Vielfaches ab 16
+const whole = blk: {
+    var t: [17]u8 = @splat(16);
+    for (t[1..], 1..) |*o, n| o.* = (15 + n) / n * n;
+    break :blk t;
+};
+/// Woher jedes Byte kommt, wenn sich die ersten n wiederholen
+const patterns = blk: {
+    var t: [17]Vec = @splat(@splat(0));
+    for (t[1..], 1..) |*o, n| for (0..16) |i| {
+        o[i] = i % n;
+    };
+    break :blk t;
+};
+inline fn spread(from: Vec, by: Vec) Vec {
+    if (comptime @import("builtin").cpu.has(.x86, .avx)) return asm ("vpshufb %[by], %[from], %[to]"
+        : [to] "=x" (-> Vec),
+        : [from] "x" (from),
+          [by] "x" (by),
+    );
+    var o: [16]u8 = undefined;
+    const f: [16]u8 = from;
+    const k: [16]u8 = by;
+    for (0..16) |i| o[i] = f[k[i]];
+    return o;
+}
+inline fn cut(b: u64, n: u32) u64 { // die untersten n Bits
+    return b & ((@as(u64, 1) << @truncate(n)) - 1);
 }
 fn body(t: *const Tables, state: *Bits, out: []u8, from: usize, most: usize) !usize {
-    var s = state.*;
-    defer state.* = s;
-    var w = from;
+    // Alles in lokalen Werten; `n` zählt nur in den unteren acht Bits, darüber darf Müll stehen
+    const in = state.in;
+    const stop = state.end + 8;
+    var p = state.p;
+    var b = state.b;
+    var n: u32 = state.n;
+    var w = out.ptr + from;
+    const edge = @intFromPtr(out.ptr) + most;
+    const Fill = struct {
+        inline fn run(i: [*]const u8, p_: *usize, b_: *u64, n_: *u32) void {
+            b_.* |= std.mem.readInt(u64, i[p_.*..][0..8], .little) << @truncate(n_.*);
+            p_.* += (63 - (n_.* & 63)) >> 3;
+            n_.* |= 56;
+        }
+    };
+    if (p > stop) return error.BadChunk;
+    Fill.run(in, &p, &b, &n);
+    var e: u32 = @bitCast(t.long[@intCast(cut(b, first_l))]);
     while (true) {
-        try s.fill();
-        if (w > most) return error.BadChunk;
-        var e = step(&s, &t.long, first_l);
-        if (e.kind == .literal) { // bis zu drei auf einmal, dafür reichen die Bits
-            s.drop(e.own);
-            out[w] = @truncate(e.value);
+        // hier sind mindestens 56 - 15 Bits da
+        if (p > stop or @intFromPtr(w) > edge) return error.BadChunk;
+        if (e & kinds == literal) {
+            b >>= @truncate(e);
+            n -%= e & 255;
+            w[0] = @truncate(e >> 16);
             w += 1;
-            e = step(&s, &t.long, first_l);
-            if (e.kind == .literal) {
-                s.drop(e.own);
-                out[w] = @truncate(e.value);
+            e = @bitCast(t.long[@intCast(cut(b, first_l))]);
+            if (e & kinds == literal) {
+                b >>= @truncate(e);
+                n -%= e & 255;
+                w[0] = @truncate(e >> 16);
                 w += 1;
-                e = step(&s, &t.long, first_l);
-                if (e.kind == .literal) {
-                    s.drop(e.own);
-                    out[w] = @truncate(e.value);
+                Fill.run(in, &p, &b, &n);
+                e = @bitCast(t.long[@intCast(cut(b, first_l))]);
+                continue;
+            }
+            Fill.run(in, &p, &b, &n);
+        }
+        if (e & kinds != base) {
+            @branchHint(.unlikely);
+            if (e & kinds == sub) {
+                b >>= first_l;
+                n -%= first_l;
+                e = @bitCast(t.long[(e >> 16) + @as(usize, @intCast(cut(b, e >> 8 & 63)))]);
+                if (e & kinds == literal) {
+                    b >>= @truncate(e);
+                    n -%= e & 255;
+                    w[0] = @truncate(e >> 16);
                     w += 1;
+                    Fill.run(in, &p, &b, &n);
+                    e = @bitCast(t.long[@intCast(cut(b, first_l))]);
                     continue;
                 }
             }
-            try s.fill();
+            if (e & kinds != base) {
+                if (e >> 16 == 0) return error.BadChunk;
+                b >>= @truncate(e >> 8 & 63);
+                n -%= e >> 8 & 63;
+                state.* = .{ .in = in, .end = state.end, .p = p, .b = b, .n = n & 63 };
+                return @intFromPtr(w) - @intFromPtr(out.ptr);
+            }
         }
-        if (e.kind != .base) {
-            if (e.value == 0) return error.BadChunk;
-            s.drop(e.own);
-            return w;
+        const len = (e >> 16) + @as(usize, @intCast(cut(b, e & 255) >> @truncate(e >> 8 & 63)));
+        b >>= @truncate(e);
+        n -%= e & 255;
+        var d: u32 = @bitCast(t.dist[@intCast(cut(b, first_d))]);
+        if (d & kinds != base) {
+            @branchHint(.unlikely);
+            if (d & kinds != sub) return error.BadChunk;
+            b >>= first_d;
+            n -%= first_d;
+            d = @bitCast(t.dist[(d >> 16) + @as(usize, @intCast(cut(b, d >> 8 & 63)))]);
+            if (d & kinds != base) return error.BadChunk;
         }
-        const len = e.value + @as(usize, @intCast((s.b & ((@as(u64, 1) << @intCast(e.all)) - 1)) >> e.own));
-        s.drop(e.all);
-        const d = step(&s, &t.dist, first_d);
-        if (d.kind != .base) return error.BadChunk;
-        const back = d.value + @as(usize, @intCast((s.b & ((@as(u64, 1) << @intCast(d.all)) - 1)) >> d.own));
-        s.drop(d.all);
-        if (back > w or w + len > most) return error.BadChunk;
-        const to = out[w..].ptr;
-        const src = to - back;
+        const back = (d >> 16) + @as(usize, @intCast(cut(b, d & 255) >> @truncate(d >> 8 & 63)));
+        b >>= @truncate(d);
+        n -%= d & 255;
+        const to = w;
+        if (back > @intFromPtr(to) - @intFromPtr(out.ptr) or @intFromPtr(to) + len > edge) return error.BadChunk;
         w += len;
-        if (back >= 16) {
-            var i: usize = 0;
-            while (i < len) : (i += 16) to[i..][0..16].* = src[i..][0..16].*;
-        } else if (back == 1) {
-            @memset(to[0..len], src[0]);
-        } else for (0..len) |i| {
-            to[i] = src[i];
+        // das nächste Zeichen schon holen, während kopiert wird
+        Fill.run(in, &p, &b, &n);
+        e = @bitCast(t.long[@intCast(cut(b, first_l))]);
+        // Ein Weg für jeden Abstand, denn welcher kommt, ist nicht vorherzusagen: die ersten 16 Bytes als
+        // Muster, danach wiederholt es sich auch in einem Vielfachen des Abstands, das weit genug weg liegt
+        const near = @min(back, 16);
+        to[0..16].* = spread((to - back)[0..16].*, patterns[near]);
+        const far = to - if (back >= 16) back else whole[near];
+        to[16..32].* = far[16..32].*;
+        to[32..48].* = far[32..48].*;
+        if (len > 48) {
+            @branchHint(.unlikely);
+            var i: usize = 48;
+            while (true) {
+                to[i..][0..16].* = far[i..][0..16].*;
+                to[i + 16 ..][0..16].* = far[i + 16 ..][0..16].*;
+                i += 32;
+                if (i >= len) break;
+            }
         }
     }
 }
+const kinds = 3 << 14;
+const literal = @as(u32, @backingInt(Kind.literal)) << 14;
+const base = @as(u32, @backingInt(Kind.base)) << 14;
+const sub = @as(u32, @backingInt(Kind.sub)) << 14;
 
 test "wie der Entpacker der Standardbibliothek" {
     const gpa = std.testing.allocator;

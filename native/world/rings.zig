@@ -527,7 +527,7 @@ fn work(q: *Rings, i_: usize, n: usize) void {
     defer _ = q.alive.fetchSub(1, .release);
     while (!q.stop.load(.acquire)) {
         files.gentle(5); // nicht der Leerlauf-Rang: neben dem Erzeugen der Chunks bliebe die Ferne sonst Sekunden leer
-        if (q.waiting.load(.monotonic) > 12 << 10) {
+        if (q.waiting.load(.monotonic) > 12 << 10 or if (q.from.atlas) |a| a.soon() else false) {
             files.sleep(4);
             continue;
         }

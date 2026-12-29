@@ -2224,7 +2224,7 @@ const World = struct {
             }
         } else w.starved += 1;
         if (!w.mapped and !w.landing) try w.chart(v.eye);
-        if (w.atlas.news.load(.monotonic) != 0 and now() - w.told_at > if (w.atlas.busy.load(.monotonic)) @as(f64, 5000) else 300) w.narrow = true;
+        if (w.atlas.news.load(.monotonic) != 0 and now() - w.told_at > if (w.atlas.busy.load(.monotonic)) @as(f64, 1500) else 300) w.narrow = true;
         if (now() - w.told_at > 1000 and w.wide.turned(w.facing)) w.narrow = true;
         if (w.wide.strayed(v.eye)) w.narrow = true; // bleibt so: ab jetzt rechnet niemand mehr
         if (w.narrow and !w.landing and try w.wide.lull(w.ctx, 1) and !w.putOff()) {

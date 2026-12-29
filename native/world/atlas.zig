@@ -11,7 +11,7 @@ const Spot = @import("rings.zig").Spot;
 const Atlas = @This();
 const gpa = @import("pyrit").vault;
 
-const magic: u64 = 0x0001_6574_7261_6b70;
+const magic: u64 = 0x0003_6574_7261_6b70;
 /// Block einer Spalte, die niemand gespeichert hat
 pub const missing = 0xffff;
 const block = 256; // Spalten einer Kachel, 16x16
@@ -45,6 +45,8 @@ fresh: std.ArrayList([2]i32) = .empty, // neu, und die Ringe wissen es noch nich
 some: std.atomic.Value(bool) = .init(false), // etwas Gespeichertes ist bekannt
 news: std.atomic.Value(u32) = .init(0),
 busy: std.atomic.Value(bool) = .init(false),
+first: std.atomic.Value(bool) = .init(false), // liest gerade alles zum ersten Mal
+begun: f64 = 0,
 todo: []Todo = &.{},
 
 pub fn open(a: *Atlas, folder: []const u8, cache: []const u8, eye: [3]f64) !void {
@@ -54,6 +56,9 @@ pub fn open(a: *Atlas, folder: []const u8, cache: []const u8, eye: [3]f64) !void
     a.cache = try gpa.dupe(u8, cache);
     a.eye = .{ eye[0], eye[2] };
     a.busy.store(true, .monotonic);
+    a.begun = files.now();
+    a.first.store(true, .monotonic);
+    errdefer a.first.store(false, .monotonic);
     a.lead = try std.Thread.spawn(.{}, run, .{a});
 }
 pub fn close(a: *Atlas) void {
@@ -70,6 +75,7 @@ pub fn close(a: *Atlas) void {
     a.some.store(false, .monotonic);
     a.news.store(0, .monotonic);
     a.busy.store(false, .monotonic);
+    a.first.store(false, .monotonic);
     gpa.free(a.folder);
     gpa.free(a.cache);
     a.folder = &.{};
@@ -118,6 +124,10 @@ pub fn ask(a: *Atlas, step: i32, x: i32, z: i32, out: *[block]Spot) usize {
     }
     return n;
 }
+/// Lohnt es sich, noch zu warten? Auf einer langsamen Platte nicht ewig
+pub fn soon(a: *const Atlas) bool {
+    return a.first.load(.monotonic) and files.now() - a.begun < 8000;
+}
 /// Regionen, die seit dem letzten Mal dazukamen oder anders sind; gehört dem, der fragt
 pub fn take(a: *Atlas) std.ArrayList([2]i32) {
     files.seize(&a.lock);
@@ -137,6 +147,7 @@ fn run(a: *Atlas) void {
     while (true) {
         a.busy.store(true, .monotonic);
         a.round() catch {};
+        a.first.store(false, .monotonic);
         a.busy.store(false, .monotonic);
         const from = files.now();
         while (files.now() - from < recheck) {
@@ -181,7 +192,7 @@ fn round(a: *Atlas) !void {
     const cores = std.Thread.getCpuCount() catch 4;
     var next = std.atomic.Value(usize).init(0);
     var threads: [64]?std.Thread = @splat(null);
-    const n = @min(threads.len, @min(todo.items.len, @max(1, cores -| 4)));
+    const n = @min(threads.len, @min(todo.items.len, cores));
     for (threads[0..n]) |*t| t.* = std.Thread.spawn(.{ .stack_size = 1 << 20 }, work, .{ a, &next }) catch null;
     for (threads) |t| if (t) |x| x.join();
 }
@@ -214,32 +225,32 @@ fn give(a: *Atlas, r: [2]i32, stamp: [3]i64, coarse: *const [block]Spot) !void {
 }
 fn work(a: *Atlas, next: *std.atomic.Value(usize)) void {
     files.title("Pyridium-Karte");
-    files.gentle(10);
-    const s = regions.Scratch.create(gpa) catch return;
+    files.gentle(1); // vor allem anderen im Hintergrund: was die Ringe solange rechnen, wäre gleich überholt
+    const s = regions.Survey.create(gpa) catch return;
     defer s.destroy(gpa);
-    const chunk = gpa.create(regions.Chunk) catch return;
-    defer gpa.destroy(chunk);
     const page = gpa.create(Page) catch return;
     defer gpa.destroy(page);
     while (!a.stop.load(.monotonic)) {
         const i = next.fetchAdd(1, .monotonic);
         if (i >= a.todo.len) return;
-        a.make(a.todo[i], s, chunk, page) catch {};
+        a.make(a.todo[i], s, page) catch {};
     }
 }
-fn make(a: *Atlas, t: Todo, s: *regions.Scratch, chunk: *regions.Chunk, page: *Page) !void {
-    s.leave(); // das Verzeichnis kann inzwischen ein anderes sein
+fn make(a: *Atlas, t: Todo, s: *regions.Survey, page: *Page) !void {
+    var p0: [4200]u8 = undefined;
+    try s.load(gpa, try std.fmt.bufPrintSentinel(&p0, "{s}/r.{d}.{d}.mca", .{ a.folder, t.r[0], t.r[1] }, 0));
     const top = tiles - 8 * 8; // hier beginnt die feinste Stufe
     for (page) |*x| for (x) |*o| {
         o.* = none;
     };
     for (0..32) |cz| for (0..32) |cx| {
         if (a.stop.load(.monotonic)) return;
-        if (!(s.read(a.folder, t.r[0] * 32 + @as(i32, @intCast(cx)), t.r[1] * 32 + @as(i32, @intCast(cz)), a.names, chunk) catch false)) continue;
+        if (!(s.open(cx, cz) catch false)) continue;
+        const sight = Sight.of(a, s) catch continue;
         for (0..4) |j| for (0..4) |i| {
             const x = cx * 4 + i;
             const z = cz * 4 + j;
-            page[top + x / 16 + 8 * (z / 16)][x % 16 + 16 * (z % 16)] = a.column(chunk, i * fine, j * fine);
+            page[top + x / 16 + 8 * (z / 16)][x % 16 + 16 * (z % 16)] = a.column(sight, i * fine, j * fine);
         };
     };
     // jede weitere Stufe nimmt jede zweite Spalte, wie auch die Weltgenerierung
@@ -264,16 +275,42 @@ fn make(a: *Atlas, t: Todo, s: *regions.Scratch, chunk: *regions.Chunk, page: *P
     if (!files.replace(part, try a.name(&p2, t.r, ""))) return error.CannotWrite;
     try a.give(t.r, t.stamp, &page[0]);
 }
+/// Ein geöffneter Chunk, von dem nur die Abschnitte zählen, in denen etwas zu sehen ist
+const Sight = struct {
+    s: *const regions.Survey,
+    some: std.StaticBitSet(regions.tall / 16),
+    fn of(a: *const Atlas, s: *regions.Survey) !Sight {
+        var q = Sight{ .s = s, .some = .empty };
+        var n: usize = regions.tall / 16;
+        var solid = false;
+        while (n > 0 and !solid) {
+            n -= 1;
+            if (s.parts[n].count == 0) continue;
+            for (try s.palette(n, a.names)) |id| if (id < a.sorts.len and a.sorts[id] != .nothing) q.some.set(n);
+            // ein Abschnitt aus lauter festen Blöcken: tiefer sieht niemand
+            solid = for (s.parts[n].ids.?) |id| {
+                if (id >= a.sorts.len or a.sorts[id] != .cover) break false;
+            } else true;
+        }
+        return q;
+    }
+    inline fn state(q: Sight, x: usize, y: usize, z: usize) ?u16 {
+        if (!q.some.isSet(y / 16)) return null;
+        return q.s.state(y / 16, x, y % 16, z);
+    }
+};
 /// Was man von oben sieht: der höchste feste Block, das Laub darüber, das Wasser darauf
-fn column(a: *const Atlas, chunk: *const regions.Chunk, x: usize, z: usize) Spot {
+fn column(a: *const Atlas, from: anytype, x: usize, z: usize) Spot {
     var o = Spot{ .high = 0, .grown = 0, .block = 0, .leaf = 0, .sea = 0, .water = 0 };
     var crown: usize = 0; // Oberkante des Laubs
     var cap: u16 = 0;
     var y: usize = regions.tall;
     while (y > 0) {
         y -= 1;
-        const state = chunk[x + 16 * (z + 16 * y)];
-        if (state == 0) continue;
+        const state = from.state(x, y, z) orelse { // hier ist im ganzen Abschnitt nichts
+            y &= ~@as(usize, 15);
+            continue;
+        };
         switch (if (state < a.sorts.len) a.sorts[state] else .nothing) {
             .nothing => {},
             .snow => if (o.leaf == 0 and o.sea == 0) {
@@ -315,6 +352,12 @@ fn column(a: *const Atlas, chunk: *const regions.Chunk, x: usize, z: usize) Spot
 
 test "Spalten: Laub, Wasser, Schnee" {
     var a = Atlas{ .sorts = &.{ .nothing, .cover, .leaf, .water, .snow, .nothing }, .snow = 1 };
+    const Whole = struct {
+        c: *regions.Chunk,
+        fn state(q: @This(), x: usize, y: usize, z: usize) ?u16 {
+            return q.c[x + 16 * (z + 16 * y)];
+        }
+    };
     const chunk = try std.testing.allocator.create(regions.Chunk);
     defer std.testing.allocator.destroy(chunk);
     @memset(chunk, 0);
@@ -322,9 +365,9 @@ test "Spalten: Laub, Wasser, Schnee" {
     chunk[256 * 10] = 5;
     chunk[256 * 14] = 2;
     chunk[256 * 15] = 4;
-    try std.testing.expectEqual(Spot{ .high = 10, .grown = 5, .block = 1, .leaf = 2, .sea = 0, .water = 1 }, a.column(chunk, 0, 0));
+    try std.testing.expectEqual(Spot{ .high = 10, .grown = 5, .block = 1, .leaf = 2, .sea = 0, .water = 1 }, a.column(Whole{ .c = chunk }, 0, 0));
     chunk[1 + 256 * 9] = 1;
     chunk[1 + 256 * 20] = 3;
-    try std.testing.expectEqual(Spot{ .high = 10, .grown = 0, .block = 1, .leaf = 0, .sea = 21, .water = 3 }, a.column(chunk, 1, 0));
-    try std.testing.expectEqual(0, a.column(chunk, 2, 0).block);
+    try std.testing.expectEqual(Spot{ .high = 10, .grown = 0, .block = 1, .leaf = 0, .sea = 21, .water = 3 }, a.column(Whole{ .c = chunk }, 1, 0));
+    try std.testing.expectEqual(0, a.column(Whole{ .c = chunk }, 2, 0).block);
 }
